@@ -1,0 +1,455 @@
+//! Flat owner-drawn chrome: toolbar buttons, tab strip, and the sidebar splitter.
+
+use super::*;
+use omnicrt_native::backend::ConnStatus;
+use omnicrt_native::theme::{theme_by_id, Rgb};
+use std::mem::zeroed;
+use std::ptr::null_mut;
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::UI::Controls::{DRAWITEMSTRUCT, ODS_FOCUS, ODS_SELECTED};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const HOVER_PROP: windows_sys::core::PCWSTR = windows_sys::core::w!("OmniHover");
+
+pub unsafe fn subclass_button(hwnd: HWND) {
+    let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, button_proc as *const () as isize);
+    SetWindowLongPtrW(hwnd, GWLP_USERDATA, prev);
+}
+
+unsafe extern "system" fn button_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let prev = GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    match msg {
+        WM_MOUSEMOVE => {
+            if GetPropW(hwnd, HOVER_PROP).is_null() {
+                SetPropW(hwnd, HOVER_PROP, 1 as _);
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                TrackMouseEvent(&mut track);
+                InvalidateRect(hwnd, std::ptr::null(), 0);
+            }
+        }
+        WM_MOUSELEAVE => {
+            RemovePropW(hwnd, HOVER_PROP);
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        WM_RBUTTONUP => {
+            let id = GetDlgCtrlID(hwnd);
+            if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {
+                let parent = GetParent(hwnd);
+                let mut pt = POINT {
+                    x: xl(lparam),
+                    y: yl(lparam),
+                };
+                ClientToScreen(hwnd, &mut pt);
+                let packed = ((pt.y as u32) << 16) | (pt.x as u32 & 0xffff);
+                SendMessageW(parent, WM_CONTEXTMENU, hwnd as usize, packed as isize);
+                return 0;
+            }
+        }
+        _ => {}
+    }
+    if prev == 0 {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    } else {
+        let proc: WNDPROC = std::mem::transmute(prev);
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    }
+}
+
+pub fn button_hovered(hwnd: HWND) -> bool {
+    unsafe { !GetPropW(hwnd, HOVER_PROP).is_null() }
+}
+
+pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
+    let theme = theme_by_id(app.active_theme_id());
+    let id = dis.CtlID as i32;
+    let toggled = match id {
+        ID_LOG => app.active().map(|t| t.logging).unwrap_or(false),
+        ID_TS => app.active().map(|t| t.timestamps).unwrap_or(false),
+        ID_TFTP => app.tftp_running(),
+        _ => false,
+    };
+    let selected = (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id)
+        && app
+            .quick_btns
+            .get((id - ID_BTN_BASE) as usize)
+            .and_then(|(_, button_id)| app.selected_button_id.as_ref().map(|sel| sel == button_id))
+            .unwrap_or(false);
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let hover = button_hovered(dis.hwndItem);
+    let mut fill = theme.panel;
+    if toggled || selected {
+        fill = mix(theme.accent, theme.panel);
+    } else if pressed {
+        fill = mix(theme.accent, theme.bg);
+    } else if hover {
+        fill = mix(theme.fg, theme.panel);
+    }
+    let border = if toggled || selected || hover {
+        theme.accent
+    } else {
+        mix(theme.fg, theme.panel)
+    };
+    fill_round(dis.hDC, &dis.rcItem, fill, border);
+
+    let mut accent = None;
+    if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {
+        let idx = (id - ID_BTN_BASE) as usize;
+        if let Some((_, button_id)) = app.quick_btns.get(idx) {
+            if let Some(button) = app.store.buttons.iter().find(|b| b.id == *button_id) {
+                accent = parse_hex_color(&button.color);
+            }
+        }
+    }
+    if let Some(color) = accent {
+        let bar = RECT {
+            left: dis.rcItem.left + 1,
+            top: dis.rcItem.top + 3,
+            right: dis.rcItem.left + 4,
+            bottom: dis.rcItem.bottom - 3,
+        };
+        let brush = CreateSolidBrush(color.to_colorref());
+        FillRect(dis.hDC, &bar, brush);
+        DeleteObject(brush as HGDIOBJ);
+    }
+
+    let label = button_label(app, id);
+    let wide = utf16(&label);
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(dis.hDC, theme.fg.to_colorref());
+    SelectObject(dis.hDC, app.ui_font as HGDIOBJ);
+    let mut text_rc = dis.rcItem;
+    if accent.is_some() {
+        text_rc.left += 4;
+    }
+    DrawTextW(
+        dis.hDC,
+        wide.as_ptr(),
+        wide.len() as i32,
+        &mut text_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+fn button_label(app: &App, id: i32) -> String {
+    if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {
+        let idx = (id - ID_BTN_BASE) as usize;
+        if let Some((_, button_id)) = app.quick_btns.get(idx) {
+            if let Some(button) = app.store.buttons.iter().find(|b| b.id == *button_id) {
+                return button.label.clone();
+            }
+        }
+    }
+    match id {
+        ID_SIDEBAR => "☰".into(),
+        ID_MENU => "Menu".into(),
+        ID_QUICK => "Quick Connect".into(),
+        ID_RECONNECT => "Reconnect".into(),
+        ID_DISCONNECT => "Disconnect".into(),
+        ID_LOG => {
+            if app.active().map(|t| t.logging).unwrap_or(false) {
+                "Log: ON".into()
+            } else {
+                "Log".into()
+            }
+        }
+        ID_TS => "Timestamps".into(),
+        ID_SCRIPT => "Script".into(),
+        ID_DATA => "Data".into(),
+        ID_TFTP => {
+            if app.tftp_running() {
+                "TFTP: ON".into()
+            } else {
+                "TFTP".into()
+            }
+        }
+        ID_ADD_SESSION => "+Session".into(),
+        ID_ADD_FOLDER => "+Folder".into(),
+        ID_EDIT => "Edit".into(),
+        ID_DELETE => "Del".into(),
+        ID_BTN_ADD => "+".into(),
+        ID_BTN_EDIT => "Edit".into(),
+        ID_BTN_DEL => "Del".into(),
+        _ => String::new(),
+    }
+}
+
+pub unsafe extern "system" fn tabs_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+    if owner.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(app) = with_app(owner) {
+                app.paint_tabs(hwnd, hdc);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(app) = with_app(owner) {
+                app.click_tab(xl(lparam), yl(lparam), false);
+            }
+            0
+        }
+        WM_MBUTTONDOWN => {
+            if let Some(app) = with_app(owner) {
+                app.click_tab(xl(lparam), yl(lparam), true);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub unsafe extern "system" fn split_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+    if owner.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+            1
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(app) = with_app(owner) {
+                let theme = theme_by_id(app.active_theme_id());
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let brush = CreateSolidBrush(mix(theme.fg, theme.panel).to_colorref());
+                FillRect(hdc, &rc, brush);
+                DeleteObject(brush as HGDIOBJ);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if (wparam & 0x0001) != 0 {
+                if let Some(app) = with_app(owner) {
+                    let mut pt = POINT {
+                        x: xl(lparam),
+                        y: yl(lparam),
+                    };
+                    ClientToScreen(hwnd, &mut pt);
+                    ScreenToClient(owner, &mut pt);
+                    app.drag_splitter(pt.x);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            if let Some(app) = with_app(owner) {
+                app.save_sidebar_width();
+                schedule_focus_terminal(owner);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn status_color(status: ConnStatus) -> Rgb {
+    match status {
+        ConnStatus::Connected => Rgb::new(0x3d, 0xd6, 0x8c),
+        ConnStatus::Connecting => Rgb::new(0xe6, 0xb8, 0x4d),
+        ConnStatus::Error => Rgb::new(0xe0, 0x5a, 0x5a),
+        ConnStatus::Disconnected => Rgb::new(0x8a, 0x8f, 0x98),
+    }
+}
+
+pub fn parse_hex_color(text: &str) -> Option<Rgb> {
+    let s = text.trim().trim_start_matches('#');
+    if s.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&s[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&s[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&s[4..6], 16).ok()?;
+    Some(Rgb::new(r, g, b))
+}
+
+pub fn mix(a: Rgb, b: Rgb) -> Rgb {
+    Rgb::new(
+        ((a.r as u16 * 2 + b.r as u16 * 3) / 5) as u8,
+        ((a.g as u16 * 2 + b.g as u16 * 3) / 5) as u8,
+        ((a.b as u16 * 2 + b.b as u16 * 3) / 5) as u8,
+    )
+}
+
+pub unsafe fn paint_dialog_button(app: &App, dis: &DRAWITEMSTRUCT, primary: bool) {
+    let colors = omnicrt_native::theme::dialog_colors(theme_by_id(app.active_theme_id()));
+    let pressed = dis.itemState & ODS_SELECTED != 0;
+    let hover = button_hovered(dis.hwndItem);
+    let mut fill = if primary {
+        colors.accent
+    } else {
+        colors.button
+    };
+    if pressed {
+        fill = mix(colors.accent, fill);
+    } else if hover {
+        fill = mix(colors.accent, fill);
+    }
+    let border = if primary || hover || dis.itemState & ODS_FOCUS != 0 {
+        colors.accent
+    } else {
+        colors.border
+    };
+    let text = if primary {
+        if colors.dark {
+            Rgb::new(0x12, 0x14, 0x18)
+        } else {
+            Rgb::new(0xff, 0xff, 0xff)
+        }
+    } else {
+        colors.field_text
+    };
+    fill_round(dis.hDC, &dis.rcItem, fill, border);
+    let mut buf = [0u16; 64];
+    let n = GetWindowTextW(dis.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(dis.hDC, text.to_colorref());
+    SelectObject(dis.hDC, app.ui_font as HGDIOBJ);
+    let mut text_rc = dis.rcItem;
+    DrawTextW(
+        dis.hDC,
+        buf.as_ptr(),
+        n,
+        &mut text_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+pub unsafe fn paint_dialog_check(app: &App, dis: &DRAWITEMSTRUCT, checked: bool) {
+    let colors = omnicrt_native::theme::dialog_colors(theme_by_id(app.active_theme_id()));
+    let bg = CreateSolidBrush(colors.bg.to_colorref());
+    FillRect(dis.hDC, &dis.rcItem, bg);
+    DeleteObject(bg as HGDIOBJ);
+    let box_rc = RECT {
+        left: dis.rcItem.left + 2,
+        top: dis.rcItem.top + 2,
+        right: dis.rcItem.right - 2,
+        bottom: dis.rcItem.bottom - 2,
+    };
+    let fill = if checked { colors.accent } else { colors.field };
+    let border = if dis.itemState & ODS_FOCUS != 0 || button_hovered(dis.hwndItem) {
+        colors.accent
+    } else {
+        colors.border
+    };
+    fill_round(dis.hDC, &box_rc, fill, border);
+    if checked {
+        let pen = CreatePen(PS_SOLID, 2, Rgb::new(0xff, 0xff, 0xff).to_colorref());
+        let old = SelectObject(dis.hDC, pen as HGDIOBJ);
+        MoveToEx(dis.hDC, box_rc.left + 4, box_rc.top + 8, null_mut());
+        LineTo(dis.hDC, box_rc.left + 7, box_rc.bottom - 4);
+        LineTo(dis.hDC, box_rc.right - 3, box_rc.top + 4);
+        SelectObject(dis.hDC, old);
+        DeleteObject(pen as HGDIOBJ);
+    }
+}
+
+pub unsafe fn paint_dialog_menu(app: &App, dis: &DRAWITEMSTRUCT) {
+    let colors = omnicrt_native::theme::dialog_colors(theme_by_id(app.active_theme_id()));
+    let selected = dis.itemState & ODS_SELECTED != 0;
+    let fill = if selected {
+        if colors.dark {
+            Rgb::new(0x2d, 0x31, 0x40)
+        } else {
+            mix(colors.accent, colors.bg)
+        }
+    } else {
+        colors.bg
+    };
+    let brush = CreateSolidBrush(fill.to_colorref());
+    FillRect(dis.hDC, &dis.rcItem, brush);
+    DeleteObject(brush as HGDIOBJ);
+    if dis.itemData == usize::MAX {
+        let y = (dis.rcItem.top + dis.rcItem.bottom) / 2;
+        let pen = CreatePen(PS_SOLID, 1, colors.border.to_colorref());
+        let old = SelectObject(dis.hDC, pen as HGDIOBJ);
+        MoveToEx(dis.hDC, dis.rcItem.left + 8, y, null_mut());
+        LineTo(dis.hDC, dis.rcItem.right - 8, y);
+        SelectObject(dis.hDC, old);
+        DeleteObject(pen as HGDIOBJ);
+        return;
+    }
+    let Some(label) = app.menu_label(dis.itemData) else {
+        return;
+    };
+    let wide = utf16(label);
+    let text = if colors.dark {
+        Rgb::new(0xe8, 0xec, 0xf4)
+    } else {
+        Rgb::new(0x1a, 0x1d, 0x24)
+    };
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(dis.hDC, text.to_colorref());
+    SelectObject(dis.hDC, app.ui_font as HGDIOBJ);
+    let mut rc = dis.rcItem;
+    rc.left += 12;
+    rc.right -= 16;
+    DrawTextW(
+        dis.hDC,
+        wide.as_ptr(),
+        wide.len() as i32,
+        &mut rc,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+}
+
+unsafe fn fill_round(hdc: HDC, rc: &RECT, fill: Rgb, border: Rgb) {
+    let brush = CreateSolidBrush(fill.to_colorref());
+    let pen = CreatePen(PS_SOLID, 1, border.to_colorref());
+    let old_b = SelectObject(hdc, brush as HGDIOBJ);
+    let old_p = SelectObject(hdc, pen as HGDIOBJ);
+    RoundRect(hdc, rc.left, rc.top, rc.right, rc.bottom, 6, 6);
+    SelectObject(hdc, old_b);
+    SelectObject(hdc, old_p);
+    DeleteObject(brush as HGDIOBJ);
+    DeleteObject(pen as HGDIOBJ);
+}

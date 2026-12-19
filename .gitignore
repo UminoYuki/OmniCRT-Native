@@ -1,0 +1,14 @@
+/target/
+/app/
+/data/
+config.json
+ssh_host_keys.json
+ssh_host_keys.lock
+*.log
+*.bak*
+*.exe
+*.zip
+*.tar.gz
+**/*.rs.bk
+.DS_Store
+Thumbs.db

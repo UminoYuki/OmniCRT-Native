@@ -1,0 +1,17 @@
+{
+  "dataDir": "data",
+  "theme": "dark",
+  "fontSize": 14.0,
+  "sidebarCollapsed": false,
+  "quickButtonGroup": "All",
+  "tftpBind": "0.0.0.0",
+  "tftpPort": 69,
+  "tftpRoot": "",
+  "tftpAllowUpload": true,
+  "tftpAllowDownload": true,
+  "tftpOverwrite": true,
+  "logDir": "",
+  "logMode": "clean",
+  "logTimestamps": false,
+  "scrollbackLines": 1500
+}

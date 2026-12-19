@@ -1,0 +1,81 @@
+[package]
+name = "omnicrt-native"
+version = "0.1.0"
+edition = "2021"
+description = "OmniCRT Native · 极速原生终端 — lightweight native Rust terminal client"
+license = "MIT"
+publish = false
+rust-version = "1.89"
+
+[lib]
+name = "omnicrt_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omnicrt-native"
+path = "src/main.rs"
+
+[dependencies]
+vt100 = "0.18"
+tokio = { version = "1", default-features = false, features = [
+    "rt",
+    "macros",
+    "net",
+    "io-util",
+    "sync",
+    "time",
+] }
+# Pure-Rust async SSH2. `ring` avoids the aws-lc-rs C/CMake toolchain on Windows.
+# russh 0.66 re-exports the former russh-keys API as `russh::keys`.
+russh = { version = "0.66", default-features = false, features = [
+    "ring",
+    "flate2",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "cipher-3des",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+] }
+serialport = "4.10"
+encoding_rs = "0.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+uuid = { version = "1", features = ["v4"] }
+unicode-width = "0.2"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+thiserror = "2"
+log = "0.4"
+
+# Windows GUI is raw Win32 + GDI. No OpenGL, Direct3D, or font-file loader.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = true
+panic = "abort"
+
+[profile.dev]
+opt-level = 1

@@ -1,0 +1,2082 @@
+//! Modal Win32 dialogs for connect, session, folder, button, script, and data source.
+
+use super::*;
+use omnicrt_native::data::{FolderConfig, QuickButton, SessionConfig};
+use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
+use omnicrt_native::serial::{list_ports, BAUD_RATES};
+use omnicrt_native::tftp::suggested_bind_addrs;
+use omnicrt_native::theme::{dialog_colors, theme_by_id, DIALOG_CHECKBOX_PX, THEMES};
+use std::mem::zeroed;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicU32, Ordering};
+use windows_sys::core::{w, PCWSTR};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows_sys::Win32::Graphics::Gdi::{
+    CreateSolidBrush, DeleteObject, FillRect, RedrawWindow, SetBkColor, SetBkMode, SetTextColor,
+    UpdateWindow, HBRUSH, OPAQUE, RDW_ALLCHILDREN, RDW_ERASE, RDW_INVALIDATE, RDW_UPDATENOW,
+    TRANSPARENT,
+};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, GetFocus, SetActiveWindow, SetFocus,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+const D_OK: i32 = 1;
+const D_CANCEL: i32 = 2;
+const D_CONNECT: i32 = 3;
+const D_SAVE_CONNECT: i32 = 4;
+const D_RUN: i32 = 5;
+const D_STOP: i32 = 6;
+const D_CISCO: i32 = 7;
+const D_HUAWEI: i32 = 8;
+const D_PING: i32 = 9;
+const D_APPLY: i32 = 10;
+const D_TFTP_TOGGLE: i32 = 11;
+const D_TFTP_REFRESH: i32 = 12;
+const D_TFTP_CLEAR: i32 = 13;
+const D_TFTP_OPEN: i32 = 14;
+const D_LOG_TOGGLE: i32 = 15;
+const D_LOG_SAVE: i32 = 16;
+const D_LOG_OPEN_DIR: i32 = 17;
+const D_LOG_OPEN_FILE: i32 = 18;
+const D_PROTO: i32 = 20;
+static DLG_DPI: AtomicU32 = AtomicU32::new(96);
+
+fn d(v: i32) -> i32 {
+    dp(DLG_DPI.load(Ordering::Relaxed), v)
+}
+
+struct Field {
+    label: HWND,
+    ctrl: HWND,
+    serial_only: bool,
+    net_only: bool,
+}
+
+struct Dialog {
+    hwnd: HWND,
+    owner: HWND,
+    done: bool,
+    kind: Kind,
+    bg_brush: HBRUSH,
+    field_brush: HBRUSH,
+    button_brush: HBRUSH,
+    /// Owner-drawn checkboxes do not keep `BM_GETCHECK` state.
+    checks: Vec<(i32, bool)>,
+}
+
+enum Kind {
+    Session {
+        quick: bool,
+        editing_id: Option<String>,
+        fields: SessionFields,
+    },
+    Folder {
+        editing_id: Option<String>,
+        name: HWND,
+        parent: HWND,
+    },
+    Button {
+        editing_id: Option<String>,
+        label: HWND,
+        action: HWND,
+        content: HWND,
+        group: HWND,
+        color: HWND,
+        description: HWND,
+        send_enter: HWND,
+    },
+    Script {
+        source: HWND,
+        log: HWND,
+    },
+    Data {
+        path: HWND,
+    },
+    Tftp {
+        bind: HWND,
+        port: HWND,
+        root: HWND,
+        status: HWND,
+        log: HWND,
+        toggle: HWND,
+    },
+    SessionLog {
+        dir: HWND,
+        file_name: HWND,
+        mode: HWND,
+        status: HWND,
+        toggle: HWND,
+    },
+}
+
+struct SessionFields {
+    name: HWND,
+    protocol: HWND,
+    host: HWND,
+    port: HWND,
+    user: HWND,
+    auth: HWND,
+    password: HWND,
+    key: HWND,
+    passphrase: HWND,
+    serial: HWND,
+    baud: HWND,
+    data_bits: HWND,
+    stop_bits: HWND,
+    parity: HWND,
+    flow: HWND,
+    encoding: HWND,
+    term: HWND,
+    keepalive: HWND,
+    anti: HWND,
+    interval: HWND,
+    idle: HWND,
+    log_mode: HWND,
+    auto_log: HWND,
+    log_ts: HWND,
+    theme: HWND,
+    cursor: HWND,
+    blink: HWND,
+    folder: HWND,
+    group: HWND,
+    timestamps: HWND,
+    font: HWND,
+    rows: Vec<Field>,
+}
+
+pub fn register(instance: HINSTANCE) {
+    unsafe {
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW,
+            lpfnWndProc: Some(dialog_proc),
+            cbClsExtra: 0,
+            cbWndExtra: 0,
+            hInstance: instance,
+            hIcon: null_mut(),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hbrBackground: null_mut(),
+            lpszMenuName: null(),
+            lpszClassName: w!("OmniCRTDialog"),
+        };
+        RegisterClassW(&wc);
+    }
+}
+
+pub fn session(owner: HWND, editing_id: Option<&str>, quick: bool) {
+    let title = if quick {
+        "Quick Connect / 快速连接"
+    } else if editing_id.is_some() {
+        "Edit Session / 编辑会话"
+    } else {
+        "New Session / 新建会话"
+    };
+    let mut dlg = open_dialog(owner, title, 760, 640);
+    let seed = seed_session(owner, editing_id, quick);
+    unsafe { build_session(&mut dlg, &seed, quick, editing_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn folder(owner: HWND, editing_id: Option<&str>) {
+    let mut dlg = open_dialog(owner, "Folder / 文件夹", 420, 200);
+    unsafe { build_folder(&mut dlg, editing_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn button(owner: HWND, editing_id: Option<&str>) {
+    let title = if editing_id.is_some() {
+        "Edit Quick Button / 编辑快捷按钮"
+    } else {
+        "New Quick Button / 新建快捷按钮"
+    };
+    let mut dlg = open_dialog(owner, title, 560, 430);
+    unsafe { build_button(&mut dlg, editing_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn script(owner: HWND) {
+    let mut dlg = open_dialog(owner, "Script Runner / 脚本", 640, 520);
+    unsafe { build_script(&mut dlg) };
+    if let Kind::Script { log, .. } = dlg.kind {
+        if let Some(app) = with_app(owner) {
+            app.script_log_hwnd = log;
+            if let Some(tab) = app.active() {
+                set_text(log, &tab.script_log);
+            }
+        }
+    }
+    pump(owner, &mut dlg);
+    if let Some(app) = with_app(owner) {
+        app.script_log_hwnd = null_mut();
+    }
+}
+
+pub fn data_source(owner: HWND) {
+    let mut dlg = open_dialog(owner, "Data Source / 数据目录", 560, 180);
+    unsafe { build_data(&mut dlg) };
+    pump(owner, &mut dlg);
+}
+
+pub fn tftp(owner: HWND) {
+    let mut dlg = open_dialog(owner, "TFTP Server / TFTP 服务器", 640, 520);
+    unsafe { build_tftp(&mut dlg) };
+    if let Kind::Tftp {
+        log,
+        status,
+        toggle,
+        ..
+    } = dlg.kind
+    {
+        if let Some(app) = with_app(owner) {
+            app.tftp_log_hwnd = log;
+            app.tftp_status_hwnd = status;
+            app.tftp_toggle_hwnd = toggle;
+            app.refresh_tftp_dialog();
+        }
+    }
+    pump(owner, &mut dlg);
+    if let Some(app) = with_app(owner) {
+        app.tftp_log_hwnd = null_mut();
+        app.tftp_status_hwnd = null_mut();
+        app.tftp_toggle_hwnd = null_mut();
+    }
+}
+
+pub fn session_log(owner: HWND) {
+    let mut dlg = open_dialog(owner, "Session Log / 会话日志", 640, 340);
+    unsafe { build_session_log(&mut dlg) };
+    pump(owner, &mut dlg);
+}
+
+fn seed_session(owner: HWND, editing_id: Option<&str>, quick: bool) -> SessionConfig {
+    if let Some(id) = editing_id {
+        if let Some(app) = with_app(owner) {
+            if let Some(session) = app.store.session_by_id(id) {
+                return session.clone();
+            }
+        }
+    }
+    let mut session = SessionConfig::new_named(if quick { "Quick" } else { "New session" });
+    if let Some(app) = with_app(owner) {
+        session.theme = app.config.theme.clone();
+        session.font_size = app.config.font_size;
+        if let Some(TreeRef::Folder(id)) = app.selected_tree.clone() {
+            if let Some(group) = omnicrt_native::sidebar::virtual_group_name(&id) {
+                session.group = group.to_string();
+            } else {
+                session.parent_id = id;
+            }
+        }
+    }
+    if quick {
+        session.id.clear();
+    }
+    session
+}
+
+fn open_dialog(owner: HWND, title: &str, width: i32, height: i32) -> Dialog {
+    let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+    DLG_DPI.store(dpi, Ordering::Relaxed);
+    let width = dp(dpi, width);
+    let height = dp(dpi, height);
+    let text = wide_z(title);
+    unsafe {
+        EnableWindow(owner, 0);
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME | WS_EX_TOOLWINDOW,
+            w!("OmniCRTDialog"),
+            text.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        Dialog {
+            hwnd,
+            owner,
+            done: false,
+            kind: Kind::Data { path: null_mut() },
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+        }
+    }
+}
+
+fn pump(owner: HWND, dlg: &mut Dialog) {
+    unsafe {
+        SetWindowLongPtrW(dlg.hwnd, GWLP_USERDATA, dlg as *mut Dialog as isize);
+        prepare_dialog(dlg);
+        ShowWindow(dlg.hwnd, SW_SHOW);
+        SetForegroundWindow(dlg.hwnd);
+        RedrawWindow(
+            dlg.hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        UpdateWindow(dlg.hwnd);
+        let mut msg: MSG = zeroed();
+        while !dlg.done {
+            let got = GetMessageW(&mut msg, null_mut(), 0, 0);
+            if got <= 0 {
+                break;
+            }
+            if msg.message == WM_KEYDOWN && msg.wParam == 0x0D && enter_commits(dlg) {
+                commit_default(dlg);
+                continue;
+            }
+            if IsDialogMessageW(dlg.hwnd, &msg) == 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        // Re-enable and activate the owner before destroying the dialog.
+        // Destroying an owned popup while the owner is still disabled makes
+        // Windows activate another top-level window, which drops the main
+        // frame behind other apps or restores a maximized window.
+        // Do not ShowWindow the owner: SW_SHOWNORMAL / SW_RESTORE would
+        // un-maximize it.
+        EnableWindow(owner, 1);
+        SetActiveWindow(owner);
+        SetForegroundWindow(owner);
+        if !dlg.hwnd.is_null() && IsWindow(dlg.hwnd) != 0 {
+            DestroyWindow(dlg.hwnd);
+        }
+        drop_dialog_brushes(dlg);
+        schedule_focus_terminal(owner);
+        trim_working_set();
+    }
+}
+
+unsafe extern "system" fn dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let dlg = &mut *ptr;
+    match msg {
+        WM_CLOSE => {
+            // × / Alt+F4 ends this dialog only. Teardown happens in pump,
+            // after the owner is enabled again. Do not forward WM_CLOSE.
+            dlg.done = true;
+            0
+        }
+        WM_KEYDOWN if wparam == 0x1B => {
+            dlg.done = true;
+            0
+        }
+        WM_ERASEBKGND => {
+            if !dlg.bg_brush.is_null() {
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                FillRect(wparam as _, &rc, dlg.bg_brush);
+            }
+            1
+        }
+        WM_CTLCOLORDLG => dlg.bg_brush as LRESULT,
+        WM_CTLCOLORSTATIC => color_dialog(dlg, wparam as _, true),
+        WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX => color_dialog(dlg, wparam as _, false),
+        WM_CTLCOLORBTN => {
+            if let Some(colors) = dialog_palette(dlg) {
+                SetTextColor(wparam as _, colors.label.to_colorref());
+                SetBkColor(wparam as _, colors.bg.to_colorref());
+                SetBkMode(wparam as _, OPAQUE as i32);
+            }
+            dlg.button_brush as LRESULT
+        }
+        WM_MOUSEACTIVATE => MA_ACTIVATE as LRESULT,
+        WM_DRAWITEM => {
+            let dis = &*(lparam as *const DRAWITEMSTRUCT);
+            if let Some(app) = with_app(dlg.owner) {
+                if is_checkbox_id(dis.CtlID as i32) {
+                    super::chrome::paint_dialog_check(app, dis, check_on(dlg, dis.CtlID as i32));
+                } else {
+                    super::chrome::paint_dialog_button(app, dis, is_primary_id(dis.CtlID as i32));
+                }
+            }
+            1
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xffff) as i32;
+            let code = ((wparam >> 16) & 0xffff) as u32;
+            let ctrl = lparam as HWND;
+            if code == CBN_DROPDOWN && !ctrl.is_null() {
+                SetWindowPos(
+                    ctrl,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
+            on_dialog_command(dlg, id, code);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
+    if id == D_PROTO && code == CBN_SELCHANGE {
+        if let Kind::Session { fields, .. } = &dlg.kind {
+            apply_protocol_visibility(fields);
+        }
+        return;
+    }
+    if code != BN_CLICKED && id != D_OK && id != D_CANCEL {
+        // Menu-less dialog buttons still report BN_CLICKED. Ignore edits.
+        if id != D_CISCO && id != D_HUAWEI && id != D_PING {
+            return;
+        }
+    }
+    if is_checkbox_id(id) && code == BN_CLICKED {
+        let next = !check_on(dlg, id);
+        put_check(dlg, id, next);
+        if let Some(hwnd) = checkbox_hwnd(dlg, id) {
+            unsafe { InvalidateRect(hwnd, null(), 1) };
+        }
+        return;
+    }
+    match id {
+        D_CANCEL => dlg.done = true,
+        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY => commit(dlg, id),
+        D_RUN => {
+            if let Kind::Script { source, .. } = &dlg.kind {
+                let text = get_text(*source);
+                if let Some(app) = with_app(dlg.owner) {
+                    app.run_script(&text);
+                }
+            }
+        }
+        D_STOP => {
+            if let Some(app) = with_app(dlg.owner) {
+                app.stop_script();
+            }
+        }
+        D_CISCO => set_script(dlg, cisco_inspect_template()),
+        D_HUAWEI => set_script(dlg, huawei_save_template()),
+        D_PING => set_script(dlg, loop_ping_template()),
+        D_TFTP_TOGGLE => tftp_toggle(dlg),
+        D_TFTP_REFRESH => {
+            if let Some(app) = with_app(dlg.owner) {
+                app.refresh_tftp_dialog();
+            }
+        }
+        D_TFTP_CLEAR => {
+            if let Some(app) = with_app(dlg.owner) {
+                app.clear_tftp_log();
+                app.refresh_tftp_dialog();
+            }
+        }
+        D_TFTP_OPEN => {
+            if let Some(app) = with_app(dlg.owner) {
+                if let Kind::Tftp { root, .. } = &dlg.kind {
+                    let text = get_text(*root);
+                    app.config.tftp_root = text;
+                }
+                app.open_tftp_folder();
+            }
+        }
+        D_LOG_TOGGLE => session_log_toggle(dlg),
+        D_LOG_SAVE => session_log_save_defaults(dlg),
+        D_LOG_OPEN_DIR => {
+            if let (Kind::SessionLog { dir, .. }, Some(app)) = (&dlg.kind, with_app(dlg.owner)) {
+                app.open_log_folder(&get_text(*dir));
+            }
+        }
+        D_LOG_OPEN_FILE => {
+            if let (Kind::SessionLog { dir, file_name, .. }, Some(app)) =
+                (&dlg.kind, with_app(dlg.owner))
+            {
+                app.open_log_file(&get_text(*dir), &get_text(*file_name));
+            }
+        }
+        _ => {}
+    }
+}
+
+fn set_script(dlg: &Dialog, text: &str) {
+    if let Kind::Script { source, .. } = &dlg.kind {
+        set_text(*source, text);
+    }
+}
+
+fn commit(dlg: &mut Dialog, id: i32) {
+    let send_enter = check_on(dlg, 70);
+    let session_meta = match &dlg.kind {
+        Kind::Session {
+            quick, editing_id, ..
+        } => Some((*quick, editing_id.clone())),
+        _ => None,
+    };
+    if let Some((quick, editing_id)) = session_meta {
+        let mut session = read_session_with_parent(dlg);
+        if quick {
+            session.name = if session.name.is_empty() {
+                session.display_target()
+            } else {
+                session.name.clone()
+            };
+            if let Some(app) = with_app(dlg.owner) {
+                app.open_tab(session);
+            }
+        } else if let Some(app) = with_app(dlg.owner) {
+            if let Some(existing) = editing_id.as_ref() {
+                session.id = existing.clone();
+                if let Some(slot) = app.store.session_by_id_mut(existing) {
+                    let extra = slot.extra.clone();
+                    *slot = session.clone();
+                    slot.extra = extra;
+                }
+            } else {
+                if session.id.is_empty() {
+                    session = SessionConfig {
+                        id: uuid_fallback(),
+                        ..session
+                    };
+                }
+                app.store.sessions.push(session.clone());
+            }
+            let _ = app.store.save_sessions();
+            app.rebuild_tree();
+            if id == D_SAVE_CONNECT {
+                app.open_tab(session);
+            }
+        }
+        dlg.done = true;
+        return;
+    }
+    match &dlg.kind {
+        Kind::Session { .. } => {}
+        Kind::Folder {
+            editing_id,
+            name,
+            parent,
+        } => {
+            let folder_name = get_text(*name);
+            if folder_name.trim().is_empty() {
+                return;
+            }
+            let parent_id = folder_parent_id(dlg.owner, *parent);
+            if let Some(app) = with_app(dlg.owner) {
+                if let Some(id) = editing_id {
+                    if let Some(folder) = app.store.folders.iter_mut().find(|f| f.id == *id) {
+                        folder.name = folder_name;
+                        folder.parent_id = parent_id;
+                    }
+                } else {
+                    app.store
+                        .folders
+                        .push(FolderConfig::new_named(folder_name, parent_id));
+                }
+                let _ = app.store.save_folders();
+                app.rebuild_tree();
+            }
+            dlg.done = true;
+        }
+        Kind::Button {
+            editing_id,
+            label,
+            action,
+            content,
+            group,
+            color,
+            description,
+            send_enter: _,
+        } => {
+            let mut button = QuickButton::new(
+                get_text(*label),
+                combo_text(*action),
+                get_text(*content),
+                get_text(*group),
+            );
+            let color_text = get_text(*color);
+            if !color_text.trim().is_empty() {
+                button.color = color_text;
+            }
+            let description = get_text(*description);
+            if let Some(app) = with_app(dlg.owner) {
+                if let Some(id) = editing_id {
+                    button.id = id.clone();
+                    if let Some(slot) = app.store.buttons.iter_mut().find(|b| b.id == *id) {
+                        let mut extra = slot.extra.clone();
+                        extra.insert("description".into(), serde_json::Value::String(description));
+                        extra.insert("sendEnter".into(), serde_json::Value::Bool(send_enter));
+                        *slot = button;
+                        slot.extra = extra;
+                    }
+                } else {
+                    button
+                        .extra
+                        .insert("description".into(), serde_json::Value::String(description));
+                    button
+                        .extra
+                        .insert("sendEnter".into(), serde_json::Value::Bool(send_enter));
+                    app.store.buttons.push(button);
+                }
+                let _ = app.store.save_buttons();
+                app.fill_group_combo();
+                app.rebuild_quick_buttons();
+                app.layout();
+            }
+            dlg.done = true;
+        }
+        Kind::Data { path } => {
+            let value = get_text(*path);
+            if let Some(app) = with_app(dlg.owner) {
+                app.config.data_dir = value;
+                let _ = app.config.save(&app.config_path);
+                app.reload_store();
+                app.set_status("Data source updated");
+            }
+            dlg.done = true;
+        }
+        Kind::Script { .. } => dlg.done = true,
+        Kind::Tftp { .. } => dlg.done = true,
+        Kind::SessionLog { .. } => dlg.done = true,
+    }
+}
+
+fn uuid_fallback() -> String {
+    SessionConfig::new_named("").id
+}
+
+fn folder_parent_id(owner: HWND, combo: HWND) -> String {
+    let text = combo_text(combo);
+    if text == "(root)" || text.is_empty() {
+        return String::new();
+    }
+    with_app(owner)
+        .and_then(|app| {
+            app.store
+                .folders
+                .iter()
+                .find(|f| f.name == text)
+                .map(|f| f.id.clone())
+        })
+        .unwrap_or_default()
+}
+
+unsafe fn build_session(
+    dlg: &mut Dialog,
+    seed: &SessionConfig,
+    quick: bool,
+    editing_id: Option<&str>,
+) {
+    let hwnd = dlg.hwnd;
+    let mut fields = SessionFields::empty();
+    let mut y_left = 10;
+    let mut y_right = 10;
+    let add = |fields: &mut SessionFields,
+               y: &mut i32,
+               col: i32,
+               label: &str,
+               class: PCWSTR,
+               style: u32,
+               id: i32,
+               serial_only: bool,
+               net_only: bool|
+     -> HWND {
+        let check = style == BS_AUTOCHECKBOX as u32;
+        let combo = class_is(class, w!("COMBOBOX"));
+        let lab = child(hwnd, inst(), w!("STATIC"), label, WS_CHILD | WS_VISIBLE, 0);
+        let ctrl = child(
+            hwnd,
+            inst(),
+            class,
+            "",
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | if combo { WS_CLIPSIBLINGS } else { 0 }
+                | if check { BS_OWNERDRAW as u32 } else { style },
+            id,
+        );
+        let x = if col == 0 { d(12) } else { d(390) };
+        MoveWindow(lab, x, d(*y) + d(3), d(88), d(18), 1);
+        if check {
+            super::chrome::subclass_button(ctrl);
+            MoveWindow(
+                ctrl,
+                x + d(92),
+                d(*y),
+                d(DIALOG_CHECKBOX_PX),
+                d(DIALOG_CHECKBOX_PX),
+                1,
+            );
+        } else {
+            // ComboBox window height includes the dropped list. 22px leaves a 0px list.
+            MoveWindow(
+                ctrl,
+                x + d(92),
+                d(*y),
+                d(250),
+                if combo {
+                    d(220)
+                } else if style & ES_MULTILINE as u32 != 0 {
+                    d(48)
+                } else {
+                    d(22)
+                },
+                1,
+            );
+        }
+        fields.rows.push(Field {
+            label: lab,
+            ctrl,
+            serial_only,
+            net_only,
+        });
+        *y += 26;
+        ctrl
+    };
+
+    fields.name = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Name",
+        w!("EDIT"),
+        edit_style(),
+        100,
+        false,
+        false,
+    );
+    fields.protocol = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Protocol",
+        w!("COMBOBOX"),
+        combo_style(),
+        D_PROTO,
+        false,
+        false,
+    );
+    fields.host = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Host",
+        w!("EDIT"),
+        edit_style(),
+        101,
+        false,
+        true,
+    );
+    fields.port = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Port",
+        w!("EDIT"),
+        edit_style(),
+        102,
+        false,
+        true,
+    );
+    fields.user = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "User",
+        w!("EDIT"),
+        edit_style(),
+        103,
+        false,
+        true,
+    );
+    fields.auth = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Auth",
+        w!("COMBOBOX"),
+        combo_style(),
+        104,
+        false,
+        true,
+    );
+    fields.password = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Password",
+        w!("EDIT"),
+        edit_style() | ES_PASSWORD as u32,
+        105,
+        false,
+        true,
+    );
+    fields.key = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Key",
+        w!("EDIT"),
+        edit_style(),
+        106,
+        false,
+        true,
+    );
+    fields.passphrase = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Passphrase",
+        w!("EDIT"),
+        edit_style() | ES_PASSWORD as u32,
+        107,
+        false,
+        true,
+    );
+    fields.serial = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "COM",
+        w!("COMBOBOX"),
+        WS_VSCROLL | CBS_DROPDOWN as u32,
+        108,
+        true,
+        false,
+    );
+    fields.baud = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Baud",
+        w!("COMBOBOX"),
+        combo_style(),
+        109,
+        true,
+        false,
+    );
+    fields.data_bits = add(
+        &mut fields,
+        &mut y_left,
+        0,
+        "Data bits",
+        w!("EDIT"),
+        edit_style(),
+        110,
+        true,
+        false,
+    );
+
+    fields.stop_bits = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Stop bits",
+        w!("EDIT"),
+        edit_style(),
+        111,
+        true,
+        false,
+    );
+    fields.parity = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Parity",
+        w!("COMBOBOX"),
+        combo_style(),
+        112,
+        true,
+        false,
+    );
+    fields.flow = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Flow",
+        w!("COMBOBOX"),
+        combo_style(),
+        113,
+        true,
+        false,
+    );
+    fields.encoding = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Encoding",
+        w!("COMBOBOX"),
+        combo_style(),
+        114,
+        false,
+        false,
+    );
+    fields.term = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Term",
+        w!("EDIT"),
+        edit_style(),
+        115,
+        false,
+        false,
+    );
+    fields.keepalive = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Keepalive",
+        w!("EDIT"),
+        edit_style(),
+        116,
+        false,
+        false,
+    );
+    fields.anti = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Anti-idle",
+        w!("BUTTON"),
+        BS_AUTOCHECKBOX as u32,
+        117,
+        false,
+        false,
+    );
+    fields.interval = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Idle sec",
+        w!("EDIT"),
+        edit_style(),
+        118,
+        false,
+        false,
+    );
+    fields.idle = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Idle text",
+        w!("EDIT"),
+        edit_style(),
+        119,
+        false,
+        false,
+    );
+    fields.log_mode = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Log mode",
+        w!("COMBOBOX"),
+        combo_style(),
+        120,
+        false,
+        false,
+    );
+    fields.auto_log = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Auto log",
+        w!("BUTTON"),
+        BS_AUTOCHECKBOX as u32,
+        121,
+        false,
+        false,
+    );
+    fields.log_ts = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Log time",
+        w!("BUTTON"),
+        BS_AUTOCHECKBOX as u32,
+        122,
+        false,
+        false,
+    );
+    fields.theme = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Theme",
+        w!("COMBOBOX"),
+        combo_style(),
+        123,
+        false,
+        false,
+    );
+    fields.cursor = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Cursor",
+        w!("COMBOBOX"),
+        combo_style(),
+        124,
+        false,
+        false,
+    );
+    fields.blink = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Blink",
+        w!("BUTTON"),
+        BS_AUTOCHECKBOX as u32,
+        125,
+        false,
+        false,
+    );
+    fields.folder = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Folder",
+        w!("COMBOBOX"),
+        combo_style(),
+        126,
+        false,
+        false,
+    );
+    fields.group = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Group",
+        w!("EDIT"),
+        edit_style(),
+        127,
+        false,
+        false,
+    );
+    fields.timestamps = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Timestamps",
+        w!("BUTTON"),
+        BS_AUTOCHECKBOX as u32,
+        128,
+        false,
+        false,
+    );
+    fields.font = add(
+        &mut fields,
+        &mut y_right,
+        1,
+        "Font px",
+        w!("EDIT"),
+        edit_style(),
+        129,
+        false,
+        false,
+    );
+
+    fill_session_controls(dlg, &fields, seed);
+    apply_protocol_visibility(&fields);
+
+    let by = 540;
+    if quick {
+        place_button(hwnd, D_CONNECT, "Connect", 12, by, 100);
+    } else {
+        place_button(hwnd, D_OK, "Save", 12, by, 90);
+        place_button(hwnd, D_SAVE_CONNECT, "Save & Connect", 110, by, 130);
+    }
+    place_button(hwnd, D_CANCEL, "Cancel", 250, by, 90);
+    apply_font(dlg.owner, hwnd);
+    SetFocus(fields.name);
+    dlg.kind = Kind::Session {
+        quick,
+        editing_id: editing_id.map(|s| s.to_string()),
+        fields,
+    };
+}
+
+fn fill_session_controls(dlg: &mut Dialog, fields: &SessionFields, seed: &SessionConfig) {
+    let owner = dlg.owner;
+    set_text(fields.name, &seed.name);
+    for item in ["ssh", "telnet", "serial"] {
+        combo_add(fields.protocol, item);
+    }
+    select_combo(fields.protocol, &seed.protocol);
+    set_text(fields.host, &seed.host);
+    set_text(fields.port, &seed.effective_port().to_string());
+    set_text(fields.user, &seed.username);
+    for item in ["password", "key"] {
+        combo_add(fields.auth, item);
+    }
+    select_combo(fields.auth, &seed.auth_type);
+    set_text(fields.password, &seed.password);
+    set_text(fields.key, &seed.private_key);
+    set_text(fields.passphrase, &seed.passphrase);
+    for port in list_ports() {
+        combo_add(fields.serial, &port.friendly);
+    }
+    if !seed.serial_port.is_empty() {
+        set_text(fields.serial, &seed.serial_port);
+    }
+    for baud in BAUD_RATES {
+        combo_add(fields.baud, &baud.to_string());
+    }
+    select_combo(fields.baud, &seed.baud_rate.to_string());
+    set_text(fields.data_bits, &seed.data_bits.to_string());
+    set_text(fields.stop_bits, &seed.stop_bits.to_string());
+    for item in ["none", "even", "odd"] {
+        combo_add(fields.parity, item);
+    }
+    select_combo(fields.parity, &seed.parity);
+    for item in ["none", "software", "hardware"] {
+        combo_add(fields.flow, item);
+    }
+    select_combo(fields.flow, &seed.flow_control);
+    for item in ["utf-8", "gbk", "gb2312", "big5"] {
+        combo_add(fields.encoding, item);
+    }
+    select_combo(fields.encoding, &seed.encoding);
+    set_text(fields.term, &seed.terminal_type);
+    set_text(fields.keepalive, &seed.keep_alive_interval.to_string());
+    put_check(dlg, 117, seed.anti_idle_enabled);
+    set_text(fields.interval, &seed.anti_idle_interval.to_string());
+    set_text(fields.idle, &seed.anti_idle_string);
+    for item in ["clean", "raw"] {
+        combo_add(fields.log_mode, item);
+    }
+    select_combo(fields.log_mode, &seed.log_mode);
+    put_check(dlg, 121, seed.auto_log);
+    put_check(dlg, 122, seed.log_timestamp_enabled);
+    for theme in THEMES {
+        combo_add(fields.theme, theme.id);
+    }
+    select_combo(fields.theme, &seed.theme);
+    for item in ["block", "underline", "bar"] {
+        combo_add(fields.cursor, item);
+    }
+    select_combo(fields.cursor, &seed.cursor_style);
+    put_check(dlg, 125, seed.cursor_blink);
+    combo_add(fields.folder, "(root)");
+    if let Some(app) = with_app(owner) {
+        for folder in &app.store.folders {
+            combo_add(fields.folder, &folder.name);
+        }
+        let parent_name = app
+            .store
+            .folders
+            .iter()
+            .find(|f| f.id == seed.parent_id)
+            .map(|f| f.name.clone())
+            .unwrap_or_else(|| "(root)".into());
+        select_combo(fields.folder, &parent_name);
+    }
+    set_text(fields.group, &seed.group);
+    put_check(dlg, 128, seed.timestamp_enabled);
+    set_text(fields.font, &format!("{}", seed.font_size as i32));
+}
+
+fn read_session(dlg: &Dialog, fields: &SessionFields) -> SessionConfig {
+    let mut session = SessionConfig::new_named(get_text(fields.name));
+    session.protocol = combo_text(fields.protocol);
+    session.host = get_text(fields.host);
+    session.port = get_text(fields.port).parse().unwrap_or(0);
+    session.username = get_text(fields.user);
+    session.auth_type = combo_text(fields.auth);
+    session.password = get_text(fields.password);
+    session.private_key = get_text(fields.key);
+    session.passphrase = get_text(fields.passphrase);
+    session.serial_port = serial_name(&get_text(fields.serial));
+    session.baud_rate = combo_text(fields.baud).parse().unwrap_or(9600);
+    session.data_bits = get_text(fields.data_bits).parse().unwrap_or(8);
+    session.stop_bits = get_text(fields.stop_bits).parse().unwrap_or(1);
+    session.parity = combo_text(fields.parity);
+    session.flow_control = combo_text(fields.flow);
+    session.encoding = combo_text(fields.encoding);
+    session.terminal_type = get_text(fields.term);
+    session.keep_alive_interval = get_text(fields.keepalive).parse().unwrap_or(30);
+    session.anti_idle_enabled = check_on(dlg, 117);
+    session.anti_idle_interval = get_text(fields.interval).parse().unwrap_or(60);
+    session.anti_idle_string = get_text(fields.idle);
+    session.log_mode = combo_text(fields.log_mode);
+    session.auto_log = check_on(dlg, 121);
+    session.log_timestamp_enabled = check_on(dlg, 122);
+    session.theme = combo_text(fields.theme);
+    session.cursor_style = combo_text(fields.cursor);
+    session.cursor_blink = check_on(dlg, 125);
+    session.group = get_text(fields.group);
+    session.timestamp_enabled = check_on(dlg, 128);
+    session.font_size = get_text(fields.font).parse().unwrap_or(14.0);
+    session.parent_id = String::new();
+    // parent resolved by caller context is stored as folder name; map below if possible
+    session
+}
+
+fn serial_name(text: &str) -> String {
+    // Friendly labels look like "COM3 (USB Serial)". Keep the port token.
+    text.split_whitespace().next().unwrap_or(text).to_string()
+}
+
+fn apply_protocol_visibility(fields: &SessionFields) {
+    let serial = combo_text(fields.protocol) == "serial";
+    for row in &fields.rows {
+        let show = if row.serial_only {
+            serial
+        } else if row.net_only {
+            !serial
+        } else {
+            true
+        };
+        unsafe {
+            ShowWindow(row.label, if show { SW_SHOW } else { SW_HIDE });
+            ShowWindow(row.ctrl, if show { SW_SHOW } else { SW_HIDE });
+        }
+    }
+}
+
+unsafe fn build_folder(dlg: &mut Dialog, editing_id: Option<&str>) {
+    let hwnd = dlg.hwnd;
+    let name = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        40,
+    );
+    let parent = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        41,
+    );
+    label(hwnd, "Name", 12, 16);
+    MoveWindow(name, d(100), d(12), d(280), d(22), 1);
+    label(hwnd, "Parent", 12, 48);
+    MoveWindow(parent, d(100), d(44), d(280), d(220), 1);
+    combo_add(parent, "(root)");
+    let mut current_name = String::new();
+    let mut current_parent = "(root)".to_string();
+    if let Some(app) = with_app(dlg.owner) {
+        for folder in &app.store.folders {
+            if editing_id != Some(folder.id.as_str()) {
+                combo_add(parent, &folder.name);
+            }
+        }
+        if let Some(id) = editing_id {
+            if let Some(folder) = app.store.folders.iter().find(|f| f.id == id) {
+                current_name = folder.name.clone();
+                current_parent = app
+                    .store
+                    .folders
+                    .iter()
+                    .find(|f| f.id == folder.parent_id)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| "(root)".into());
+            }
+        }
+    }
+    set_text(name, &current_name);
+    select_combo(parent, &current_parent);
+    place_button(hwnd, D_OK, "Save", 100, 100, 90);
+    place_button(hwnd, D_CANCEL, "Cancel", 200, 100, 90);
+    apply_font(dlg.owner, hwnd);
+    SetFocus(name);
+    dlg.kind = Kind::Folder {
+        editing_id: editing_id.map(|s| s.to_string()),
+        name,
+        parent,
+    };
+}
+
+unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
+    let hwnd = dlg.hwnd;
+    let label_edit = edit(hwnd, 110, 12);
+    let action = combo(hwnd, 110, 42);
+    let content = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32,
+        50,
+    );
+    let group = edit(hwnd, 110, 168);
+    let color = edit(hwnd, 110, 198);
+    let description = edit(hwnd, 110, 228);
+    let send_enter = child(
+        hwnd,
+        inst(),
+        w!("BUTTON"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        70,
+    );
+    super::chrome::subclass_button(send_enter);
+    label(hwnd, "Label", 12, 16);
+    label(hwnd, "Action", 12, 46);
+    label(hwnd, "Command", 12, 76);
+    MoveWindow(content, d(110), d(72), d(410), d(84), 1);
+    label(hwnd, "Group", 12, 172);
+    label(hwnd, "Color", 12, 202);
+    label(hwnd, "Description", 12, 232);
+    label(hwnd, "Send Enter", 12, 262);
+    MoveWindow(send_enter, d(110), d(258), d(22), d(22), 1);
+    for item in ["send", "hex", "script"] {
+        combo_add(action, item);
+    }
+    let mut seed = QuickButton::new("", "send", "", "");
+    if let (Some(id), Some(app)) = (editing_id, with_app(dlg.owner)) {
+        if let Some(found) = app.store.buttons.iter().find(|b| b.id == id) {
+            seed = found.clone();
+        }
+    }
+    set_text(label_edit, &seed.label);
+    select_combo(action, &seed.action);
+    set_text(content, &seed.content);
+    set_text(group, &seed.group);
+    set_text(color, &seed.color);
+    set_text(
+        description,
+        seed.extra
+            .get("description")
+            .and_then(|v| v.as_str())
+            .unwrap_or(""),
+    );
+    put_check(
+        dlg,
+        70,
+        seed.extra
+            .get("sendEnter")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+    );
+    place_button(hwnd, D_OK, "Save", 110, 300, 90);
+    place_button(hwnd, D_CANCEL, "Cancel", 210, 300, 90);
+    apply_font(dlg.owner, hwnd);
+    SetFocus(label_edit);
+    dlg.kind = Kind::Button {
+        editing_id: editing_id.map(|s| s.to_string()),
+        label: label_edit,
+        action,
+        content,
+        group,
+        color,
+        description,
+        send_enter,
+    };
+}
+
+unsafe fn build_script(dlg: &mut Dialog) {
+    let hwnd = dlg.hwnd;
+    place_button(hwnd, D_CISCO, "Cisco", 12, 10, 80);
+    place_button(hwnd, D_HUAWEI, "Huawei", 98, 10, 80);
+    place_button(hwnd, D_PING, "Ping", 184, 10, 80);
+    let source = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        cisco_inspect_template(),
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_WANTRETURN as u32,
+        60,
+    );
+    let log = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_READONLY as u32,
+        61,
+    );
+    MoveWindow(source, d(12), d(42), d(600), d(220), 1);
+    MoveWindow(log, d(12), d(272), d(600), d(160), 1);
+    place_button(hwnd, D_RUN, "Run", 12, 444, 80);
+    place_button(hwnd, D_STOP, "Stop", 100, 444, 80);
+    place_button(hwnd, D_CANCEL, "Close", 188, 444, 80);
+    apply_font(dlg.owner, hwnd);
+    dlg.kind = Kind::Script { source, log };
+}
+
+unsafe fn build_data(dlg: &mut Dialog) {
+    let hwnd = dlg.hwnd;
+    label(hwnd, "config.json dataDir", 12, 16);
+    let path = edit(hwnd, 12, 40);
+    MoveWindow(path, d(12), d(40), d(520), d(22), 1);
+    if let Some(app) = with_app(dlg.owner) {
+        set_text(path, &app.config.data_dir);
+    }
+    place_button(hwnd, D_APPLY, "Apply", 12, 80, 90);
+    place_button(hwnd, D_CANCEL, "Cancel", 112, 80, 90);
+    apply_font(dlg.owner, hwnd);
+    dlg.kind = Kind::Data { path };
+}
+
+unsafe fn build_tftp(dlg: &mut Dialog) {
+    let hwnd = dlg.hwnd;
+    wide_label(hwnd, "Bind IP / 绑定地址", 12, 14, 180);
+    let bind = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWN as u32,
+        80,
+    );
+    MoveWindow(bind, d(200), d(12), d(220), d(220), 1);
+    wide_label(hwnd, "Port / 端口", 440, 14, 80);
+    let port = edit(hwnd, 520, 12);
+    MoveWindow(port, d(520), d(12), d(80), d(22), 1);
+
+    wide_label(hwnd, "Root Dir / 根目录", 12, 48, 180);
+    let root = edit(hwnd, 200, 46);
+    MoveWindow(root, d(200), d(46), d(300), d(22), 1);
+    place_button(hwnd, D_TFTP_OPEN, "Open Folder", 510, 42, 100);
+
+    let upload = tftp_check(hwnd, 71, 12, 84);
+    wide_label(hwnd, "Allow Upload (WRQ)", 40, 86, 180);
+    let download = tftp_check(hwnd, 72, 230, 84);
+    wide_label(hwnd, "Allow Download (RRQ)", 258, 86, 190);
+    let overwrite = tftp_check(hwnd, 73, 460, 84);
+    wide_label(hwnd, "Overwrite existing", 488, 86, 140);
+    let _ = (upload, download, overwrite);
+
+    let toggle = child(
+        hwnd,
+        inst(),
+        w!("BUTTON"),
+        "Start",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        D_TFTP_TOGGLE,
+    );
+    super::chrome::subclass_button(toggle);
+    MoveWindow(toggle, d(12), d(118), d(90), d(28), 1);
+    let status = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "Stopped",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    MoveWindow(status, d(116), d(124), d(480), d(20), 1);
+
+    wide_label(hwnd, "Transfer Log / 传输日志", 12, 156, 220);
+    let log = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_READONLY as u32,
+        81,
+    );
+    MoveWindow(log, d(12), d(178), d(600), d(250), 1);
+    place_button(hwnd, D_TFTP_REFRESH, "Refresh", 12, 442, 90);
+    place_button(hwnd, D_TFTP_CLEAR, "Clear", 110, 442, 90);
+    place_button(hwnd, D_CANCEL, "Close", 210, 442, 90);
+
+    let mut bind_text = "0.0.0.0".to_string();
+    let mut port_text = "69".to_string();
+    let mut root_text = String::new();
+    let mut upload_on = true;
+    let mut download_on = true;
+    let mut overwrite_on = true;
+    if let Some(app) = with_app(dlg.owner) {
+        bind_text = app.config.tftp_bind.clone();
+        port_text = app.config.tftp_port.to_string();
+        root_text = if app.config.tftp_root.trim().is_empty() {
+            app.tftp_root_path().display().to_string()
+        } else {
+            app.config.tftp_root.clone()
+        };
+        upload_on = app.config.tftp_allow_upload;
+        download_on = app.config.tftp_allow_download;
+        overwrite_on = app.config.tftp_overwrite;
+    }
+    for addr in suggested_bind_addrs() {
+        combo_add(bind, &addr);
+    }
+    if !suggested_bind_addrs().iter().any(|a| a == &bind_text) {
+        combo_add(bind, &bind_text);
+    }
+    select_combo(bind, &bind_text);
+    set_text(bind, &bind_text);
+    set_text(port, &port_text);
+    set_text(root, &root_text);
+    put_check(dlg, 71, upload_on);
+    put_check(dlg, 72, download_on);
+    put_check(dlg, 73, overwrite_on);
+    apply_font(dlg.owner, hwnd);
+    dlg.kind = Kind::Tftp {
+        bind,
+        port,
+        root,
+        status,
+        log,
+        toggle,
+    };
+}
+
+unsafe fn wide_label(parent: HWND, text: &str, x: i32, y: i32, w: i32) {
+    let h = child(parent, inst(), w!("STATIC"), text, WS_CHILD | WS_VISIBLE, 0);
+    MoveWindow(h, d(x), d(y), d(w), d(18), 1);
+}
+
+unsafe fn tftp_check(parent: HWND, id: i32, x: i32, y: i32) -> HWND {
+    let h = child(
+        parent,
+        inst(),
+        w!("BUTTON"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        id,
+    );
+    super::chrome::subclass_button(h);
+    MoveWindow(h, d(x), d(y), d(22), d(22), 1);
+    h
+}
+
+fn tftp_toggle(dlg: &mut Dialog) {
+    let Kind::Tftp {
+        bind,
+        port,
+        root,
+        status,
+        ..
+    } = dlg.kind
+    else {
+        return;
+    };
+    let bind_text = get_text(bind);
+    let port_text = get_text(port);
+    let root_text = get_text(root);
+    let upload = check_on(dlg, 71);
+    let download = check_on(dlg, 72);
+    let overwrite = check_on(dlg, 73);
+    let port_num = port_text.trim().parse::<u16>().unwrap_or(0);
+    let Some(app) = with_app(dlg.owner) else {
+        return;
+    };
+    let was_running = app.tftp_running();
+    app.save_tftp_settings(bind_text, port_num, root_text, upload, download, overwrite);
+    if was_running {
+        app.stop_tftp();
+        app.refresh_tftp_dialog();
+        set_text(status, "Stopped");
+        return;
+    }
+    if port_num == 0 {
+        app.refresh_tftp_dialog();
+        set_text(status, "Port must be 1-65535");
+        return;
+    }
+    match app.start_tftp() {
+        Ok(()) => app.refresh_tftp_dialog(),
+        Err(err) => {
+            set_text(status, &err);
+            app.set_status(&err);
+        }
+    }
+}
+
+unsafe fn build_session_log(dlg: &mut Dialog) {
+    let hwnd = dlg.hwnd;
+    let status = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "Not logging",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    MoveWindow(status, d(12), d(12), d(600), d(20), 1);
+
+    wide_label(hwnd, "Log Dir / 日志目录", 12, 42, 180);
+    let dir = edit(hwnd, 200, 40);
+    MoveWindow(dir, d(200), d(40), d(300), d(22), 1);
+    place_button(hwnd, D_LOG_OPEN_DIR, "Open Folder", 510, 36, 100);
+
+    wide_label(hwnd, "File Name / 日志文件名", 12, 76, 180);
+    let file_name = edit(hwnd, 200, 74);
+    MoveWindow(file_name, d(200), d(74), d(410), d(22), 1);
+
+    wide_label(hwnd, "Log Mode / 日志模式", 12, 110, 180);
+    let mode = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        82,
+    );
+    MoveWindow(mode, d(200), d(106), d(180), d(220), 1);
+    for item in ["clean", "raw", "both"] {
+        combo_add(mode, item);
+    }
+
+    let timestamps = tftp_check(hwnd, 74, 200, 144);
+    wide_label(hwnd, "Include Timestamps / 包含时间戳", 228, 146, 240);
+    let _ = timestamps;
+
+    let toggle = child(
+        hwnd,
+        inst(),
+        w!("BUTTON"),
+        "Start Logging",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        D_LOG_TOGGLE,
+    );
+    super::chrome::subclass_button(toggle);
+    MoveWindow(toggle, d(12), d(184), d(130), d(28), 1);
+    place_button(hwnd, D_LOG_SAVE, "Save Defaults", 150, 184, 120);
+    place_button(hwnd, D_LOG_OPEN_FILE, "Open Log File", 280, 184, 120);
+    place_button(hwnd, D_CANCEL, "Close", 410, 184, 90);
+
+    let mut dir_text = String::new();
+    let mut file_text = String::new();
+    let mut mode_text = "clean".to_string();
+    let mut stamps = false;
+    let mut logging = false;
+    let mut status_text = "No active session — default settings only".to_string();
+    if let Some(app) = with_app(dlg.owner) {
+        dir_text = if app.config.log_dir.trim().is_empty() {
+            app.default_log_dir().display().to_string()
+        } else {
+            app.config.log_dir.clone()
+        };
+        mode_text = if matches!(app.config.log_mode.as_str(), "raw" | "clean" | "both") {
+            app.config.log_mode.clone()
+        } else {
+            "clean".into()
+        };
+        stamps = app.config.log_timestamps;
+        if let Some(tab) = app.active() {
+            logging = tab.logging;
+            if logging {
+                if matches!(tab.session.log_mode.as_str(), "raw" | "clean" | "both") {
+                    mode_text = tab.session.log_mode.clone();
+                }
+                stamps = tab.session.log_timestamp_enabled;
+                if !tab.log_path.is_empty() {
+                    if let Some(name) = std::path::Path::new(&tab.log_path).file_name() {
+                        file_text = name.to_string_lossy().into_owned();
+                    }
+                    if let Some(parent) = std::path::Path::new(&tab.log_path).parent() {
+                        dir_text = parent.display().to_string();
+                    }
+                }
+            }
+        }
+        if file_text.is_empty() {
+            file_text = app.suggested_log_filename();
+        }
+        status_text = app.log_status_line();
+    }
+    set_text(dir, &dir_text);
+    set_text(file_name, &file_text);
+    select_combo(mode, &mode_text);
+    put_check(dlg, 74, stamps);
+    set_text(status, &status_text);
+    if logging {
+        set_text(toggle, "Stop Logging");
+    }
+    apply_font(dlg.owner, hwnd);
+    dlg.kind = Kind::SessionLog {
+        dir,
+        file_name,
+        mode,
+        status,
+        toggle,
+    };
+}
+
+fn session_log_fields(dlg: &Dialog) -> Option<(String, String, String, bool, HWND)> {
+    let Kind::SessionLog {
+        dir,
+        file_name,
+        mode,
+        status,
+        ..
+    } = &dlg.kind
+    else {
+        return None;
+    };
+    Some((
+        get_text(*dir),
+        get_text(*file_name),
+        combo_text(*mode),
+        check_on(dlg, 74),
+        *status,
+    ))
+}
+
+fn session_log_save_defaults(dlg: &Dialog) {
+    let Some((dir, _, mode, stamps, status)) = session_log_fields(dlg) else {
+        return;
+    };
+    if let Some(app) = with_app(dlg.owner) {
+        app.save_log_defaults(dir, mode, stamps);
+        let line = app.log_status_line();
+        set_text(status, &line);
+        app.set_status("Log defaults saved");
+    }
+}
+
+fn session_log_toggle(dlg: &mut Dialog) {
+    let Some((dir, file_name, mode, stamps, status)) = session_log_fields(dlg) else {
+        return;
+    };
+    let Some(app) = with_app(dlg.owner) else {
+        return;
+    };
+    app.save_log_defaults(dir.clone(), mode.clone(), stamps);
+    let logging = app.active().map(|tab| tab.logging).unwrap_or(false);
+    if logging {
+        app.stop_session_log();
+        set_text(status, &app.log_status_line());
+        if let Kind::SessionLog { toggle, .. } = dlg.kind {
+            set_text(toggle, "Start Logging");
+        }
+        return;
+    }
+    match app.start_session_log(&dir, &file_name, &mode, stamps) {
+        Ok(path) => {
+            set_text(status, &format!("Logging to: {}", path.display()));
+            if let Kind::SessionLog { toggle, .. } = dlg.kind {
+                set_text(toggle, "Stop Logging");
+            }
+        }
+        Err(err) => {
+            set_text(status, &err);
+            app.set_status(&err);
+        }
+    }
+}
+
+fn edit_style() -> u32 {
+    WS_BORDER | ES_AUTOHSCROLL as u32
+}
+
+fn combo_style() -> u32 {
+    WS_VSCROLL | CBS_DROPDOWNLIST as u32
+}
+
+unsafe fn edit(parent: HWND, x: i32, y: i32) -> HWND {
+    let h = child(
+        parent,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | edit_style(),
+        0,
+    );
+    MoveWindow(h, d(x), d(y), d(280), d(22), 1);
+    h
+}
+
+unsafe fn combo(parent: HWND, x: i32, y: i32) -> HWND {
+    let h = child(
+        parent,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | combo_style(),
+        0,
+    );
+    MoveWindow(h, d(x), d(y), d(180), d(220), 1);
+    h
+}
+
+unsafe fn label(parent: HWND, text: &str, x: i32, y: i32) {
+    let h = child(parent, inst(), w!("STATIC"), text, WS_CHILD | WS_VISIBLE, 0);
+    MoveWindow(h, d(x), d(y), d(90), d(18), 1);
+}
+
+unsafe fn place_button(parent: HWND, id: i32, text: &str, x: i32, y: i32, w: i32) {
+    let h = child(
+        parent,
+        inst(),
+        w!("BUTTON"),
+        text,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        id,
+    );
+    super::chrome::subclass_button(h);
+    MoveWindow(h, d(x), d(y), d(w), d(28), 1);
+}
+
+fn inst() -> HINSTANCE {
+    unsafe { GetModuleHandleW(null()) }
+}
+
+fn select_combo(hwnd: HWND, value: &str) {
+    unsafe {
+        let count = SendMessageW(hwnd, CB_GETCOUNT, 0, 0);
+        for i in 0..count {
+            SendMessageW(hwnd, CB_SETCURSEL, i as usize, 0);
+            if combo_text(hwnd) == value {
+                return;
+            }
+        }
+        if count > 0 {
+            SendMessageW(hwnd, CB_SETCURSEL, 0, 0);
+        }
+    }
+}
+
+fn apply_font(owner: HWND, dialog: HWND) {
+    let Some(app) = with_app(owner) else {
+        return;
+    };
+    let font = app.ui_font as usize;
+    unsafe {
+        let mut child_hwnd = GetWindow(dialog, GW_CHILD);
+        while !child_hwnd.is_null() {
+            SendMessageW(child_hwnd, WM_SETFONT, font, 1);
+            child_hwnd = GetWindow(child_hwnd, GW_HWNDNEXT);
+        }
+    }
+}
+
+impl SessionFields {
+    fn empty() -> Self {
+        Self {
+            name: null_mut(),
+            protocol: null_mut(),
+            host: null_mut(),
+            port: null_mut(),
+            user: null_mut(),
+            auth: null_mut(),
+            password: null_mut(),
+            key: null_mut(),
+            passphrase: null_mut(),
+            serial: null_mut(),
+            baud: null_mut(),
+            data_bits: null_mut(),
+            stop_bits: null_mut(),
+            parity: null_mut(),
+            flow: null_mut(),
+            encoding: null_mut(),
+            term: null_mut(),
+            keepalive: null_mut(),
+            anti: null_mut(),
+            interval: null_mut(),
+            idle: null_mut(),
+            log_mode: null_mut(),
+            auto_log: null_mut(),
+            log_ts: null_mut(),
+            theme: null_mut(),
+            cursor: null_mut(),
+            blink: null_mut(),
+            folder: null_mut(),
+            group: null_mut(),
+            timestamps: null_mut(),
+            font: null_mut(),
+            rows: Vec::new(),
+        }
+    }
+}
+
+// Session parent folder is chosen in the dialog; map the combo after read.
+fn read_session_with_parent(dlg: &Dialog) -> SessionConfig {
+    let Kind::Session { fields, .. } = &dlg.kind else {
+        return SessionConfig::new_named("");
+    };
+    let mut session = read_session(dlg, fields);
+    session.parent_id = folder_parent_id(dlg.owner, fields.folder);
+    session
+}
+
+fn class_is(class: PCWSTR, expected: PCWSTR) -> bool {
+    unsafe {
+        let mut i = 0;
+        loop {
+            let a = *class.add(i);
+            let b = *expected.add(i);
+            if a != b {
+                return false;
+            }
+            if a == 0 {
+                return true;
+            }
+            i += 1;
+        }
+    }
+}
+
+fn put_check(dlg: &mut Dialog, id: i32, on: bool) {
+    if let Some(slot) = dlg.checks.iter_mut().find(|(existing, _)| *existing == id) {
+        slot.1 = on;
+    } else {
+        dlg.checks.push((id, on));
+    }
+}
+
+fn check_on(dlg: &Dialog, id: i32) -> bool {
+    dlg.checks
+        .iter()
+        .find(|(existing, _)| *existing == id)
+        .map(|(_, on)| *on)
+        .unwrap_or(false)
+}
+
+fn dialog_palette(dlg: &Dialog) -> Option<omnicrt_native::theme::DialogColors> {
+    with_app(dlg.owner).map(|app| dialog_colors(theme_by_id(app.active_theme_id())))
+}
+
+unsafe fn prepare_dialog(dlg: &mut Dialog) {
+    let Some(colors) = dialog_palette(dlg) else {
+        return;
+    };
+    dlg.bg_brush = CreateSolidBrush(colors.bg.to_colorref());
+    dlg.field_brush = CreateSolidBrush(colors.field.to_colorref());
+    dlg.button_brush = CreateSolidBrush(colors.button.to_colorref());
+    let dark: i32 = if colors.dark { 1 } else { 0 };
+    let _ = DwmSetWindowAttribute(
+        dlg.hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+        &dark as *const i32 as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+    let _ = DwmSetWindowAttribute(
+        dlg.hwnd,
+        19,
+        &dark as *const i32 as *const _,
+        std::mem::size_of::<i32>() as u32,
+    );
+}
+
+unsafe fn drop_dialog_brushes(dlg: &mut Dialog) {
+    for brush in [dlg.bg_brush, dlg.field_brush, dlg.button_brush] {
+        if !brush.is_null() {
+            DeleteObject(brush as _);
+        }
+    }
+    dlg.bg_brush = null_mut();
+    dlg.field_brush = null_mut();
+    dlg.button_brush = null_mut();
+}
+
+unsafe fn color_dialog(dlg: &Dialog, hdc: HDC, label: bool) -> LRESULT {
+    let Some(colors) = dialog_palette(dlg) else {
+        return dlg.bg_brush as LRESULT;
+    };
+    if label {
+        SetTextColor(hdc, colors.label.to_colorref());
+        SetBkColor(hdc, colors.bg.to_colorref());
+        SetBkMode(hdc, TRANSPARENT as i32);
+        dlg.bg_brush as LRESULT
+    } else {
+        SetTextColor(hdc, colors.field_text.to_colorref());
+        SetBkColor(hdc, colors.field.to_colorref());
+        SetBkMode(hdc, OPAQUE as i32);
+        dlg.field_brush as LRESULT
+    }
+}
+
+fn is_checkbox_id(id: i32) -> bool {
+    matches!(id, 70 | 71 | 72 | 73 | 74 | 117 | 121 | 122 | 125 | 128)
+}
+
+fn is_primary_id(id: i32) -> bool {
+    matches!(
+        id,
+        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE
+    )
+}
+
+fn checkbox_hwnd(dlg: &Dialog, id: i32) -> Option<HWND> {
+    match &dlg.kind {
+        Kind::Session { fields, .. } => Some(match id {
+            117 => fields.anti,
+            121 => fields.auto_log,
+            122 => fields.log_ts,
+            125 => fields.blink,
+            128 => fields.timestamps,
+            _ => return None,
+        }),
+        Kind::Button { send_enter, .. } if id == 70 => Some(*send_enter),
+        Kind::Tftp { .. } if matches!(id, 71 | 72 | 73) => checkbox_by_id(dlg.hwnd, id),
+        Kind::SessionLog { .. } if id == 74 => checkbox_by_id(dlg.hwnd, id),
+        _ => None,
+    }
+}
+
+fn checkbox_by_id(dialog: HWND, id: i32) -> Option<HWND> {
+    unsafe {
+        let hwnd = GetDlgItem(dialog, id);
+        if hwnd.is_null() {
+            None
+        } else {
+            Some(hwnd)
+        }
+    }
+}
+
+fn enter_commits(dlg: &Dialog) -> bool {
+    unsafe {
+        let focus = GetFocus();
+        if focus.is_null() {
+            return true;
+        }
+        let style = GetWindowLongW(focus, GWL_STYLE) as u32;
+        style & ES_MULTILINE as u32 == 0
+    }
+    .then_some(())
+    .map(|_| match &dlg.kind {
+        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } => false,
+        _ => true,
+    })
+    .unwrap_or(false)
+}
+
+fn commit_default(dlg: &mut Dialog) {
+    let id = match &dlg.kind {
+        Kind::Session { quick: true, .. } => D_CONNECT,
+        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } => D_OK,
+        Kind::Data { .. } => D_APPLY,
+        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } => return,
+    };
+    commit(dlg, id);
+}
