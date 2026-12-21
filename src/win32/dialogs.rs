@@ -1167,7 +1167,7 @@ fn fill_session_controls(dlg: &mut Dialog, fields: &SessionFields, seed: &Sessio
         combo_add(fields.theme, theme.id);
     }
     select_combo(fields.theme, &seed.theme);
-    for item in ["block", "underline", "bar"] {
+    for item in ["bar", "block", "underline"] {
         combo_add(fields.cursor, item);
     }
     select_combo(fields.cursor, &seed.cursor_style);

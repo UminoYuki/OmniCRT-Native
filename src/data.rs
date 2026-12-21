@@ -56,7 +56,7 @@ fn default_font_size() -> f32 {
     14.0
 }
 fn default_cursor() -> String {
-    "block".into()
+    "bar".into()
 }
 fn default_true() -> bool {
     true

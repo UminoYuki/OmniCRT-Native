@@ -189,6 +189,10 @@ impl Backend {
         let _ = self.cmd_tx.send(cmd);
     }
 
+    pub fn sender(&self) -> crossbeam_channel::Sender<BackendCmd> {
+        self.cmd_tx.clone()
+    }
+
     pub fn try_recv(&self) -> Option<BackendEvt> {
         self.evt_rx.try_recv().ok()
     }

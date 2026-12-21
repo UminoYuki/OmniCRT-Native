@@ -13,7 +13,7 @@ use omnicrt_native::data::{SessionConfig, Store};
 use omnicrt_native::sidebar::{build_sidebar, is_virtual_folder, SidebarNode};
 use omnicrt_native::tftp::{TftpServer, TftpSettings};
 use omnicrt_native::theme::{theme_by_id, THEMES};
-use omnicrt_native::unescape::{parse_hex, unescape};
+use omnicrt_native::unescape::{parse_hex, unescape_steps, SendStep};
 use std::mem::{size_of, zeroed};
 use std::num::NonZeroU16;
 use std::ptr::{null, null_mut};
@@ -1617,16 +1617,46 @@ impl App {
             },
             "script" => self.run_script(&button.content),
             _ => {
-                let mut bytes = unescape(&button.content);
                 let send_enter = button
                     .extra
                     .get("sendEnter")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                if send_enter && !bytes.ends_with(b"\r") && !bytes.ends_with(b"\n") {
-                    bytes.push(b'\r');
+                let steps = unescape_steps(&button.content, send_enter);
+                let has_pause = steps.iter().any(|s| matches!(s, SendStep::PauseMs(_)));
+                if !has_pause {
+                    let mut bytes = Vec::new();
+                    for step in steps {
+                        if let SendStep::Bytes(chunk) = step {
+                            bytes.extend_from_slice(&chunk);
+                        }
+                    }
+                    self.send_input(bytes);
+                } else if let Some(tab) = self.active() {
+                    if tab.status == ConnStatus::Connected {
+                        let id = tab.id;
+                        if let Some(tab) = self.active_mut() {
+                            tab.parser.screen_mut().set_scrollback(0);
+                            tab.selection = None;
+                        }
+                        let tx = self.backend.sender();
+                        std::thread::spawn(move || {
+                            for step in steps {
+                                match step {
+                                    SendStep::Bytes(data) if !data.is_empty() => {
+                                        if tx.send(BackendCmd::Input { id, data }).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    SendStep::PauseMs(ms) => {
+                                        std::thread::sleep(std::time::Duration::from_millis(ms));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
                 }
-                self.send_input(bytes);
             }
         }
         if self
