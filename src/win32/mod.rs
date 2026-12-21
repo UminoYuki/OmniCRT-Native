@@ -51,6 +51,9 @@ const ID_EXIT: i32 = 1016;
 const ID_MENU: i32 = 1017;
 const ID_TFTP: i32 = 1018;
 const ID_CREDS: i32 = 1019;
+const ID_CMD_SEND: i32 = 1020;
+const ID_CMD_CLEAR: i32 = 1021;
+const ID_CMD_TOGGLE: i32 = 1022;
 const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
 const ID_GROUP: i32 = 1101;
@@ -97,6 +100,10 @@ pub struct App {
     hwnd: HWND,
     term: HWND,
     search: HWND,
+    cmd_edit: HWND,
+    cmd_send: HWND,
+    cmd_clear: HWND,
+    cmd_bar_visible: bool,
     tree: HWND,
     theme_combo: HWND,
     group_combo: HWND,
@@ -181,7 +188,8 @@ fn focus_term_unless_search(app: &App) {
         return;
     }
     unsafe {
-        if GetFocus() == app.search {
+        let focus = GetFocus();
+        if focus == app.search || focus == app.cmd_edit {
             return;
         }
         SetFocus(app.term);
@@ -201,7 +209,10 @@ unsafe fn redirect_typing_to_terminal(app: *mut App, msg: &mut MSG) {
         return;
     }
     let target = msg.hwnd;
-    if target == app.term || target == app.search || target == app.tree {
+    if target != app.hwnd && IsChild(app.hwnd, target) == 0 {
+        return;
+    }
+    if target == app.term || target == app.search || target == app.tree || target == app.cmd_edit {
         return;
     }
     if combo_list_is_open(target) {
@@ -247,6 +258,10 @@ pub fn run() {
         hwnd: null_mut(),
         term: null_mut(),
         search: null_mut(),
+        cmd_edit: null_mut(),
+        cmd_send: null_mut(),
+        cmd_clear: null_mut(),
+        cmd_bar_visible: true,
         tree: null_mut(),
         theme_combo: null_mut(),
         group_combo: null_mut(),
@@ -626,6 +641,23 @@ impl App {
             WS_CHILD | WS_VISIBLE,
             0,
         );
+        self.cmd_edit = child(
+            self.hwnd,
+            inst,
+            w!("EDIT"),
+            "",
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_BORDER
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_WANTRETURN as u32,
+            0,
+        );
+        self.cmd_send = mk_btn(ID_CMD_SEND, "Send");
+        self.cmd_clear = mk_btn(ID_CMD_CLEAR, "Clear");
         self.term = CreateWindowExW(
             0,
             w!("OmniCRTTerm"),
@@ -740,16 +772,40 @@ impl App {
         }
 
         let right = side + split_w;
+        let right_w = (w - right).max(1);
+        let cmd_h = if self.cmd_bar_visible && body_h - tab_h > d(140) {
+            d(82)
+        } else {
+            0
+        };
+        let term_h = (body_h - tab_h - cmd_h).max(1);
         unsafe {
-            MoveWindow(self.tabbar, right, body_y, (w - right).max(1), tab_h, 1);
-            MoveWindow(
-                self.term,
-                right,
-                body_y + tab_h,
-                (w - right).max(1),
-                (body_h - tab_h).max(1),
-                1,
-            );
+            MoveWindow(self.tabbar, right, body_y, right_w, tab_h, 1);
+            MoveWindow(self.term, right, body_y + tab_h, right_w, term_h, 1);
+            if cmd_h > 0 {
+                let cmd_y = body_y + tab_h + term_h + d(4);
+                let inner_h = (cmd_h - d(8)).max(d(40));
+                let btn_w = d(68);
+                let btn_h = ((inner_h - d(4)) / 2).max(d(20));
+                let edit_w = (right_w - btn_w - d(14)).max(1);
+                ShowWindow(self.cmd_edit, SW_SHOW);
+                ShowWindow(self.cmd_send, SW_SHOW);
+                ShowWindow(self.cmd_clear, SW_SHOW);
+                MoveWindow(self.cmd_edit, right + d(4), cmd_y, edit_w, inner_h, 1);
+                MoveWindow(self.cmd_send, right + right_w - btn_w - d(4), cmd_y, btn_w, btn_h, 1);
+                MoveWindow(
+                    self.cmd_clear,
+                    right + right_w - btn_w - d(4),
+                    cmd_y + btn_h + d(4),
+                    btn_w,
+                    inner_h - btn_h - d(4),
+                    1,
+                );
+            } else {
+                ShowWindow(self.cmd_edit, SW_HIDE);
+                ShowWindow(self.cmd_send, SW_HIDE);
+                ShowWindow(self.cmd_clear, SW_HIDE);
+            }
             MoveWindow(self.group_combo, d(6), q_y + d(4), d(110), d(220), 1);
         }
         let mut qx = d(122);
@@ -1037,6 +1093,20 @@ impl App {
             ID_DATA => Deferred::Data,
             ID_TFTP => Deferred::Tftp,
             ID_CREDS => Deferred::Creds,
+            ID_CMD_SEND => {
+                self.send_cmd_bar();
+                Deferred::None
+            }
+            ID_CMD_CLEAR => {
+                set_text(self.cmd_edit, "");
+                Deferred::None
+            }
+            ID_CMD_TOGGLE => {
+                self.cmd_bar_visible = !self.cmd_bar_visible;
+                self.layout();
+                self.sync_term_grid(false);
+                Deferred::None
+            }
             ID_ADD_SESSION => Deferred::AddSession,
             ID_ADD_FOLDER => Deferred::AddFolder,
             ID_EDIT => Deferred::Edit,
@@ -1541,6 +1611,27 @@ impl App {
         if path.is_file() {
             open_shell(&path);
         }
+    }
+
+    fn send_cmd_bar(&mut self) {
+        let raw = get_text(self.cmd_edit);
+        if raw.is_empty() {
+            self.set_status("Command box is empty");
+            return;
+        }
+        let connected = self
+            .active()
+            .map(|t| t.status == ConnStatus::Connected)
+            .unwrap_or(false);
+        if !connected {
+            self.set_status("Connect a session before sending commands");
+            return;
+        }
+        let mut normalized = raw.replace("\r\n", "\r").replace('\n', "\r");
+        if !normalized.ends_with('\r') {
+            normalized.push('\r');
+        }
+        self.send_input(normalized.into_bytes());
     }
 
     fn toggle_timestamps(&mut self) {
@@ -2235,6 +2326,11 @@ impl App {
             if !self.splitter.is_null() {
                 InvalidateRect(self.splitter, null(), 0);
             }
+            for h in [self.cmd_edit, self.cmd_send, self.cmd_clear] {
+                if !h.is_null() {
+                    InvalidateRect(h, null(), 1);
+                }
+            }
             for btn in self
                 .toolbar
                 .iter()
@@ -2528,6 +2624,7 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     let view = CreatePopupMenu();
     append_menu(view, ID_SIDEBAR, "Toggle Sidebar", labels);
     append_menu(view, ID_TS, "Toggle Timestamps", labels);
+    append_menu(view, ID_CMD_TOGGLE, "Toggle Command Bar", labels);
     append_menu(view, ID_LOG, "Log...", labels);
     let tools = CreatePopupMenu();
     append_menu(tools, ID_SCRIPT, "Script Runner", labels);
