@@ -9,7 +9,7 @@ use omnicrt_native::tftp::suggested_bind_addrs;
 use omnicrt_native::theme::{dialog_colors, theme_by_id, DIALOG_CHECKBOX_PX, THEMES};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use windows_sys::core::{w, PCWSTR};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
@@ -49,7 +49,14 @@ const D_CREDS_PASTE: i32 = 22;
 const D_CREDS_CLEAR: i32 = 23;
 const D_CREDS_COPY23: i32 = 24;
 const D_CREDS_COPY26: i32 = 25;
+const D_CREDS_COPY_L1U: i32 = 26;
+const D_CREDS_COPY_L1P: i32 = 27;
+const D_CREDS_COPY_L2U: i32 = 28;
+const D_CREDS_COPY_L2P: i32 = 29;
+const D_CREDS_COPY_26U: i32 = 30;
+const D_CREDS_COPY_26P: i32 = 31;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
+static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn d(v: i32) -> i32 {
     dp(DLG_DPI.load(Ordering::Relaxed), v)
@@ -66,6 +73,7 @@ struct Dialog {
     hwnd: HWND,
     owner: HWND,
     done: bool,
+    modeless: bool,
     kind: Kind,
     bg_brush: HBRUSH,
     field_brush: HBRUSH,
@@ -87,8 +95,12 @@ enum Kind {
     },
     Creds {
         input: HWND,
-        out23: HWND,
-        out26: HWND,
+        l1_user: HWND,
+        l1_pass: HWND,
+        l2_user: HWND,
+        l2_pass: HWND,
+        p26_user: HWND,
+        p26_pass: HWND,
         status: HWND,
     },
     Button {
@@ -199,9 +211,61 @@ pub fn folder(owner: HWND, editing_id: Option<&str>) {
 }
 
 pub fn creds(owner: HWND) {
-    let mut dlg = open_dialog(owner, "提取 Telnet 密码 / Telnet Credentials", 580, 490);
-    unsafe { build_creds(&mut dlg) };
-    pump(owner, &mut dlg);
+    unsafe {
+        let existing = CREDS_HWND.load(Ordering::Relaxed) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+            return;
+        }
+        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+        DLG_DPI.store(dpi, Ordering::Relaxed);
+        let width = dp(dpi, 520);
+        let height = dp(dpi, 500);
+        let text = wide_z("提取 Telnet 密码 / Telnet Credentials");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("OmniCRTDialog"),
+            text.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut boxed = Box::new(Dialog {
+            hwnd,
+            owner,
+            done: false,
+            modeless: true,
+            kind: Kind::Data { path: null_mut() },
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+        });
+        build_creds(&mut boxed);
+        prepare_dialog(&mut boxed);
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        CREDS_HWND.store(hwnd as isize, Ordering::Relaxed);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        UpdateWindow(hwnd);
+    }
 }
 
 pub fn button(owner: HWND, editing_id: Option<&str>) {
@@ -321,6 +385,7 @@ fn open_dialog(owner: HWND, title: &str, width: i32, height: i32) -> Dialog {
             hwnd,
             owner,
             done: false,
+            modeless: false,
             kind: Kind::Data { path: null_mut() },
             bg_brush: null_mut(),
             field_brush: null_mut(),
@@ -389,13 +454,40 @@ unsafe extern "system" fn dialog_proc(
     let dlg = &mut *ptr;
     match msg {
         WM_CLOSE => {
-            // × / Alt+F4 ends this dialog only. Teardown happens in pump,
-            // after the owner is enabled again. Do not forward WM_CLOSE.
-            dlg.done = true;
+            if dlg.modeless {
+                DestroyWindow(hwnd);
+            } else {
+                // × / Alt+F4 ends this dialog only. Teardown happens in pump,
+                // after the owner is enabled again. Do not forward WM_CLOSE.
+                dlg.done = true;
+            }
+            0
+        }
+        WM_NCDESTROY => {
+            if dlg.modeless {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if CREDS_HWND.load(Ordering::Relaxed) == hwnd as isize {
+                    CREDS_HWND.store(0, Ordering::Relaxed);
+                }
+                if !dlg.bg_brush.is_null() {
+                    DeleteObject(dlg.bg_brush as _);
+                }
+                if !dlg.field_brush.is_null() {
+                    DeleteObject(dlg.field_brush as _);
+                }
+                if !dlg.button_brush.is_null() {
+                    DeleteObject(dlg.button_brush as _);
+                }
+                drop(Box::from_raw(ptr));
+            }
             0
         }
         WM_KEYDOWN if wparam == 0x1B => {
-            dlg.done = true;
+            if dlg.modeless {
+                DestroyWindow(hwnd);
+            } else {
+                dlg.done = true;
+            }
             0
         }
         WM_ERASEBKGND => {
@@ -477,7 +569,13 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         return;
     }
     match id {
-        D_CANCEL => dlg.done = true,
+        D_CANCEL => {
+            if dlg.modeless {
+                unsafe { DestroyWindow(dlg.hwnd) };
+            } else {
+                dlg.done = true;
+            }
+        }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
                 if let Some(clip) = clipboard_get() {
@@ -489,34 +587,78 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
             }
         }
         D_CREDS_CLEAR => {
-            if let Kind::Creds { input, out23, out26, status } = dlg.kind {
-                set_text(input, "");
-                set_text(out23, "");
-                set_text(out26, "");
+            if let Kind::Creds {
+                input,
+                l1_user,
+                l1_pass,
+                l2_user,
+                l2_pass,
+                p26_user,
+                p26_pass,
+                status,
+            } = dlg.kind
+            {
+                for h in [input, l1_user, l1_pass, l2_user, l2_pass, p26_user, p26_pass] {
+                    set_text(h, "");
+                }
                 set_text(status, "已清空");
             }
         }
         D_CREDS_COPY23 => {
-            if let Kind::Creds { out23, status, .. } = dlg.kind {
-                let text = get_text(out23);
-                if text.trim().is_empty() {
+            if let Kind::Creds { input, status, .. } = dlg.kind {
+                let parsed = extract_telnet_creds(&get_text(input));
+                let text = parsed.port23_text();
+                if text.is_empty() {
                     set_text(status, "未提取到 23 端口账号密码");
                 } else {
                     clipboard_set(dlg.hwnd, &text);
-                    let n = text.lines().count();
-                    set_text(status, &format!("已复制 23 端口账号密码（{n} 行）"));
+                    set_text(status, &format!("已复制 23 端口全部（{} 行）", parsed.port23.len()));
                 }
             }
         }
         D_CREDS_COPY26 => {
-            if let Kind::Creds { out26, status, .. } = dlg.kind {
-                let text = get_text(out26);
-                if text.trim().is_empty() {
+            if let Kind::Creds { input, status, .. } = dlg.kind {
+                let parsed = extract_telnet_creds(&get_text(input));
+                let text = parsed.port26_text();
+                if text.is_empty() {
                     set_text(status, "未提取到 26 端口账号密码");
                 } else {
                     clipboard_set(dlg.hwnd, &text);
-                    let n = text.lines().count();
-                    set_text(status, &format!("已复制 26 端口账号密码（{n} 行）"));
+                    set_text(status, &format!("已复制 26 端口全部（{} 行）", parsed.port26.len()));
+                }
+            }
+        }
+        D_CREDS_COPY_L1U
+        | D_CREDS_COPY_L1P
+        | D_CREDS_COPY_L2U
+        | D_CREDS_COPY_L2P
+        | D_CREDS_COPY_26U
+        | D_CREDS_COPY_26P => {
+            if let Kind::Creds {
+                l1_user,
+                l1_pass,
+                l2_user,
+                l2_pass,
+                p26_user,
+                p26_pass,
+                status,
+                ..
+            } = dlg.kind
+            {
+                let (ctrl, name) = match id {
+                    D_CREDS_COPY_L1U => (l1_user, "23 端口 L1 账号"),
+                    D_CREDS_COPY_L1P => (l1_pass, "23 端口 L1 密码"),
+                    D_CREDS_COPY_L2U => (l2_user, "23 端口 L2 账号"),
+                    D_CREDS_COPY_L2P => (l2_pass, "23 端口 L2 密码"),
+                    D_CREDS_COPY_26U => (p26_user, "26 端口账号"),
+                    _ => (p26_pass, "26 端口密码"),
+                };
+                let val = get_text(ctrl);
+                if val.trim().is_empty() {
+                    set_text(status, &format!("{name} 为空"));
+                } else {
+                    clipboard_set(dlg.hwnd, val.trim());
+                    set_text(status, &format!("已复制 {name}"));
                 }
             }
         }
@@ -1371,16 +1513,30 @@ unsafe fn build_folder(dlg: &mut Dialog, editing_id: Option<&str>) {
 }
 
 fn refresh_creds(dlg: &Dialog) {
-    let Kind::Creds { input, out23, out26, status } = dlg.kind else {
+    let Kind::Creds {
+        input,
+        l1_user,
+        l1_pass,
+        l2_user,
+        l2_pass,
+        p26_user,
+        p26_pass,
+        status,
+    } = dlg.kind
+    else {
         return;
     };
     let raw = get_text(input);
     let parsed = extract_telnet_creds(&raw);
-    set_text(out23, &parsed.port23_text());
-    set_text(out26, &parsed.port26_text());
+    set_text(l1_user, &parsed.l1_user);
+    set_text(l1_pass, &parsed.l1_pass);
+    set_text(l2_user, &parsed.l2_user);
+    set_text(l2_pass, &parsed.l2_pass);
+    set_text(p26_user, &parsed.p26_user);
+    set_text(p26_pass, &parsed.p26_pass);
     if parsed.is_empty() {
         if raw.trim().is_empty() {
-            set_text(status, "粘贴 Fault diagnosis 输出后自动提取");
+            set_text(status, "粘贴 Fault diagnosis 输出后自动提取，可边看边操作终端");
         } else {
             set_text(status, "未识别到 Level1/Level2 或 26 port 账号密码");
         }
@@ -1388,7 +1544,7 @@ fn refresh_creds(dlg: &Dialog) {
         set_text(
             status,
             &format!(
-                "已提取：23 端口 {} 行，26 端口 {} 行",
+                "已提取：23 端口 {} 项，26 端口 {} 项（点任意一项即可单独复制）",
                 parsed.port23.len(),
                 parsed.port26.len()
             ),
@@ -1396,11 +1552,27 @@ fn refresh_creds(dlg: &Dialog) {
     }
 }
 
+
+unsafe fn cred_row(parent: HWND, title: &str, y: i32, copy_id: i32) -> HWND {
+    wide_label(parent, title, 12, y + 4, 88);
+    let box_h = child(
+        parent,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL as u32 | ES_READONLY as u32,
+        0,
+    );
+    MoveWindow(box_h, d(104), d(y), d(318), d(24), 1);
+    place_button(parent, copy_id, "复制", 430, y - 1, 66);
+    box_h
+}
+
 unsafe fn build_creds(dlg: &mut Dialog) {
     let hwnd = dlg.hwnd;
-    label(hwnd, "粘贴诊断输出（支持实时提取）", 12, 14);
-    place_button(hwnd, D_CREDS_PASTE, "从剪贴板粘贴", 376, 10, 110);
-    place_button(hwnd, D_CREDS_CLEAR, "清空", 494, 10, 62);
+    wide_label(hwnd, "粘贴诊断输出（实时提取，不锁主窗口）", 12, 14, 280);
+    place_button(hwnd, D_CREDS_PASTE, "从剪贴板粘贴", 318, 10, 106);
+    place_button(hwnd, D_CREDS_CLEAR, "清空", 430, 10, 66);
     let input = child(
         hwnd,
         inst(),
@@ -1415,60 +1587,40 @@ unsafe fn build_creds(dlg: &mut Dialog) {
             | ES_AUTOVSCROLL as u32,
         D_CREDS_INPUT,
     );
-    MoveWindow(input, d(12), d(42), d(544), d(150), 1);
+    MoveWindow(input, d(12), d(40), d(484), d(108), 1);
 
-    label(hwnd, "23 端口账号密码", 12, 206);
-    place_button(hwnd, D_CREDS_COPY23, "复制 23 端口", 174, 202, 102);
-    let out23 = child(
-        hwnd,
-        inst(),
-        w!("EDIT"),
-        "",
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_BORDER
-            | WS_VSCROLL
-            | ES_MULTILINE as u32
-            | ES_AUTOVSCROLL as u32
-            | ES_READONLY as u32,
-        0,
-    );
-    MoveWindow(out23, d(12), d(234), d(264), d(150), 1);
+    wide_label(hwnd, "23 端口（Level1 / Level2）", 12, 160, 240);
+    place_button(hwnd, D_CREDS_COPY23, "复制 23 全部", 386, 156, 110);
+    let l1_user = cred_row(hwnd, "L1 账号", 188, D_CREDS_COPY_L1U);
+    let l1_pass = cred_row(hwnd, "L1 密码", 218, D_CREDS_COPY_L1P);
+    let l2_user = cred_row(hwnd, "L2 账号", 248, D_CREDS_COPY_L2U);
+    let l2_pass = cred_row(hwnd, "L2 密码", 278, D_CREDS_COPY_L2P);
 
-    label(hwnd, "26 端口账号密码", 292, 206);
-    place_button(hwnd, D_CREDS_COPY26, "复制 26 端口", 454, 202, 102);
-    let out26 = child(
-        hwnd,
-        inst(),
-        w!("EDIT"),
-        "",
-        WS_CHILD
-            | WS_VISIBLE
-            | WS_BORDER
-            | WS_VSCROLL
-            | ES_MULTILINE as u32
-            | ES_AUTOVSCROLL as u32
-            | ES_READONLY as u32,
-        0,
-    );
-    MoveWindow(out26, d(292), d(234), d(264), d(150), 1);
+    wide_label(hwnd, "26 端口（26 port）", 12, 316, 240);
+    place_button(hwnd, D_CREDS_COPY26, "复制 26 全部", 386, 312, 110);
+    let p26_user = cred_row(hwnd, "26 账号", 344, D_CREDS_COPY_26U);
+    let p26_pass = cred_row(hwnd, "26 密码", 374, D_CREDS_COPY_26P);
 
     let status = child(
         hwnd,
         inst(),
         w!("STATIC"),
-        "粘贴 Fault diagnosis 输出后自动提取",
+        "粘贴 Fault diagnosis 输出后自动提取，可边看边操作终端",
         WS_CHILD | WS_VISIBLE,
         0,
     );
-    MoveWindow(status, d(12), d(400), d(440), d(24), 1);
-    place_button(hwnd, D_CANCEL, "关闭", 476, 396, 80);
+    MoveWindow(status, d(12), d(414), d(404), d(22), 1);
+    place_button(hwnd, D_CANCEL, "关闭", 430, 410, 66);
 
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Creds {
         input,
-        out23,
-        out26,
+        l1_user,
+        l1_pass,
+        l2_user,
+        l2_pass,
+        p26_user,
+        p26_pass,
         status,
     };
 
@@ -1480,7 +1632,6 @@ unsafe fn build_creds(dlg: &mut Dialog) {
     }
     SetFocus(input);
 }
-
 unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
     let hwnd = dlg.hwnd;
     let label_edit = edit(hwnd, 110, 12);
