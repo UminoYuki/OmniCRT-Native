@@ -100,10 +100,12 @@ pub struct App {
     hwnd: HWND,
     term: HWND,
     search: HWND,
+    cmd_splitter: HWND,
     cmd_edit: HWND,
     cmd_send: HWND,
     cmd_clear: HWND,
     cmd_bar_visible: bool,
+    cmd_bar_height: i32,
     tree: HWND,
     theme_combo: HWND,
     group_combo: HWND,
@@ -258,10 +260,12 @@ pub fn run() {
         hwnd: null_mut(),
         term: null_mut(),
         search: null_mut(),
+        cmd_splitter: null_mut(),
         cmd_edit: null_mut(),
         cmd_send: null_mut(),
         cmd_clear: null_mut(),
         cmd_bar_visible: true,
+        cmd_bar_height: 82,
         tree: null_mut(),
         theme_combo: null_mut(),
         group_combo: null_mut(),
@@ -321,6 +325,7 @@ pub fn run() {
         register_class(w!("OmniCRTTerm"), Some(term::term_proc), instance);
         register_class(w!("OmniCRTTabs"), Some(chrome::tabs_proc), instance);
         register_class(w!("OmniCRTSplit"), Some(chrome::split_proc), instance);
+        register_class(w!("OmniCRTCmdSplit"), Some(chrome::cmd_split_proc), instance);
         dialogs::register(instance);
 
         let hwnd = CreateWindowExW(
@@ -517,6 +522,14 @@ impl App {
             {
                 self.sidebar_width = (width as i32).clamp(180, 520);
             }
+            if let Some(height) = self
+                .config
+                .extra
+                .get("cmdBarHeight")
+                .and_then(|v| v.as_i64())
+            {
+                self.cmd_bar_height = (height as i32).clamp(56, 1200);
+            }
             self.create_children();
             self.recreate_fonts();
             self.apply_theme();
@@ -640,6 +653,20 @@ impl App {
             "Ready",
             WS_CHILD | WS_VISIBLE,
             0,
+        );
+        self.cmd_splitter = CreateWindowExW(
+            0,
+            w!("OmniCRTCmdSplit"),
+            w!(""),
+            WS_CHILD | WS_VISIBLE,
+            0,
+            0,
+            10,
+            6,
+            self.hwnd,
+            null_mut(),
+            inst,
+            self.hwnd as *const _,
         );
         self.cmd_edit = child(
             self.hwnd,
@@ -773,24 +800,34 @@ impl App {
 
         let right = side + split_w;
         let right_w = (w - right).max(1);
-        let cmd_h = if self.cmd_bar_visible && body_h - tab_h > d(140) {
-            d(82)
+        let avail_h = body_h - tab_h;
+        let cmd_split_h = if self.cmd_bar_visible && avail_h > d(140) {
+            d(6)
         } else {
             0
         };
-        let term_h = (body_h - tab_h - cmd_h).max(1);
+        let max_cmd_h = (avail_h - cmd_split_h - d(80)).max(d(56));
+        let cmd_h = if cmd_split_h > 0 {
+            d(self.cmd_bar_height).clamp(d(56), max_cmd_h)
+        } else {
+            0
+        };
+        let term_h = (avail_h - cmd_split_h - cmd_h).max(1);
         unsafe {
             MoveWindow(self.tabbar, right, body_y, right_w, tab_h, 1);
             MoveWindow(self.term, right, body_y + tab_h, right_w, term_h, 1);
             if cmd_h > 0 {
-                let cmd_y = body_y + tab_h + term_h + d(4);
-                let inner_h = (cmd_h - d(8)).max(d(40));
+                let split_y = body_y + tab_h + term_h;
+                let cmd_y = split_y + cmd_split_h + d(3);
+                let inner_h = (cmd_h - d(6)).max(d(40));
                 let btn_w = d(68);
-                let btn_h = ((inner_h - d(4)) / 2).max(d(20));
+                let btn_h = ((inner_h - d(4)) / 2).clamp(d(22), d(34));
                 let edit_w = (right_w - btn_w - d(14)).max(1);
+                ShowWindow(self.cmd_splitter, SW_SHOW);
                 ShowWindow(self.cmd_edit, SW_SHOW);
                 ShowWindow(self.cmd_send, SW_SHOW);
                 ShowWindow(self.cmd_clear, SW_SHOW);
+                MoveWindow(self.cmd_splitter, right, split_y, right_w, cmd_split_h, 1);
                 MoveWindow(self.cmd_edit, right + d(4), cmd_y, edit_w, inner_h, 1);
                 MoveWindow(self.cmd_send, right + right_w - btn_w - d(4), cmd_y, btn_w, btn_h, 1);
                 MoveWindow(
@@ -798,10 +835,11 @@ impl App {
                     right + right_w - btn_w - d(4),
                     cmd_y + btn_h + d(4),
                     btn_w,
-                    inner_h - btn_h - d(4),
+                    btn_h,
                     1,
                 );
             } else {
+                ShowWindow(self.cmd_splitter, SW_HIDE);
                 ShowWindow(self.cmd_edit, SW_HIDE);
                 ShowWindow(self.cmd_send, SW_HIDE);
                 ShowWindow(self.cmd_clear, SW_HIDE);
@@ -2326,6 +2364,9 @@ impl App {
             if !self.splitter.is_null() {
                 InvalidateRect(self.splitter, null(), 0);
             }
+            if !self.cmd_splitter.is_null() {
+                InvalidateRect(self.cmd_splitter, null(), 0);
+            }
             for h in [self.cmd_edit, self.cmd_send, self.cmd_clear] {
                 if !h.is_null() {
                     InvalidateRect(h, null(), 1);
@@ -2490,6 +2531,35 @@ impl App {
         self.config.extra.insert(
             "sidebarWidth".into(),
             serde_json::Value::from(self.sidebar_width),
+        );
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub(super) fn drag_cmd_splitter(&mut self, y: i32) {
+        let mut rc: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let d = |v: i32| dp(self.dpi, v);
+        let tool_h = d(36);
+        let tab_h = d(28);
+        let status_h = d(24);
+        let q_h = self.quick_bar_height(w);
+        let q_y = h - status_h - q_h;
+        let cmd_split_h = d(6);
+        let max_phys = (q_y - tool_h - tab_h - cmd_split_h - d(80)).max(d(56));
+        let desired_phys = (q_y - y - cmd_split_h / 2).clamp(d(56), max_phys);
+        let logical = (desired_phys * 96 / self.dpi.max(1) as i32).clamp(56, 1200);
+        if logical != self.cmd_bar_height {
+            self.cmd_bar_height = logical;
+            self.layout();
+        }
+    }
+
+    pub(super) fn save_cmd_bar_height(&mut self) {
+        self.config.extra.insert(
+            "cmdBarHeight".into(),
+            serde_json::Value::from(self.cmd_bar_height),
         );
         let _ = self.config.save(&self.config_path);
     }
