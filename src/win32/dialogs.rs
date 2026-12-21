@@ -192,7 +192,7 @@ pub fn button(owner: HWND, editing_id: Option<&str>) {
     } else {
         "New Quick Button / 新建快捷按钮"
     };
-    let mut dlg = open_dialog(owner, title, 560, 430);
+    let mut dlg = open_dialog(owner, title, 560, 460);
     unsafe { build_button(&mut dlg, editing_id) };
     pump(owner, &mut dlg);
 }
@@ -1324,9 +1324,18 @@ unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
             | ES_AUTOVSCROLL as u32,
         50,
     );
-    let group = edit(hwnd, 110, 168);
-    let color = edit(hwnd, 110, 198);
-    let description = edit(hwnd, 110, 228);
+    let hint = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "send 转义: \\r 回车  \\n 换行  \\t Tab  \\p 暂停1秒(可连写)  \\e ESC\n\\b 退格  \\0 空字节  \\xNN 十六进制  \\\\ 反斜杠",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    MoveWindow(hint, d(110), d(160), d(410), d(34), 1);
+    let group = edit(hwnd, 110, 202);
+    let color = edit(hwnd, 110, 232);
+    let description = edit(hwnd, 110, 262);
     let send_enter = child(
         hwnd,
         inst(),
@@ -1340,11 +1349,11 @@ unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
     label(hwnd, "Action", 12, 46);
     label(hwnd, "Command", 12, 76);
     MoveWindow(content, d(110), d(72), d(410), d(84), 1);
-    label(hwnd, "Group", 12, 172);
-    label(hwnd, "Color", 12, 202);
-    label(hwnd, "Description", 12, 232);
-    label(hwnd, "Send Enter", 12, 262);
-    MoveWindow(send_enter, d(110), d(258), d(22), d(22), 1);
+    label(hwnd, "Group", 12, 206);
+    label(hwnd, "Color", 12, 236);
+    label(hwnd, "Description", 12, 266);
+    label(hwnd, "Send Enter", 12, 296);
+    MoveWindow(send_enter, d(110), d(292), d(22), d(22), 1);
     for item in ["send", "hex", "script"] {
         combo_add(action, item);
     }
@@ -1374,8 +1383,8 @@ unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     );
-    place_button(hwnd, D_OK, "Save", 110, 300, 90);
-    place_button(hwnd, D_CANCEL, "Cancel", 210, 300, 90);
+    place_button(hwnd, D_OK, "Save", 110, 334, 90);
+    place_button(hwnd, D_CANCEL, "Cancel", 210, 334, 90);
     apply_font(dlg.owner, hwnd);
     SetFocus(label_edit);
     dlg.kind = Kind::Button {
