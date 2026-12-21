@@ -392,7 +392,7 @@ impl App {
     }
 
     pub(super) fn sync_term_grid(&mut self, force_send: bool) {
-        if self.term.is_null() || self.char_w <= 0 || self.char_h <= 0 {
+        if self.backbuf_suspended || self.term.is_null() || self.char_w <= 0 || self.char_h <= 0 {
             return;
         }
         let mut rc: RECT = unsafe { zeroed() };
@@ -401,7 +401,11 @@ impl App {
         let height = rc.bottom - rc.top;
         let ts = self.active().map(|t| t.timestamps).unwrap_or(false);
         let ts_w = if ts { self.ts_w } else { 0 };
-        let cols = ((width - ts_w) / self.char_w).max(2) as u16;
+        let usable_w = width - ts_w;
+        if usable_w < self.char_w * 10 || height < self.char_h * 2 {
+            return;
+        }
+        let cols = (usable_w / self.char_w).max(10) as u16;
         let rows = (height / self.char_h).max(2) as u16;
         let Some(tab) = self.active_mut() else {
             return;
