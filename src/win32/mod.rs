@@ -540,7 +540,7 @@ impl App {
             (ID_SCRIPT, "Script"),
             (ID_DATA, "Data"),
             (ID_TFTP, "TFTP"),
-            (ID_CREDS, "提取密码"),
+            (ID_CREDS, "Creds"),
         ] {
             self.toolbar.push(mk_btn(id, label));
         }
@@ -1892,7 +1892,7 @@ impl App {
             "Script",
             "Data",
             tftp,
-            "提取密码",
+            "Creds",
         ]
         .into_iter()
         .map(str::to_string)
@@ -2533,7 +2533,7 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     append_menu(tools, ID_SCRIPT, "Script Runner", labels);
     append_menu(tools, ID_DATA, "Data Source", labels);
     append_menu(tools, ID_TFTP, "TFTP Server", labels);
-    append_menu(tools, ID_CREDS, "提取 Telnet 密码", labels);
+    append_menu(tools, ID_CREDS, "Telnet Creds", labels);
     append_menu(tools, ID_BTN_ADD, "New Quick Button", labels);
     append_popup(bar, file, "File", labels);
     append_popup(bar, session, "Session", labels);

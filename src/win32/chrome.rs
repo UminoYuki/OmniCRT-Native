@@ -174,7 +174,7 @@ fn button_label(app: &App, id: i32) -> String {
                 "TFTP".into()
             }
         }
-        ID_CREDS => "提取密码".into(),
+        ID_CREDS => "Creds".into(),
         ID_ADD_SESSION => "+Session".into(),
         ID_ADD_FOLDER => "+Folder".into(),
         ID_EDIT => "Edit".into(),
