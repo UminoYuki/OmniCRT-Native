@@ -50,6 +50,7 @@ const ID_BTN_DEL: i32 = 1015;
 const ID_EXIT: i32 = 1016;
 const ID_MENU: i32 = 1017;
 const ID_TFTP: i32 = 1018;
+const ID_CREDS: i32 = 1019;
 const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
 const ID_GROUP: i32 = 1101;
@@ -539,6 +540,7 @@ impl App {
             (ID_SCRIPT, "Script"),
             (ID_DATA, "Data"),
             (ID_TFTP, "TFTP"),
+            (ID_CREDS, "提取密码"),
         ] {
             self.toolbar.push(mk_btn(id, label));
         }
@@ -1034,6 +1036,7 @@ impl App {
             ID_SCRIPT => Deferred::Script,
             ID_DATA => Deferred::Data,
             ID_TFTP => Deferred::Tftp,
+            ID_CREDS => Deferred::Creds,
             ID_ADD_SESSION => Deferred::AddSession,
             ID_ADD_FOLDER => Deferred::AddFolder,
             ID_EDIT => Deferred::Edit,
@@ -1889,6 +1892,7 @@ impl App {
             "Script",
             "Data",
             tftp,
+            "提取密码",
         ]
         .into_iter()
         .map(str::to_string)
@@ -2529,6 +2533,7 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     append_menu(tools, ID_SCRIPT, "Script Runner", labels);
     append_menu(tools, ID_DATA, "Data Source", labels);
     append_menu(tools, ID_TFTP, "TFTP Server", labels);
+    append_menu(tools, ID_CREDS, "提取 Telnet 密码", labels);
     append_menu(tools, ID_BTN_ADD, "New Quick Button", labels);
     append_popup(bar, file, "File", labels);
     append_popup(bar, session, "Session", labels);
@@ -2783,6 +2788,7 @@ enum Deferred {
     Script,
     Data,
     Tftp,
+    Creds,
     Log,
     AddSession,
     AddFolder,
@@ -2802,6 +2808,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::Script => dialogs::script(hwnd),
         Deferred::Data => dialogs::data_source(hwnd),
         Deferred::Tftp => dialogs::tftp(hwnd),
+        Deferred::Creds => dialogs::creds(hwnd),
         Deferred::Log => dialogs::session_log(hwnd),
         Deferred::AddSession => dialogs::session(hwnd, None, false),
         Deferred::AddFolder => dialogs::folder(hwnd, None),

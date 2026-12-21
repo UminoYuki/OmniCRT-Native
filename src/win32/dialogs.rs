@@ -1,6 +1,7 @@
 //! Modal Win32 dialogs for connect, session, folder, button, script, and data source.
 
 use super::*;
+use omnicrt_native::creds::extract_telnet_creds;
 use omnicrt_native::data::{FolderConfig, QuickButton, SessionConfig};
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
 use omnicrt_native::serial::{list_ports, BAUD_RATES};
@@ -43,6 +44,11 @@ const D_LOG_SAVE: i32 = 16;
 const D_LOG_OPEN_DIR: i32 = 17;
 const D_LOG_OPEN_FILE: i32 = 18;
 const D_PROTO: i32 = 20;
+const D_CREDS_INPUT: i32 = 21;
+const D_CREDS_PASTE: i32 = 22;
+const D_CREDS_CLEAR: i32 = 23;
+const D_CREDS_COPY23: i32 = 24;
+const D_CREDS_COPY26: i32 = 25;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 
 fn d(v: i32) -> i32 {
@@ -78,6 +84,12 @@ enum Kind {
         editing_id: Option<String>,
         name: HWND,
         parent: HWND,
+    },
+    Creds {
+        input: HWND,
+        out23: HWND,
+        out26: HWND,
+        status: HWND,
     },
     Button {
         editing_id: Option<String>,
@@ -183,6 +195,12 @@ pub fn session(owner: HWND, editing_id: Option<&str>, quick: bool) {
 pub fn folder(owner: HWND, editing_id: Option<&str>) {
     let mut dlg = open_dialog(owner, "Folder / 文件夹", 420, 200);
     unsafe { build_folder(&mut dlg, editing_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn creds(owner: HWND) {
+    let mut dlg = open_dialog(owner, "提取 Telnet 密码 / Telnet Credentials", 580, 490);
+    unsafe { build_creds(&mut dlg) };
     pump(owner, &mut dlg);
 }
 
@@ -440,6 +458,10 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         }
         return;
     }
+    if id == D_CREDS_INPUT && code == EN_CHANGE {
+        refresh_creds(dlg);
+        return;
+    }
     if code != BN_CLICKED && id != D_OK && id != D_CANCEL {
         // Menu-less dialog buttons still report BN_CLICKED. Ignore edits.
         if id != D_CISCO && id != D_HUAWEI && id != D_PING {
@@ -456,6 +478,48 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
     }
     match id {
         D_CANCEL => dlg.done = true,
+        D_CREDS_PASTE => {
+            if let Kind::Creds { input, status, .. } = dlg.kind {
+                if let Some(clip) = clipboard_get() {
+                    set_text(input, &clip);
+                    refresh_creds(dlg);
+                } else {
+                    set_text(status, "剪贴板为空");
+                }
+            }
+        }
+        D_CREDS_CLEAR => {
+            if let Kind::Creds { input, out23, out26, status } = dlg.kind {
+                set_text(input, "");
+                set_text(out23, "");
+                set_text(out26, "");
+                set_text(status, "已清空");
+            }
+        }
+        D_CREDS_COPY23 => {
+            if let Kind::Creds { out23, status, .. } = dlg.kind {
+                let text = get_text(out23);
+                if text.trim().is_empty() {
+                    set_text(status, "未提取到 23 端口账号密码");
+                } else {
+                    clipboard_set(dlg.hwnd, &text);
+                    let n = text.lines().count();
+                    set_text(status, &format!("已复制 23 端口账号密码（{n} 行）"));
+                }
+            }
+        }
+        D_CREDS_COPY26 => {
+            if let Kind::Creds { out26, status, .. } = dlg.kind {
+                let text = get_text(out26);
+                if text.trim().is_empty() {
+                    set_text(status, "未提取到 26 端口账号密码");
+                } else {
+                    clipboard_set(dlg.hwnd, &text);
+                    let n = text.lines().count();
+                    set_text(status, &format!("已复制 26 端口账号密码（{n} 行）"));
+                }
+            }
+        }
         D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY => commit(dlg, id),
         D_RUN => {
             if let Kind::Script { source, .. } = &dlg.kind {
@@ -650,7 +714,7 @@ fn commit(dlg: &mut Dialog, id: i32) {
         }
         Kind::Script { .. } => dlg.done = true,
         Kind::Tftp { .. } => dlg.done = true,
-        Kind::SessionLog { .. } => dlg.done = true,
+        Kind::SessionLog { .. } | Kind::Creds { .. } => dlg.done = true,
     }
 }
 
@@ -1304,6 +1368,117 @@ unsafe fn build_folder(dlg: &mut Dialog, editing_id: Option<&str>) {
         name,
         parent,
     };
+}
+
+fn refresh_creds(dlg: &Dialog) {
+    let Kind::Creds { input, out23, out26, status } = dlg.kind else {
+        return;
+    };
+    let raw = get_text(input);
+    let parsed = extract_telnet_creds(&raw);
+    set_text(out23, &parsed.port23_text());
+    set_text(out26, &parsed.port26_text());
+    if parsed.is_empty() {
+        if raw.trim().is_empty() {
+            set_text(status, "粘贴 Fault diagnosis 输出后自动提取");
+        } else {
+            set_text(status, "未识别到 Level1/Level2 或 26 port 账号密码");
+        }
+    } else {
+        set_text(
+            status,
+            &format!(
+                "已提取：23 端口 {} 行，26 端口 {} 行",
+                parsed.port23.len(),
+                parsed.port26.len()
+            ),
+        );
+    }
+}
+
+unsafe fn build_creds(dlg: &mut Dialog) {
+    let hwnd = dlg.hwnd;
+    label(hwnd, "粘贴诊断输出（支持实时提取）", 12, 14);
+    place_button(hwnd, D_CREDS_PASTE, "从剪贴板粘贴", 376, 10, 110);
+    place_button(hwnd, D_CREDS_CLEAR, "清空", 494, 10, 62);
+    let input = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32,
+        D_CREDS_INPUT,
+    );
+    MoveWindow(input, d(12), d(42), d(544), d(150), 1);
+
+    label(hwnd, "23 端口账号密码", 12, 206);
+    place_button(hwnd, D_CREDS_COPY23, "复制 23 端口", 174, 202, 102);
+    let out23 = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_READONLY as u32,
+        0,
+    );
+    MoveWindow(out23, d(12), d(234), d(264), d(150), 1);
+
+    label(hwnd, "26 端口账号密码", 292, 206);
+    place_button(hwnd, D_CREDS_COPY26, "复制 26 端口", 454, 202, 102);
+    let out26 = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_READONLY as u32,
+        0,
+    );
+    MoveWindow(out26, d(292), d(234), d(264), d(150), 1);
+
+    let status = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "粘贴 Fault diagnosis 输出后自动提取",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    MoveWindow(status, d(12), d(400), d(440), d(24), 1);
+    place_button(hwnd, D_CANCEL, "关闭", 476, 396, 80);
+
+    apply_font(dlg.owner, hwnd);
+    dlg.kind = Kind::Creds {
+        input,
+        out23,
+        out26,
+        status,
+    };
+
+    if let Some(clip) = clipboard_get() {
+        if !extract_telnet_creds(&clip).is_empty() {
+            set_text(input, &clip);
+            refresh_creds(dlg);
+        }
+    }
+    SetFocus(input);
 }
 
 unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
@@ -2074,7 +2249,7 @@ fn enter_commits(dlg: &Dialog) -> bool {
     }
     .then_some(())
     .map(|_| match &dlg.kind {
-        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } => false,
+        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } | Kind::Creds { .. } => false,
         _ => true,
     })
     .unwrap_or(false)
@@ -2085,7 +2260,7 @@ fn commit_default(dlg: &mut Dialog) {
         Kind::Session { quick: true, .. } => D_CONNECT,
         Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } => D_OK,
         Kind::Data { .. } => D_APPLY,
-        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } => return,
+        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } | Kind::Creds { .. } => return,
     };
     commit(dlg, id);
 }

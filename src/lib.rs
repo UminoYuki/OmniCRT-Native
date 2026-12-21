@@ -6,6 +6,7 @@
 pub mod anti_idle;
 pub mod backend;
 pub mod config;
+pub mod creds;
 pub mod data;
 pub mod encoding;
 pub mod keymap;
