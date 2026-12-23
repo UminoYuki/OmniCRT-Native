@@ -776,24 +776,45 @@ impl App {
                 ShowWindow(self.tree, SW_SHOW);
                 ShowWindow(self.splitter, SW_SHOW);
             }
-            let mut sx = d(4);
             let side_labels = ["+Session", "+Folder", "Edit", "Del"];
-            for (btn, label) in self.side_btns.iter().zip(side_labels) {
-                unsafe { ShowWindow(*btn, SW_SHOW) };
-                let bw = self.measure_ui(label) + d(14);
-                unsafe { MoveWindow(*btn, sx, body_y + d(4), bw, d(22), 1) };
-                sx += bw + d(3);
-            }
+            let avail_w = (side - d(8)).max(d(40));
+            let gap = d(3);
+            let text_ws: Vec<i32> = side_labels.iter().map(|l| self.measure_ui(l)).collect();
+            let total_for = |pad: i32| -> i32 {
+                text_ws.iter().map(|w| *w + pad).sum::<i32>() + gap * (side_labels.len() as i32 - 1)
+            };
+            let btn_h = d(22);
+            let btn_area_h = if total_for(d(14)) <= avail_w || total_for(d(8)) <= avail_w {
+                let pad = if total_for(d(14)) <= avail_w { d(14) } else { d(8) };
+                let mut sx = d(4);
+                for (btn, tw) in self.side_btns.iter().zip(text_ws.iter()) {
+                    unsafe { ShowWindow(*btn, SW_SHOW) };
+                    let bw = *tw + pad;
+                    unsafe { MoveWindow(*btn, sx, body_y + d(4), bw, btn_h, 1) };
+                    sx += bw + gap;
+                }
+                btn_h
+            } else {
+                let half_w = ((avail_w - gap) / 2).max(d(20));
+                let right_w = (avail_w - gap - half_w).max(d(20));
+                let row_gap = d(4);
+                for (i, btn) in self.side_btns.iter().enumerate() {
+                    unsafe { ShowWindow(*btn, SW_SHOW) };
+                    let row = (i / 2) as i32;
+                    let col = (i % 2) as i32;
+                    let bx = d(4) + if col == 0 { 0 } else { half_w + gap };
+                    let bw = if col == 0 { half_w } else { right_w };
+                    let by = body_y + d(4) + row * (btn_h + row_gap);
+                    unsafe { MoveWindow(*btn, bx, by, bw, btn_h, 1) };
+                }
+                btn_h * 2 + row_gap
+            };
+            let search_y = body_y + d(4) + btn_area_h + d(4);
+            let tree_y = search_y + d(22) + d(4);
+            let tree_h = (body_h - (tree_y - body_y) - d(4)).max(1);
             unsafe {
-                MoveWindow(self.search, d(4), body_y + d(30), side - d(8), d(22), 1);
-                MoveWindow(
-                    self.tree,
-                    d(4),
-                    body_y + d(56),
-                    side - d(8),
-                    body_h - d(60),
-                    1,
-                );
+                MoveWindow(self.search, d(4), search_y, avail_w, d(22), 1);
+                MoveWindow(self.tree, d(4), tree_y, avail_w, tree_h, 1);
                 MoveWindow(self.splitter, side, body_y, split_w, body_h, 1);
             }
         }
