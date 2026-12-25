@@ -1,5 +1,7 @@
 # OmniCRT Native · 极速原生终端
 
+[English](README.md) | [简体中文](README.zh-CN.md) | [中文使用说明 (Markdown)](docs/使用说明.md) | [中文使用说明 (Word)](docs/OmniCRT-Native使用说明.docx)
+
 Lightweight, low-memory, pure-native Rust desktop terminal for network engineering.
 Designed as a small-binary replacement for an Electron-based SecureCRT-style client.
 
