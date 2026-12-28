@@ -77,7 +77,10 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
     let toggled = match id {
         ID_LOG => app.active().map(|t| t.logging).unwrap_or(false),
         ID_TS => app.active().map(|t| t.timestamps).unwrap_or(false),
-        ID_TFTP => app.tftp_running(),
+        ID_TFTP => app.tftp_running() || dialogs::is_tftp_open(),
+        ID_CREDS => dialogs::is_creds_open(),
+        ID_NOTES => dialogs::is_notes_open(),
+        ID_TOOLS => dialogs::is_tools_open(),
         _ => false,
     };
     let selected = (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id)

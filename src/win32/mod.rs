@@ -199,7 +199,7 @@ fn focus_term_unless_search(app: &App) {
     }
     unsafe {
         let focus = GetFocus();
-        if focus == app.search || focus == app.cmd_edit {
+        if focus == app.search || focus == app.cmd_edit || dialogs::is_notes_hwnd_or_child(focus) {
             return;
         }
         SetFocus(app.term);
@@ -222,7 +222,7 @@ unsafe fn redirect_typing_to_terminal(app: *mut App, msg: &mut MSG) {
     if target != app.hwnd && IsChild(app.hwnd, target) == 0 {
         return;
     }
-    if target == app.term || target == app.search || target == app.tree || target == app.cmd_edit {
+    if target == app.term || target == app.search || target == app.tree || target == app.cmd_edit || dialogs::is_notes_hwnd_or_child(target) {
         return;
     }
     if combo_list_is_open(target) {

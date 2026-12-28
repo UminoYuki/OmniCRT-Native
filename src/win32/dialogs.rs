@@ -92,9 +92,51 @@ const NOTES_FONT_MAX: i32 = 32;
 const NOTES_FONT_DEFAULT: i32 = 14;
 const WM_APP_NOTES_ZOOM: u32 = WM_APP + 42;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
+static TFTP_HWND: AtomicIsize = AtomicIsize::new(0);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
 static TOOLS_HWND: AtomicIsize = AtomicIsize::new(0);
+
+fn hwnd_alive(slot: &AtomicIsize) -> bool {
+    let h = slot.load(Ordering::Relaxed) as HWND;
+    !h.is_null() && unsafe { IsWindow(h) != 0 }
+}
+
+pub fn is_tftp_open() -> bool {
+    hwnd_alive(&TFTP_HWND)
+}
+
+pub fn is_creds_open() -> bool {
+    hwnd_alive(&CREDS_HWND)
+}
+
+pub fn is_notes_open() -> bool {
+    hwnd_alive(&NOTES_HWND)
+}
+
+pub fn is_tools_open() -> bool {
+    hwnd_alive(&TOOLS_HWND)
+}
+
+pub fn is_notes_hwnd_or_child(hwnd: HWND) -> bool {
+    if hwnd.is_null() {
+        return false;
+    }
+    let nh = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+    if nh.is_null() {
+        return false;
+    }
+    hwnd == nh || unsafe { IsChild(nh, hwnd) != 0 }
+}
+
+fn refresh_toolbar_btn(owner: HWND, id: i32) {
+    unsafe {
+        let btn = GetDlgItem(owner, id);
+        if !btn.is_null() {
+            InvalidateRect(btn, null(), 0);
+        }
+    }
+}
 static NOTES_CONTENT_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 
 fn d(v: i32) -> i32 {
@@ -295,6 +337,7 @@ pub fn creds(owner: HWND) {
     unsafe {
         let existing = CREDS_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
+            ShowWindow(existing, SW_RESTORE);
             ShowWindow(existing, SW_SHOW);
             SetForegroundWindow(existing);
             return;
@@ -305,10 +348,10 @@ pub fn creds(owner: HWND) {
         let height = dp(dpi, 500);
         let text = wide_z("提取 Telnet 密码 / Telnet Credentials");
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            0,
             w!("OmniCRTDialog"),
             text.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width,
@@ -337,6 +380,7 @@ pub fn creds(owner: HWND) {
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         CREDS_HWND.store(hwnd as isize, Ordering::Relaxed);
+        refresh_toolbar_btn(owner, ID_CREDS);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         RedrawWindow(
@@ -489,6 +533,7 @@ fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         NOTES_HWND.store(hwnd as isize, Ordering::Relaxed);
+        refresh_toolbar_btn(owner, ID_NOTES);
 
         if let Some(app) = with_app(owner) {
             app.notes_docked = docked;
@@ -567,6 +612,7 @@ pub fn ext_tools(owner: HWND) {
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         TOOLS_HWND.store(hwnd as isize, Ordering::Relaxed);
+        refresh_toolbar_btn(owner, ID_TOOLS);
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
     }
@@ -628,27 +674,80 @@ pub fn data_source(owner: HWND) {
 }
 
 pub fn tftp(owner: HWND) {
-    let mut dlg = open_dialog(owner, "TFTP Server / TFTP 服务器", 640, 520);
-    unsafe { build_tftp(&mut dlg) };
-    if let Kind::Tftp {
-        log,
-        status,
-        toggle,
-        ..
-    } = dlg.kind
-    {
-        if let Some(app) = with_app(owner) {
-            app.tftp_log_hwnd = log;
-            app.tftp_status_hwnd = status;
-            app.tftp_toggle_hwnd = toggle;
-            app.refresh_tftp_dialog();
+    unsafe {
+        let existing = TFTP_HWND.load(Ordering::Relaxed) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            ShowWindow(existing, SW_RESTORE);
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+            return;
         }
-    }
-    pump(owner, &mut dlg);
-    if let Some(app) = with_app(owner) {
-        app.tftp_log_hwnd = null_mut();
-        app.tftp_status_hwnd = null_mut();
-        app.tftp_toggle_hwnd = null_mut();
+        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+        DLG_DPI.store(dpi, Ordering::Relaxed);
+        let width = dp(dpi, 640);
+        let height = dp(dpi, 520);
+        let title = wide_z("TFTP Server / TFTP 服务器");
+        let mut or: RECT = zeroed();
+        GetWindowRect(owner, &mut or);
+        let x = or.left + ((or.right - or.left) - width) / 2;
+        let y = or.top + ((or.bottom - or.top) - height) / 2;
+        let hwnd = CreateWindowExW(
+            0,
+            w!("OmniCRTDialog"),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            x.max(40),
+            y.max(40),
+            width,
+            height,
+            owner,
+            null_mut(),
+            inst(),
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut boxed = Box::new(Dialog {
+            hwnd,
+            owner,
+            done: false,
+            modeless: true,
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+            kind: Kind::Tftp {
+                bind: null_mut(),
+                port: null_mut(),
+                root: null_mut(),
+                log: null_mut(),
+                status: null_mut(),
+                toggle: null_mut(),
+            },
+        });
+        build_tftp(&mut boxed);
+        prepare_dialog(&mut boxed);
+        if let Kind::Tftp {
+            log,
+            status,
+            toggle,
+            ..
+        } = boxed.kind
+        {
+            if let Some(app) = with_app(owner) {
+                app.tftp_log_hwnd = log;
+                app.tftp_status_hwnd = status;
+                app.tftp_toggle_hwnd = toggle;
+                app.refresh_tftp_dialog();
+            }
+        }
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        TFTP_HWND.store(hwnd as isize, Ordering::Relaxed);
+        refresh_toolbar_btn(owner, ID_TFTP);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
     }
 }
 
@@ -801,11 +900,22 @@ unsafe extern "system" fn dialog_proc(
         WM_NCDESTROY => {
             if dlg.modeless {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                if TFTP_HWND.load(Ordering::Relaxed) == hwnd as isize {
+                    TFTP_HWND.store(0, Ordering::Relaxed);
+                    if let Some(app) = with_app(dlg.owner) {
+                        app.tftp_log_hwnd = null_mut();
+                        app.tftp_status_hwnd = null_mut();
+                        app.tftp_toggle_hwnd = null_mut();
+                    }
+                    refresh_toolbar_btn(dlg.owner, ID_TFTP);
+                }
                 if CREDS_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     CREDS_HWND.store(0, Ordering::Relaxed);
+                    refresh_toolbar_btn(dlg.owner, ID_CREDS);
                 }
                 if TOOLS_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     TOOLS_HWND.store(0, Ordering::Relaxed);
+                    refresh_toolbar_btn(dlg.owner, ID_TOOLS);
                 }
                 if NOTES_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     NOTES_HWND.store(0, Ordering::Relaxed);
@@ -815,6 +925,7 @@ unsafe extern "system" fn dialog_proc(
                             app.layout();
                         }
                     }
+                    refresh_toolbar_btn(dlg.owner, ID_NOTES);
                 }
                 if !dlg.bg_brush.is_null() {
                     DeleteObject(dlg.bg_brush as _);
