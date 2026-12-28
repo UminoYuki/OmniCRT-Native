@@ -2160,6 +2160,7 @@ impl App {
             tftp,
             "Creds",
             "Notes",
+            "Tools",
         ]
         .into_iter()
         .map(str::to_string)
