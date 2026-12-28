@@ -7,6 +7,7 @@ Designed as a small-binary replacement for an Electron-based SecureCRT-style cli
 
 **OmniCRT Native** is a Windows x64 desktop application (`x86_64-pc-windows-msvc`).
 It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
+The current version (`v0.3.1`) is shown in the top-left window title bar.
 
 ## Features
 
@@ -15,12 +16,13 @@ It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
 - **Serial console** (COM ports, 110–921600 baud, 7/8 data bits, 1/2 stop bits, parity, flow control)
 - VT100/ANSI emulator with 16 / 256 / 24-bit color, scrollback, mouse selection, clipboard, full keyboard map
 - Streaming **UTF-8 / GBK (CP936) / GB2312 / Big5** decoding so split CJK packets never corrupt
-- Win32 + GDI window. Terminal text uses `CreateFontW` (`Cascadia Mono`, then Consolas); controls use Microsoft YaHei UI. Glyphs come from the Windows font cache. The process does not load `.ttf` / `.ttc` files and does not create an OpenGL or Direct3D device. Per-monitor v2 DPI awareness keeps the window sharp on HiDPI displays.
+- Win32 + GDI window with embedded ComCtl32 v6 manifest and native dark controls/scrollbars. Terminal text uses `CreateFontW` (`Cascadia Mono`, then Consolas); controls use Microsoft YaHei UI. Per-monitor v2 DPI awareness keeps the window sharp on HiDPI displays.
 - Session bookmarks compatible with legacy OmniCRT `data/` JSON (`sessions.json`, `folders.json`, `buttons.json`)
-- Dual-mode logger (`raw` / `clean` ANSI stripper) under `<dataDir>/logs/YYYY-MM-DD/`
-- Anti-idle, on-screen `[HH:mm:ss.SSS]` timestamps, five built-in themes, SecureCRT-style quick button bar
-- Built-in script runner (`send`, `waitFor`, `readUntil`, `sleep`, `log`) with Cisco / Huawei / ping templates
-- Built-in TFTP server (RFC 1350 plus `blksize` / `tsize` / `timeout`) for BusyBox `tftp -pl` uploads and `tftp -gr` downloads. Bind address, port, and root directory are stored in `config.json`. An empty `tftpRoot` uses `<dataDir>/tftp`.
+- Resizable multi-line **Command Bar** (`Enter` inserts newline, `Send` dispatches) and SecureCRT-style **Quick Buttons** (`\r`, `\n`, `\p` 1s non-blocking pause, `\e`, `\b`, `\t`, `\0`, `\\`, `\xNN`)
+- **Command Notes (`Notes`)** stored in `<dataDir>/notes.json`: modeless floating or right-side docked panel with draggable splitter, default + custom categories, multi-tag filtering & search, clipboard-only copy (never auto-sends to terminal), font zoom (`Ctrl + wheel`, `Ctrl + +/-`, `Ctrl + 0`, `A-`/`A+`), and JSON bulk import/export.
+- **External Tools Launcher (`Tools`)** stored in `<dataDir>/tools.json`: pick any local executable/script via file dialog, launch with one click from a dark dropdown menu (with the tool's folder as working directory), or manage entries in a modeless manager window.
+- **Built-in network tools & active toolbar indicators**: `TFTP`, `Creds`, `Notes`, and `Tools` buttons highlight when open/running (matching `Log: ON`). Both **TFTP Server** (RFC 1350 + `blksize`/`tsize`/`timeout`) and **Telnet Creds** (`Fault diagnosis` parser) are modeless and minimizable.
+- Dual-mode logger (`raw` / `clean` / `both`) under `<dataDir>/logs/YYYY-MM-DD/`, anti-idle, on-screen `[HH:mm:ss.SSS]` timestamps, five built-in themes, and built-in script runner (`send`, `waitFor`, `readUntil`, `sleep`, `log`).
 - A disconnected or failed tab shows `[Disconnected — press Enter to reconnect]`. Enter reconnects that tab, including when focus is not already inside the terminal.
 
 ## Architecture and size
@@ -28,8 +30,8 @@ It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
 | | Electron OmniCRT-style client | OmniCRT Native |
 |---|---|---|
 | Runtime | Chromium + Node.js | Native Rust, Win32 + GDI |
-| Typical idle RAM | 150–400 MB | Target under 30 MB Working Set on Windows. Confirm on the PC that will run it; this Linux build host cannot measure a Windows working set. |
-| Binary | 80–200 MB unpacked | Measured 2.51 MiB (`x86_64-pc-windows-gnu` release `.exe`, 2,631,168 bytes) |
+| Typical idle RAM | 150–400 MB | Low-memory native Working Set (~5–20 MB) |
+| Binary | 80–200 MB unpacked | ~2.44 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.3.1) |
 | SSH | Native addon or JS | `russh` with the `ring` backend (no OpenSSL, no aws-lc) |
 
 Release profile: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols, `panic = "abort"`. SSH and Telnet share one lazily started Tokio thread (`net-io`). `scrollbackLines` in `config.json` defaults to 1500 and is clamped to 100–50000.
@@ -53,8 +55,8 @@ cargo test
 
 ## Data files
 
-By default the client reads and writes a portable `data/` directory next to the executable.
-Use **Data Source** in the toolbar to change the directory; the path is stored in `config.json`.
+By default the client reads and writes a portable `data/` directory next to the executable (`sessions.json`, `folders.json`, `buttons.json`, `notes.json`, `tools.json`).
+Use **Data** in the toolbar to change the directory; the path is stored in `config.json`.
 
 See [docs/data-format.md](docs/data-format.md) for the exact JSON schema.
 

@@ -1,6 +1,6 @@
 # OmniCRT Native data format
 
-OmniCRT Native reads and writes the same portable JSON files as legacy OmniCRT.
+OmniCRT Native reads and writes the same portable JSON files as legacy OmniCRT, plus `notes.json` and `tools.json`.
 Unknown fields are preserved on load/save (`#[serde(flatten)]`).
 Field names are camelCase.
 
@@ -19,6 +19,20 @@ See `config.example.json`.
 | `fontSize` | number | Default terminal font size. |
 | `sidebarCollapsed` | bool | Left sidebar visibility. |
 | `quickButtonGroup` | string | Last selected quick-button group (`All`, `Cisco`, …). |
+| `tftpBind` | string | TFTP listen address (default `0.0.0.0`). |
+| `tftpPort` | number | TFTP UDP port (default `69`). |
+| `tftpRoot` | string | TFTP root directory; empty uses `<dataDir>/tftp`. |
+| `tftpAllowUpload` | bool | Allow TFTP WRQ uploads. |
+| `tftpAllowDownload` | bool | Allow TFTP RRQ downloads. |
+| `tftpOverwrite` | bool | Allow overwriting existing files on upload. |
+| `logDir` | string | Custom log root; empty uses `<dataDir>/logs`. |
+| `logMode` | string | `"clean"`, `"raw"`, or `"both"`. |
+| `logTimestamps` | bool | Prefix log lines with timestamps. |
+| `scrollbackLines` | number | Scrollback buffer lines (default `1500`, clamped `100`–`50000`). |
+| `sidebarWidth` | number | Persisted left sidebar width (px). |
+| `cmdBarHeight` | number | Persisted bottom Command Bar height (px). |
+| `notesDockWidth` | number | Persisted right-docked Notes panel width (px). |
+| `notesFontSize` | number | Persisted Notes content editor font size (pt, clamped `8`–`28`). |
 
 ## `sessions.json`
 
@@ -76,11 +90,35 @@ Array of session bookmarks. After every save the same array is also written to `
 | `id` | string | Button id. |
 | `label` | string | Caption. |
 | `action` | string | `"send"`, `"hex"`, or `"script"`. |
-| `content` | string | Payload. `send` unescapes `\r` `\n` `\xNN`; `hex` parses hex bytes; `script` is runner source. |
+| `content` | string | Payload. `send` unescapes `\r` `\n` `\p` `\e` `\b` `\t` `\0` `\\` `\xNN`; `hex` parses hex bytes; `script` is runner source. |
 | `color` | string | `#RRGGBB`. |
 | `group` | string | Filter group (`Cisco`, `Huawei`, `Common`, …). |
 | `description` | string | Optional note, stored with the button. |
 | `sendEnter` | bool | When `action` is `send`, append a carriage return if the payload does not already end with one. |
+
+## `notes.json`
+
+Array of Command Notes entries. Export files use `{ "version": 1, "notes": [ ... ] }`; import accepts both the bundle wrapper and a raw JSON array.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Stable unique id. |
+| `category` | string | Category name (`OLT`, `ONT`, `Switch`, or any custom category). |
+| `title` | string | Short note title. |
+| `content` | string | Multi-line command snippet or note body. |
+| `tags` | string[] | Normalized, deduplicated tag list. |
+| `updatedAt` | string | Last-updated timestamp string. |
+
+## `tools.json`
+
+Array of External Tools entries shown in the toolbar **Tools** dropdown menu.
+
+| Field | Type | Description |
+|---|---|---|
+| `id` | string | Stable unique id. |
+| `name` | string | Display name in the Tools menu. |
+| `path` | string | Absolute path to executable, script, or document. |
+| `args` | string | Optional command-line arguments passed on launch. |
 
 ## Logs
 
