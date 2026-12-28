@@ -2373,7 +2373,6 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
     let Kind::Notes {
         filter_combo,
         tag_filter_combo,
-        lbl_search,
         search,
         list,
         cat_combo,
@@ -3636,11 +3635,18 @@ unsafe fn prepare_dialog(dlg: &mut Dialog) {
     let Some(colors) = dialog_palette(dlg) else {
         return;
     };
-    dlg.bg_brush = CreateSolidBrush(colors.bg.to_colorref());
+    let is_child = (GetWindowLongPtrW(dlg.hwnd, GWL_STYLE) as u32 & WS_CHILD) != 0;
+    let panel_bg = if is_child {
+        with_app(dlg.owner)
+            .map(|a| theme_by_id(a.active_theme_id()).panel)
+            .unwrap_or(colors.bg)
+    } else {
+        colors.bg
+    };
+    dlg.bg_brush = CreateSolidBrush(panel_bg.to_colorref());
     dlg.field_brush = CreateSolidBrush(colors.field.to_colorref());
     dlg.button_brush = CreateSolidBrush(colors.button.to_colorref());
     let dark: i32 = if colors.dark { 1 } else { 0 };
-    let is_child = (GetWindowLongPtrW(dlg.hwnd, GWL_STYLE) as u32 & WS_CHILD) != 0;
     if !is_child {
         let _ = DwmSetWindowAttribute(
             dlg.hwnd,
@@ -3674,8 +3680,16 @@ unsafe fn color_dialog(dlg: &Dialog, hdc: HDC, label: bool) -> LRESULT {
         return dlg.bg_brush as LRESULT;
     };
     if label {
+        let is_child = (GetWindowLongPtrW(dlg.hwnd, GWL_STYLE) as u32 & WS_CHILD) != 0;
+        let bg = if is_child {
+            with_app(dlg.owner)
+                .map(|a| theme_by_id(a.active_theme_id()).panel)
+                .unwrap_or(colors.bg)
+        } else {
+            colors.bg
+        };
         SetTextColor(hdc, colors.label.to_colorref());
-        SetBkColor(hdc, colors.bg.to_colorref());
+        SetBkColor(hdc, bg.to_colorref());
         SetBkMode(hdc, TRANSPARENT as i32);
         dlg.bg_brush as LRESULT
     } else {

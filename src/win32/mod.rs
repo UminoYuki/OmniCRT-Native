@@ -2348,6 +2348,18 @@ impl App {
             if self.panel_brush.is_null() {
                 DeleteObject(brush as HGDIOBJ);
             }
+            let sep_y = (dp(self.dpi, 36) - 1).max(0);
+            if sep_y < rc.bottom {
+                let sep_rc = RECT {
+                    left: rc.left,
+                    top: sep_y,
+                    right: rc.right,
+                    bottom: sep_y + 1,
+                };
+                let sep_br = CreateSolidBrush(chrome::mix(theme.fg, theme.panel).to_colorref());
+                FillRect(hdc, &sep_rc, sep_br);
+                DeleteObject(sep_br as HGDIOBJ);
+            }
         }
     }
 
