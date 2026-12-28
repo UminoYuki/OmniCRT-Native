@@ -498,6 +498,7 @@ unsafe extern "system" fn frame_proc(
             0
         }
         WM_DESTROY => {
+            dialogs::close_notes();
             KillTimer(hwnd, TIMER_ID);
             (*ptr).drop_backbuf();
             (*ptr).drop_fonts();
@@ -2587,6 +2588,50 @@ impl App {
             serde_json::Value::from(self.cmd_bar_height),
         );
         let _ = self.config.save(&self.config_path);
+    }
+
+    pub(super) fn note_categories(&self) -> Vec<String> {
+        let mut cats = self.store.note_categories();
+        if let Some(arr) = self
+            .config
+            .extra
+            .get("noteCategories")
+            .and_then(|v| v.as_array())
+        {
+            for v in arr {
+                if let Some(s) = v.as_str() {
+                    let c = s.trim();
+                    if !c.is_empty() && !cats.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                        cats.push(c.to_string());
+                    }
+                }
+            }
+        }
+        cats
+    }
+
+    pub(super) fn add_note_category(&mut self, name: &str) -> bool {
+        let c = name.trim();
+        if c.is_empty() {
+            return false;
+        }
+        let existing = self.note_categories();
+        if existing.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+            return false;
+        }
+        let mut saved: Vec<serde_json::Value> = self
+            .config
+            .extra
+            .get("noteCategories")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        saved.push(serde_json::Value::String(c.to_string()));
+        self.config
+            .extra
+            .insert("noteCategories".into(), serde_json::Value::Array(saved));
+        let _ = self.config.save(&self.config_path);
+        true
     }
 
     fn refresh_status(&mut self) {

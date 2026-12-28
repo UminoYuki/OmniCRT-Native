@@ -65,6 +65,7 @@ const D_NOTES_TITLE: i32 = 38;
 const D_NOTES_CONTENT: i32 = 39;
 const D_NOTES_SAVE: i32 = 40;
 const D_NOTES_COPY: i32 = 41;
+const D_NOTES_ADD_CAT: i32 = 42;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -124,6 +125,10 @@ enum Kind {
         status: HWND,
         filtered_ids: Vec<String>,
         selected_id: Option<String>,
+    },
+    NoteCategory {
+        name: HWND,
+        result: *mut Option<String>,
     },
     Button {
         editing_id: Option<String>,
@@ -290,11 +295,25 @@ pub fn creds(owner: HWND) {
     }
 }
 
+pub fn close_notes() {
+    unsafe {
+        let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            DestroyWindow(existing);
+        }
+        NOTES_HWND.store(0, Ordering::Relaxed);
+    }
+}
+
 pub fn notes(owner: HWND) {
     unsafe {
         let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
-            ShowWindow(existing, SW_SHOW);
+            if IsIconic(existing) != 0 {
+                ShowWindow(existing, SW_RESTORE);
+            } else {
+                ShowWindow(existing, SW_SHOW);
+            }
             SetForegroundWindow(existing);
             return;
         }
@@ -304,15 +323,15 @@ pub fn notes(owner: HWND) {
         let height = dp(dpi, 500);
         let text = wide_z("常用命令笔记 / Command Notes");
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW,
+            0,
             w!("OmniCRTDialog"),
             text.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width,
             height,
-            owner,
+            null_mut(),
             null_mut(),
             GetModuleHandleW(null()),
             null(),
@@ -681,6 +700,9 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         D_NOTES_COPY => {
             notes_copy_current(dlg);
         }
+        D_NOTES_ADD_CAT => {
+            notes_add_category(dlg);
+        }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
                 if let Some(clip) = clipboard_get() {
@@ -961,6 +983,15 @@ fn commit(dlg: &mut Dialog, id: i32) {
         }
         Kind::Script { .. } => dlg.done = true,
         Kind::Tftp { .. } => dlg.done = true,
+        Kind::NoteCategory { name, result } => {
+            let val = get_text(*name).trim().to_string();
+            if !val.is_empty() {
+                unsafe {
+                    *(*result) = Some(val);
+                }
+            }
+            dlg.done = true;
+        }
         Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } => dlg.done = true,
     }
 }
@@ -1744,7 +1775,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         inst(),
         w!("COMBOBOX"),
         "",
-        combo_style(),
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         D_NOTES_FILTER,
     );
     MoveWindow(filter_combo, d(12), d(10), d(106), d(220), 1);
@@ -1784,12 +1815,13 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         inst(),
         w!("COMBOBOX"),
         "",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN as u32,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWN as u32,
         D_NOTES_CAT,
     );
-    MoveWindow(cat_combo, d(290), d(42), d(116), d(220), 1);
+    MoveWindow(cat_combo, d(290), d(42), d(96), d(220), 1);
+    place_button(hwnd, D_NOTES_ADD_CAT, "+分类", 390, 41, 54);
 
-    wide_label(hwnd, "标题", 414, 46, 34);
+    wide_label(hwnd, "标题", 452, 46, 34);
     let title = child(
         hwnd,
         inst(),
@@ -1798,7 +1830,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_TITLE,
     );
-    MoveWindow(title, d(450), d(42), d(246), d(24), 1);
+    MoveWindow(title, d(488), d(42), d(208), d(24), 1);
 
     let content = child(
         hwnd,
@@ -1858,7 +1890,7 @@ fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
         return;
     };
     let cats = with_app(dlg.owner)
-        .map(|a| a.store.note_categories())
+        .map(|a| a.note_categories())
         .unwrap_or_else(|| {
             vec![
                 "OLT".into(),
@@ -2121,6 +2153,7 @@ fn notes_save_current(dlg: &mut Dialog) {
             saved_id = Some(entry.id.clone());
             app.store.notes.insert(0, entry);
         }
+        app.add_note_category(&cat);
         app.store.save_notes()
     });
 
@@ -2217,6 +2250,53 @@ fn notes_copy_current(dlg: &Dialog) {
     }
     clipboard_set(dlg.hwnd, &full);
     set_text(*status, "已复制全部命令");
+}
+fn notes_add_category(dlg: &mut Dialog) {
+    let mut picked: Option<String> = None;
+    let res_ptr: *mut Option<String> = &mut picked;
+    let mut modal = open_dialog(dlg.owner, "新建自定义分类 / New Category", 340, 136);
+    unsafe {
+        let hwnd = modal.hwnd;
+        wide_label(hwnd, "分类名", 12, 20, 56);
+        let name = child(
+            hwnd,
+            inst(),
+            w!("EDIT"),
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            0,
+        );
+        MoveWindow(name, d(72), d(16), d(244), d(24), 1);
+        place_button(hwnd, D_OK, "确定", 164, 58, 72);
+        place_button(hwnd, D_CANCEL, "取消", 244, 58, 72);
+        apply_font(modal.owner, hwnd);
+        modal.kind = Kind::NoteCategory {
+            name,
+            result: res_ptr,
+        };
+        SetFocus(name);
+    }
+    pump(dlg.owner, &mut modal);
+    unsafe {
+        SetForegroundWindow(dlg.hwnd);
+    }
+    if let Some(new_cat) = picked {
+        let added = with_app(dlg.owner)
+            .map(|a| a.add_note_category(&new_cat))
+            .unwrap_or(false);
+        populate_note_categories(dlg, None);
+        if let Kind::Notes {
+            cat_combo, status, ..
+        } = &dlg.kind
+        {
+            set_text(*cat_combo, &new_cat);
+            if added {
+                set_text(*status, &format!("已添加自定义分类：{}", new_cat));
+            } else {
+                set_text(*status, &format!("已切换到分类：{}", new_cat));
+            }
+        }
+    }
 }
 unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
     let hwnd = dlg.hwnd;
@@ -2999,7 +3079,7 @@ fn enter_commits(dlg: &Dialog) -> bool {
 fn commit_default(dlg: &mut Dialog) {
     let id = match &dlg.kind {
         Kind::Session { quick: true, .. } => D_CONNECT,
-        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } => D_OK,
+        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } | Kind::NoteCategory { .. } => D_OK,
         Kind::Data { .. } => D_APPLY,
         Kind::Script { .. }
         | Kind::Tftp { .. }
