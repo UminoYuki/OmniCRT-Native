@@ -6,7 +6,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use omnicrt_native::creds::extract_telnet_creds;
-use omnicrt_native::data::{FolderConfig, NoteEntry, QuickButton, SessionConfig};
+use omnicrt_native::data::{ExternalTool, FolderConfig, NoteEntry, QuickButton, SessionConfig};
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
 use omnicrt_native::serial::{list_ports, BAUD_RATES};
 use omnicrt_native::tftp::suggested_bind_addrs;
@@ -78,6 +78,15 @@ const D_NOTES_TAG_FILTER: i32 = 46;
 const D_NOTES_TAGS: i32 = 47;
 const D_NOTES_FONT_DEC: i32 = 48;
 const D_NOTES_FONT_INC: i32 = 49;
+const D_TOOLS_LIST: i32 = 50;
+const D_TOOLS_NEW: i32 = 51;
+const D_TOOLS_DEL: i32 = 52;
+const D_TOOLS_NAME: i32 = 53;
+const D_TOOLS_PATH: i32 = 54;
+const D_TOOLS_BROWSE: i32 = 55;
+const D_TOOLS_ARGS: i32 = 56;
+const D_TOOLS_LAUNCH: i32 = 57;
+const D_TOOLS_SAVE: i32 = 58;
 const NOTES_FONT_MIN: i32 = 10;
 const NOTES_FONT_MAX: i32 = 32;
 const NOTES_FONT_DEFAULT: i32 = 14;
@@ -85,6 +94,7 @@ const WM_APP_NOTES_ZOOM: u32 = WM_APP + 42;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
+static TOOLS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_CONTENT_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 
 fn d(v: i32) -> i32 {
@@ -165,6 +175,14 @@ enum Kind {
     NoteCategory {
         name: HWND,
         result: *mut Option<String>,
+    },
+    ExtTools {
+        list: HWND,
+        name: HWND,
+        path: HWND,
+        args: HWND,
+        status: HWND,
+        selected_id: Option<String>,
     },
     Button {
         editing_id: Option<String>,
@@ -491,6 +509,69 @@ fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
     }
 }
 
+pub fn ext_tools(owner: HWND) {
+    unsafe {
+        let existing = TOOLS_HWND.load(Ordering::Relaxed) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            ShowWindow(existing, SW_RESTORE);
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+            return;
+        }
+        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+        DLG_DPI.store(dpi, Ordering::Relaxed);
+        let width = dp(dpi, 580);
+        let height = dp(dpi, 420);
+        let title = wide_z("外部工具 / External Tools");
+        let mut or: RECT = zeroed();
+        GetWindowRect(owner, &mut or);
+        let x = or.left + ((or.right - or.left) - width) / 2;
+        let y = or.top + ((or.bottom - or.top) - height) / 2;
+        let hwnd = CreateWindowExW(
+            WS_EX_DLGMODALFRAME,
+            w!("OmniCRTDialog"),
+            title.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
+            x.max(40),
+            y.max(40),
+            width,
+            height,
+            owner,
+            null_mut(),
+            inst(),
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut boxed = Box::new(Dialog {
+            hwnd,
+            owner,
+            done: false,
+            modeless: true,
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+            kind: Kind::ExtTools {
+                list: null_mut(),
+                name: null_mut(),
+                path: null_mut(),
+                args: null_mut(),
+                status: null_mut(),
+                selected_id: None,
+            },
+        });
+        build_ext_tools(hwnd, &mut boxed);
+        prepare_dialog(&mut boxed);
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        TOOLS_HWND.store(hwnd as isize, Ordering::Relaxed);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+    }
+}
+
 pub fn notes(owner: HWND) {
     unsafe {
         let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
@@ -723,6 +804,9 @@ unsafe extern "system" fn dialog_proc(
                 if CREDS_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     CREDS_HWND.store(0, Ordering::Relaxed);
                 }
+                if TOOLS_HWND.load(Ordering::Relaxed) == hwnd as isize {
+                    TOOLS_HWND.store(0, Ordering::Relaxed);
+                }
                 if NOTES_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     NOTES_HWND.store(0, Ordering::Relaxed);
                     if let Some(app) = with_app(dlg.owner) {
@@ -870,6 +954,15 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         load_selected_note(dlg);
         return;
     }
+    if id == D_TOOLS_LIST && code == LBN_SELCHANGE {
+        load_selected_ext_tool(dlg);
+        return;
+    }
+    if id == D_TOOLS_LIST && code == LBN_DBLCLK {
+        load_selected_ext_tool(dlg);
+        launch_current_ext_tool(dlg);
+        return;
+    }
     if code != BN_CLICKED && id != D_OK && id != D_CANCEL {
         // Menu-less dialog buttons still report BN_CLICKED. Ignore edits.
         if id != D_CISCO && id != D_HUAWEI && id != D_PING {
@@ -919,6 +1012,21 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         }
         D_NOTES_FONT_INC => {
             notes_zoom_font(dlg, 1);
+        }
+        D_TOOLS_NEW => {
+            ext_tools_new(dlg);
+        }
+        D_TOOLS_DEL => {
+            ext_tools_delete(dlg);
+        }
+        D_TOOLS_BROWSE => {
+            ext_tools_browse(dlg);
+        }
+        D_TOOLS_SAVE => {
+            ext_tools_save(dlg);
+        }
+        D_TOOLS_LAUNCH => {
+            launch_current_ext_tool(dlg);
         }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
@@ -1209,7 +1317,7 @@ fn commit(dlg: &mut Dialog, id: i32) {
             }
             dlg.done = true;
         }
-        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } => dlg.done = true,
+        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } | Kind::ExtTools { .. } => dlg.done = true,
     }
 }
 
@@ -2474,6 +2582,377 @@ fn notes_zoom_font(dlg: &mut Dialog, mode: usize) {
     }
     save_notes_font_size(owner, next);
     set_text(*status, &format!("正文字号：{next}px（Ctrl+滚轮缩放，Ctrl+0 复位）"));
+}
+
+unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let cw = (rc.right - rc.left).max(d(540));
+    let ch = (rc.bottom - rc.top).max(d(360));
+    let pad = d(12);
+    let gap = d(8);
+    let inner_w = cw - pad * 2;
+    let list_h = d(148);
+
+    let tip = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "已配置的外部工具（双击列表项可直接启动，也可从顶部 Tools 按钮一键打开）",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    MoveWindow(tip, pad, pad, inner_w, d(18), 1);
+
+    let list = child(
+        hwnd,
+        inst(),
+        w!("LISTBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | WS_VSCROLL | LBS_NOTIFY as u32 | LBS_NOINTEGRALHEIGHT as u32,
+        D_TOOLS_LIST,
+    );
+    MoveWindow(list, pad, pad + d(22), inner_w, list_h, 1);
+
+    let row_btn_y = pad + d(22) + list_h + gap;
+    place_button(hwnd, D_TOOLS_NEW, "+ 新建工具", 12, 190, 96);
+    place_button(hwnd, D_TOOLS_DEL, "删除", 116, 190, 62);
+    MoveWindow(GetDlgItem(hwnd, D_TOOLS_NEW), pad, row_btn_y, d(96), d(28), 1);
+    MoveWindow(GetDlgItem(hwnd, D_TOOLS_DEL), pad + d(104), row_btn_y, d(62), d(28), 1);
+
+    let lbl_w = d(44);
+    let row_h = d(24);
+    let y1 = row_btn_y + d(36);
+    let lbl_name = child(hwnd, inst(), w!("STATIC"), "名称", WS_CHILD | WS_VISIBLE, 0);
+    let name = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_TOOLS_NAME,
+    );
+    set_cue_banner(name, "例如：Telnet 密码获取工具");
+    MoveWindow(lbl_name, pad, y1 + d(4), lbl_w, d(20), 1);
+    MoveWindow(name, pad + lbl_w + gap, y1, inner_w - lbl_w - gap, row_h, 1);
+
+    let y2 = y1 + row_h + gap;
+    let browse_w = d(72);
+    let lbl_path = child(hwnd, inst(), w!("STATIC"), "路径", WS_CHILD | WS_VISIBLE, 0);
+    let path = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_TOOLS_PATH,
+    );
+    set_cue_banner(path, "点右侧「浏览...」选择 .exe / .bat / .lnk 文件");
+    place_button(hwnd, D_TOOLS_BROWSE, "浏览...", 460, 260, 72);
+    MoveWindow(lbl_path, pad, y2 + d(4), lbl_w, d(20), 1);
+    MoveWindow(path, pad + lbl_w + gap, y2, inner_w - lbl_w - browse_w - gap * 2, row_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_TOOLS_BROWSE), pad + inner_w - browse_w, y2 - d(1), browse_w, d(26), 1);
+
+    let y3 = y2 + row_h + gap;
+    let lbl_args = child(hwnd, inst(), w!("STATIC"), "参数", WS_CHILD | WS_VISIBLE, 0);
+    let args = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_TOOLS_ARGS,
+    );
+    set_cue_banner(args, "可选，启动参数（留空即可）");
+    MoveWindow(lbl_args, pad, y3 + d(4), lbl_w, d(20), 1);
+    MoveWindow(args, pad + lbl_w + gap, y3, inner_w - lbl_w - gap, row_h, 1);
+
+    let bottom_y = ch - pad - d(28);
+    let save_w = d(76);
+    let launch_w = d(76);
+    let status = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "选择路径并保存后，可直接点「启动」或从顶部 Tools 按钮打开",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    place_button(hwnd, D_TOOLS_LAUNCH, "启动", 380, 340, 76);
+    place_button(hwnd, D_TOOLS_SAVE, "保存", 464, 340, 76);
+    MoveWindow(status, pad, bottom_y + d(5), inner_w - save_w - launch_w - gap * 2, d(20), 1);
+    MoveWindow(GetDlgItem(hwnd, D_TOOLS_LAUNCH), pad + inner_w - save_w - launch_w - gap, bottom_y, launch_w, d(28), 1);
+    MoveWindow(GetDlgItem(hwnd, D_TOOLS_SAVE), pad + inner_w - save_w, bottom_y, save_w, d(28), 1);
+
+    apply_font(dlg.owner, hwnd);
+    if let Some(colors) = dialog_palette(dlg) {
+        let theme_w = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
+        let _ = SetWindowTheme(list, theme_w.as_ptr(), null());
+    }
+    dlg.kind = Kind::ExtTools {
+        list,
+        name,
+        path,
+        args,
+        status,
+        selected_id: None,
+    };
+    refresh_ext_tools_list(dlg, true);
+}
+
+fn refresh_ext_tools_list(dlg: &mut Dialog, sync_editor: bool) {
+    let Kind::ExtTools {
+        list,
+        name,
+        path,
+        args,
+        selected_id,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    let tools: Vec<ExternalTool> = with_app(dlg.owner)
+        .map(|a| a.store.tools.clone())
+        .unwrap_or_default();
+    unsafe {
+        SendMessageW(*list, LB_RESETCONTENT, 0, 0);
+        let mut sel_idx: Option<usize> = None;
+        for (i, t) in tools.iter().enumerate() {
+            let fname = std::path::Path::new(&t.path)
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| t.path.clone());
+            let row = if t.name.trim().is_empty() {
+                fname
+            } else {
+                format!("{}  —  {}", t.name, fname)
+            };
+            let w = wide_z(&row);
+            SendMessageW(*list, LB_ADDSTRING, 0, w.as_ptr() as LPARAM);
+            if selected_id.as_deref() == Some(t.id.as_str()) {
+                sel_idx = Some(i);
+            }
+        }
+        if sel_idx.is_none() && !tools.is_empty() && sync_editor {
+            sel_idx = Some(0);
+        }
+        if let Some(idx) = sel_idx {
+            SendMessageW(*list, LB_SETCURSEL, idx, 0);
+            if sync_editor {
+                let t = &tools[idx];
+                *selected_id = Some(t.id.clone());
+                set_text(*name, &t.name);
+                set_text(*path, &t.path);
+                set_text(*args, &t.args);
+            }
+        } else if sync_editor {
+            *selected_id = None;
+            set_text(*name, "");
+            set_text(*path, "");
+            set_text(*args, "");
+        }
+    }
+}
+
+fn load_selected_ext_tool(dlg: &mut Dialog) {
+    let Kind::ExtTools {
+        list,
+        name,
+        path,
+        args,
+        status,
+        selected_id,
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    let idx = unsafe { SendMessageW(*list, LB_GETCURSEL, 0, 0) };
+    if idx < 0 {
+        return;
+    }
+    let tool = with_app(dlg.owner).and_then(|a| a.store.tools.get(idx as usize).cloned());
+    if let Some(t) = tool {
+        *selected_id = Some(t.id);
+        set_text(*name, &t.name);
+        set_text(*path, &t.path);
+        set_text(*args, &t.args);
+        set_text(*status, &format!("已选中：{}", t.name));
+    }
+}
+
+fn ext_tools_new(dlg: &mut Dialog) {
+    let Kind::ExtTools {
+        list,
+        name,
+        path,
+        args,
+        status,
+        selected_id,
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    *selected_id = None;
+    unsafe {
+        SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
+        SetFocus(*name);
+    }
+    set_text(*name, "");
+    set_text(*path, "");
+    set_text(*args, "");
+    set_text(*status, "新建模式：点「浏览...」选工具路径后点「保存」");
+}
+
+fn ext_tools_browse(dlg: &mut Dialog) {
+    let Kind::ExtTools {
+        name, path, status, ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    let filter: Vec<u16> = "可执行文件 (*.exe;*.bat;*.cmd;*.lnk;*.ps1)\0*.exe;*.bat;*.cmd;*.lnk;*.ps1\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut buf = vec![0u16; 4096];
+    let title_w = wide_z("选择外部工具");
+    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = dlg.hwnd;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title_w.as_ptr();
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let chosen = String::from_utf16_lossy(&buf[..end]);
+    if chosen.trim().is_empty() {
+        return;
+    }
+    set_text(*path, &chosen);
+    if get_text(*name).trim().is_empty() {
+        if let Some(stem) = std::path::Path::new(&chosen).file_stem() {
+            set_text(*name, &stem.to_string_lossy());
+        }
+    }
+    set_text(*status, "已选定路径，点「保存」即可加入 Tools 菜单");
+}
+
+fn ext_tools_save(dlg: &mut Dialog) {
+    let (name_s, path_s, args_s, existing_id, status_h) = match &dlg.kind {
+        Kind::ExtTools {
+            name,
+            path,
+            args,
+            status,
+            selected_id,
+            ..
+        } => (
+            get_text(*name).trim().to_string(),
+            get_text(*path).trim().to_string(),
+            get_text(*args).trim().to_string(),
+            selected_id.clone(),
+            *status,
+        ),
+        _ => return,
+    };
+    if path_s.is_empty() {
+        set_text(status_h, "请先选择或填写工具路径");
+        return;
+    }
+    let display_name = if name_s.is_empty() {
+        std::path::Path::new(&path_s)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "外部工具".into())
+    } else {
+        name_s
+    };
+    let saved_id = existing_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let res = with_app(dlg.owner).map(|app| {
+        if let Some(t) = app.store.tools.iter_mut().find(|x| x.id == saved_id) {
+            t.name = display_name.clone();
+            t.path = path_s.clone();
+            t.args = args_s.clone();
+        } else {
+            app.store.tools.push(ExternalTool {
+                id: saved_id.clone(),
+                name: display_name.clone(),
+                path: path_s.clone(),
+                args: args_s.clone(),
+                extra: serde_json::Map::new(),
+            });
+        }
+        app.store.save_tools()
+    });
+    if let Kind::ExtTools { selected_id, .. } = &mut dlg.kind {
+        *selected_id = Some(saved_id);
+    }
+    refresh_ext_tools_list(dlg, true);
+    match res {
+        Some(Ok(())) => set_text(status_h, &format!("已保存：{display_name}")),
+        Some(Err(e)) => set_text(status_h, &format!("保存失败：{e}")),
+        None => {}
+    }
+}
+
+fn ext_tools_delete(dlg: &mut Dialog) {
+    let (target_id, status_h) = match &dlg.kind {
+        Kind::ExtTools {
+            selected_id, status, ..
+        } => (selected_id.clone(), *status),
+        _ => return,
+    };
+    let Some(id) = target_id else {
+        set_text(status_h, "请先在列表中选中一个工具");
+        return;
+    };
+    if let Some(app) = with_app(dlg.owner) {
+        app.store.tools.retain(|t| t.id != id);
+        let _ = app.store.save_tools();
+    }
+    if let Kind::ExtTools { selected_id, .. } = &mut dlg.kind {
+        *selected_id = None;
+    }
+    refresh_ext_tools_list(dlg, true);
+    set_text(status_h, "已删除");
+}
+
+fn launch_current_ext_tool(dlg: &mut Dialog) {
+    let (name_s, path_s, args_s, status_h) = match &dlg.kind {
+        Kind::ExtTools {
+            name,
+            path,
+            args,
+            status,
+            ..
+        } => (
+            get_text(*name).trim().to_string(),
+            get_text(*path).trim().to_string(),
+            get_text(*args).trim().to_string(),
+            *status,
+        ),
+        _ => return,
+    };
+    let tool = ExternalTool {
+        id: String::new(),
+        name: if name_s.is_empty() {
+            path_s.clone()
+        } else {
+            name_s
+        },
+        path: path_s,
+        args: args_s,
+        extra: serde_json::Map::new(),
+    };
+    match launch_external_tool(dlg.hwnd, &tool) {
+        Ok(()) => set_text(status_h, &format!("已启动：{}", tool.name)),
+        Err(e) => set_text(status_h, &e),
+    }
 }
 
 fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
@@ -3894,7 +4373,7 @@ fn is_checkbox_id(id: i32) -> bool {
 fn is_primary_id(id: i32) -> bool {
     matches!(
         id,
-        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE
+        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE | D_TOOLS_SAVE
     )
 }
 
@@ -3941,7 +4420,8 @@ fn enter_commits(dlg: &Dialog) -> bool {
         | Kind::Tftp { .. }
         | Kind::SessionLog { .. }
         | Kind::Creds { .. }
-        | Kind::Notes { .. } => false,
+        | Kind::Notes { .. }
+        | Kind::ExtTools { .. } => false,
         _ => true,
     })
     .unwrap_or(false)
@@ -3956,7 +4436,8 @@ fn commit_default(dlg: &mut Dialog) {
         | Kind::Tftp { .. }
         | Kind::SessionLog { .. }
         | Kind::Creds { .. }
-        | Kind::Notes { .. } => return,
+        | Kind::Notes { .. }
+        | Kind::ExtTools { .. } => return,
     };
     commit(dlg, id);
 }

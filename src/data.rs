@@ -406,6 +406,18 @@ impl NoteEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExternalTool {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    #[serde(default)]
+    pub args: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NotesExportBundle {
     #[serde(default = "default_notes_export_version")]
     pub version: u32,
@@ -426,6 +438,7 @@ pub struct Store {
     pub folders: Vec<FolderConfig>,
     pub buttons: Vec<QuickButton>,
     pub notes: Vec<NoteEntry>,
+    pub tools: Vec<ExternalTool>,
 }
 
 impl Store {
@@ -438,12 +451,14 @@ impl Store {
         let folders = read_json_vec(&data_dir.join("folders.json")).unwrap_or_default();
         let buttons = read_json_vec(&data_dir.join("buttons.json")).unwrap_or_else(default_buttons);
         let notes = read_json_vec(&data_dir.join("notes.json")).unwrap_or_default();
+        let tools = read_json_vec(&data_dir.join("tools.json")).unwrap_or_default();
         Self {
             data_dir,
             sessions,
             folders,
             buttons,
             notes,
+            tools,
         }
     }
 
@@ -464,6 +479,10 @@ impl Store {
 
     pub fn save_notes(&self) -> std::io::Result<()> {
         write_json_vec(&self.data_dir.join("notes.json"), &self.notes)
+    }
+
+    pub fn save_tools(&self) -> std::io::Result<()> {
+        write_json_vec(&self.data_dir.join("tools.json"), &self.tools)
     }
 
     pub fn note_tags(&self) -> Vec<String> {
@@ -701,6 +720,32 @@ mod tests {
         let out = serde_json::to_value(&folders).unwrap();
         assert_eq!(out[0]["parentId"], "");
         assert_eq!(out[0]["color"], "blue");
+    }
+
+    #[test]
+    fn tools_round_trip_preserves_unknown_fields() {
+        let dir = std::env::temp_dir().join(format!("omnicrt-tools-test-{}", uuid::Uuid::new_v4()));
+        let mut store = Store::load(&dir);
+        let mut extra = serde_json::Map::new();
+        extra.insert("icon".into(), serde_json::Value::String("key.ico".into()));
+        store.tools.push(ExternalTool {
+            id: "tool-1".into(),
+            name: "Telnet 密码工具".into(),
+            path: r"D:\Tools\telnet_pwd.exe".into(),
+            args: "--mode=fast".into(),
+            extra,
+        });
+        store.save_tools().unwrap();
+        let loaded = Store::load(&dir);
+        assert_eq!(loaded.tools.len(), 1);
+        assert_eq!(loaded.tools[0].name, "Telnet 密码工具");
+        assert_eq!(loaded.tools[0].path, r"D:\Tools\telnet_pwd.exe");
+        assert_eq!(loaded.tools[0].args, "--mode=fast");
+        assert_eq!(
+            loaded.tools[0].extra.get("icon").and_then(|v| v.as_str()),
+            Some("key.ico")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

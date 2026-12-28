@@ -178,6 +178,7 @@ fn button_label(app: &App, id: i32) -> String {
         }
         ID_CREDS => "Creds".into(),
         ID_NOTES => "Notes".into(),
+        ID_TOOLS => "Tools".into(),
         ID_CMD_SEND => "Send".into(),
         ID_CMD_CLEAR => "Clear".into(),
         ID_ADD_SESSION => "+Session".into(),

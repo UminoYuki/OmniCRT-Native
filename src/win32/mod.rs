@@ -55,6 +55,9 @@ const ID_CMD_SEND: i32 = 1020;
 const ID_CMD_CLEAR: i32 = 1021;
 const ID_CMD_TOGGLE: i32 = 1022;
 const ID_NOTES: i32 = 1023;
+const ID_TOOLS: i32 = 1024;
+const ID_TOOLS_MANAGE: i32 = 1025;
+const ID_EXT_TOOL_BASE: i32 = 4200;
 const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
 const ID_GROUP: i32 = 1101;
@@ -606,6 +609,7 @@ impl App {
             (ID_TFTP, "TFTP"),
             (ID_CREDS, "Creds"),
             (ID_NOTES, "Notes"),
+            (ID_TOOLS, "Tools"),
         ] {
             self.toolbar.push(mk_btn(id, label));
         }
@@ -1195,6 +1199,16 @@ impl App {
             }
             return Deferred::None;
         }
+        if (ID_EXT_TOOL_BASE..ID_EXT_TOOL_BASE + 200).contains(&id) {
+            let idx = (id - ID_EXT_TOOL_BASE) as usize;
+            if let Some(tool) = self.store.tools.get(idx).cloned() {
+                match launch_external_tool(self.hwnd, &tool) {
+                    Ok(()) => self.set_status(&format!("已启动外部工具：{}", tool.name)),
+                    Err(e) => self.set_status(&e),
+                }
+            }
+            return Deferred::None;
+        }
         if (ID_BTN_PICK_DEL..ID_BTN_PICK_DEL + 500).contains(&id) {
             let idx = (id - ID_BTN_PICK_DEL) as usize;
             if let Some((_, button_id)) = self.quick_btns.get(idx).cloned() {
@@ -1245,6 +1259,15 @@ impl App {
             ID_TFTP => Deferred::Tftp,
             ID_CREDS => Deferred::Creds,
             ID_NOTES => Deferred::Notes,
+            ID_TOOLS => {
+                if self.store.tools.is_empty() {
+                    Deferred::ToolsManage
+                } else {
+                    self.popup_tools_menu();
+                    Deferred::None
+                }
+            }
+            ID_TOOLS_MANAGE => Deferred::ToolsManage,
             ID_CMD_SEND => {
                 self.send_cmd_bar();
                 Deferred::None
@@ -2387,6 +2410,45 @@ impl App {
         }
     }
 
+    fn popup_tools_menu(&mut self) {
+        unsafe {
+            let btn = GetDlgItem(self.hwnd, ID_TOOLS);
+            let mut rc: RECT = zeroed();
+            GetWindowRect(btn, &mut rc);
+            self.menu_labels.clear();
+            let menu = CreatePopupMenu();
+            for (i, tool) in self.store.tools.iter().take(200).enumerate() {
+                let label = if tool.name.trim().is_empty() {
+                    tool.path.clone()
+                } else {
+                    tool.name.clone()
+                };
+                append_menu(menu, ID_EXT_TOOL_BASE + i as i32, &label, &mut self.menu_labels);
+            }
+            if !self.store.tools.is_empty() {
+                AppendMenuW(
+                    menu,
+                    MF_SEPARATOR | MF_OWNERDRAW,
+                    0,
+                    MENU_SEPARATOR as *const u16,
+                );
+            }
+            append_menu(menu, ID_TOOLS_MANAGE, "管理外部工具...", &mut self.menu_labels);
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                rc.left,
+                rc.bottom,
+                0,
+                self.hwnd,
+                null(),
+            );
+            DestroyMenu(menu);
+            self.menu_labels.clear();
+            schedule_focus_terminal(self.hwnd);
+        }
+    }
+
     fn popup_menu(&mut self) {
         unsafe {
             let btn = GetDlgItem(self.hwnd, ID_MENU);
@@ -2837,6 +2899,46 @@ fn status_label(status: ConnStatus) -> &'static str {
     }
 }
 
+pub(super) fn launch_external_tool(
+    owner: HWND,
+    tool: &omnicrt_native::data::ExternalTool,
+) -> Result<(), String> {
+    let raw = tool.path.trim();
+    if raw.is_empty() {
+        return Err("外部工具路径为空".into());
+    }
+    let path = std::path::Path::new(raw);
+    if !path.exists() {
+        return Err(format!("找不到外部工具：{raw}"));
+    }
+    let verb = wide_z("open");
+    let file_w = wide_z(raw);
+    let args_w = if tool.args.trim().is_empty() {
+        None
+    } else {
+        Some(wide_z(tool.args.trim()))
+    };
+    let dir_w = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|p| wide_z(&p.to_string_lossy()));
+    let res = unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            owner,
+            verb.as_ptr(),
+            file_w.as_ptr(),
+            args_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null()),
+            dir_w.as_ref().map(|v| v.as_ptr()).unwrap_or(null()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (res as isize) <= 32 {
+        Err(format!("启动失败（错误码 {}）：{}", res as isize, tool.name))
+    } else {
+        Ok(())
+    }
+}
+
 fn dp(dpi: u32, v: i32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
@@ -2907,6 +3009,7 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     append_menu(tools, ID_TFTP, "TFTP Server", labels);
     append_menu(tools, ID_CREDS, "Telnet Creds", labels);
     append_menu(tools, ID_NOTES, "Command Notes", labels);
+    append_menu(tools, ID_TOOLS_MANAGE, "External Tools...", labels);
     append_menu(tools, ID_BTN_ADD, "New Quick Button", labels);
     append_popup(bar, file, "File", labels);
     append_popup(bar, session, "Session", labels);
@@ -3163,6 +3266,7 @@ enum Deferred {
     Tftp,
     Creds,
     Notes,
+    ToolsManage,
     Log,
     AddSession,
     AddFolder,
@@ -3184,6 +3288,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::Tftp => dialogs::tftp(hwnd),
         Deferred::Creds => dialogs::creds(hwnd),
         Deferred::Notes => dialogs::notes(hwnd),
+        Deferred::ToolsManage => dialogs::ext_tools(hwnd),
         Deferred::Log => dialogs::session_log(hwnd),
         Deferred::AddSession => dialogs::session(hwnd, None, false),
         Deferred::AddFolder => dialogs::folder(hwnd, None),
