@@ -2,7 +2,7 @@
 
 use super::*;
 use omnicrt_native::creds::extract_telnet_creds;
-use omnicrt_native::data::{FolderConfig, QuickButton, SessionConfig};
+use omnicrt_native::data::{FolderConfig, NoteEntry, QuickButton, SessionConfig};
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
 use omnicrt_native::serial::{list_ports, BAUD_RATES};
 use omnicrt_native::tftp::suggested_bind_addrs;
@@ -55,8 +55,19 @@ const D_CREDS_COPY_L2U: i32 = 28;
 const D_CREDS_COPY_L2P: i32 = 29;
 const D_CREDS_COPY_26U: i32 = 30;
 const D_CREDS_COPY_26P: i32 = 31;
+const D_NOTES_FILTER: i32 = 32;
+const D_NOTES_SEARCH: i32 = 33;
+const D_NOTES_LIST: i32 = 34;
+const D_NOTES_NEW: i32 = 35;
+const D_NOTES_DEL: i32 = 36;
+const D_NOTES_CAT: i32 = 37;
+const D_NOTES_TITLE: i32 = 38;
+const D_NOTES_CONTENT: i32 = 39;
+const D_NOTES_SAVE: i32 = 40;
+const D_NOTES_COPY: i32 = 41;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
+static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn d(v: i32) -> i32 {
     dp(DLG_DPI.load(Ordering::Relaxed), v)
@@ -102,6 +113,17 @@ enum Kind {
         p26_user: HWND,
         p26_pass: HWND,
         status: HWND,
+    },
+    Notes {
+        filter_combo: HWND,
+        search: HWND,
+        list: HWND,
+        cat_combo: HWND,
+        title: HWND,
+        content: HWND,
+        status: HWND,
+        filtered_ids: Vec<String>,
+        selected_id: Option<String>,
     },
     Button {
         editing_id: Option<String>,
@@ -256,6 +278,64 @@ pub fn creds(owner: HWND) {
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         CREDS_HWND.store(hwnd as isize, Ordering::Relaxed);
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        UpdateWindow(hwnd);
+    }
+}
+
+pub fn notes(owner: HWND) {
+    unsafe {
+        let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+            return;
+        }
+        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+        DLG_DPI.store(dpi, Ordering::Relaxed);
+        let width = dp(dpi, 720);
+        let height = dp(dpi, 500);
+        let text = wide_z("常用命令笔记 / Command Notes");
+        let hwnd = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("OmniCRTDialog"),
+            text.as_ptr(),
+            WS_POPUP | WS_CAPTION | WS_SYSMENU,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            width,
+            height,
+            owner,
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut boxed = Box::new(Dialog {
+            hwnd,
+            owner,
+            done: false,
+            modeless: true,
+            kind: Kind::Data { path: null_mut() },
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+        });
+        build_notes(&mut boxed);
+        prepare_dialog(&mut boxed);
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        NOTES_HWND.store(hwnd as isize, Ordering::Relaxed);
         ShowWindow(hwnd, SW_SHOW);
         SetForegroundWindow(hwnd);
         RedrawWindow(
@@ -469,6 +549,9 @@ unsafe extern "system" fn dialog_proc(
                 if CREDS_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     CREDS_HWND.store(0, Ordering::Relaxed);
                 }
+                if NOTES_HWND.load(Ordering::Relaxed) == hwnd as isize {
+                    NOTES_HWND.store(0, Ordering::Relaxed);
+                }
                 if !dlg.bg_brush.is_null() {
                     DeleteObject(dlg.bg_brush as _);
                 }
@@ -554,6 +637,16 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         refresh_creds(dlg);
         return;
     }
+    if (id == D_NOTES_FILTER && code == CBN_SELCHANGE)
+        || (id == D_NOTES_SEARCH && code == EN_CHANGE)
+    {
+        refresh_notes_list(dlg, true);
+        return;
+    }
+    if id == D_NOTES_LIST && code == LBN_SELCHANGE {
+        load_selected_note(dlg);
+        return;
+    }
     if code != BN_CLICKED && id != D_OK && id != D_CANCEL {
         // Menu-less dialog buttons still report BN_CLICKED. Ignore edits.
         if id != D_CISCO && id != D_HUAWEI && id != D_PING {
@@ -575,6 +668,18 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
             } else {
                 dlg.done = true;
             }
+        }
+        D_NOTES_NEW => {
+            notes_start_new(dlg);
+        }
+        D_NOTES_SAVE => {
+            notes_save_current(dlg);
+        }
+        D_NOTES_DEL => {
+            notes_delete_current(dlg);
+        }
+        D_NOTES_COPY => {
+            notes_copy_current(dlg);
         }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
@@ -856,7 +961,7 @@ fn commit(dlg: &mut Dialog, id: i32) {
         }
         Kind::Script { .. } => dlg.done = true,
         Kind::Tftp { .. } => dlg.done = true,
-        Kind::SessionLog { .. } | Kind::Creds { .. } => dlg.done = true,
+        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } => dlg.done = true,
     }
 }
 
@@ -1632,6 +1737,487 @@ unsafe fn build_creds(dlg: &mut Dialog) {
     }
     SetFocus(input);
 }
+unsafe fn build_notes(dlg: &mut Dialog) {
+    let hwnd = dlg.hwnd;
+    let filter_combo = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        combo_style(),
+        D_NOTES_FILTER,
+    );
+    MoveWindow(filter_combo, d(12), d(10), d(106), d(220), 1);
+
+    let search = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_NOTES_SEARCH,
+    );
+    MoveWindow(search, d(124), d(10), d(194), d(24), 1);
+
+    place_button(hwnd, D_NOTES_NEW, "+ 新建", 324, 9, 68);
+    place_button(hwnd, D_NOTES_DEL, "删除", 398, 9, 58);
+
+    let list = child(
+        hwnd,
+        inst(),
+        w!("LISTBOX"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | LBS_NOTIFY as u32
+            | LBS_NOINTEGRALHEIGHT as u32,
+        D_NOTES_LIST,
+    );
+    MoveWindow(list, d(12), d(42), d(232), d(372), 1);
+
+    wide_label(hwnd, "分类", 254, 46, 34);
+    let cat_combo = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWN as u32,
+        D_NOTES_CAT,
+    );
+    MoveWindow(cat_combo, d(290), d(42), d(116), d(220), 1);
+
+    wide_label(hwnd, "标题", 414, 46, 34);
+    let title = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_NOTES_TITLE,
+    );
+    MoveWindow(title, d(450), d(42), d(246), d(24), 1);
+
+    let content = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_WANTRETURN as u32,
+        D_NOTES_CONTENT,
+    );
+    MoveWindow(content, d(254), d(74), d(442), d(340), 1);
+    SendMessageW(content, EM_SETLIMITTEXT, 0, 0);
+
+    let status = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "左侧按分类/关键字筛选，右侧编辑命令并保存；可直接一键复制",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    MoveWindow(status, d(12), d(428), d(454), d(22), 1);
+    place_button(hwnd, D_NOTES_COPY, "复制", 472, 424, 68);
+    place_button(hwnd, D_NOTES_SAVE, "保存", 546, 424, 68);
+    place_button(hwnd, D_CANCEL, "关闭", 620, 424, 76);
+
+    apply_font(dlg.owner, hwnd);
+    dlg.kind = Kind::Notes {
+        filter_combo,
+        search,
+        list,
+        cat_combo,
+        title,
+        content,
+        status,
+        filtered_ids: Vec::new(),
+        selected_id: None,
+    };
+
+    populate_note_categories(dlg, Some("全部"));
+    refresh_notes_list(dlg, true);
+}
+
+fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
+    let Kind::Notes {
+        filter_combo,
+        cat_combo,
+        ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    let cats = with_app(dlg.owner)
+        .map(|a| a.store.note_categories())
+        .unwrap_or_else(|| {
+            vec![
+                "OLT".into(),
+                "ONT".into(),
+                "Switch".into(),
+                "Other".into(),
+            ]
+        });
+    let current_filter = keep_filter
+        .map(str::to_string)
+        .unwrap_or_else(|| combo_text(*filter_combo));
+    let current_cat = get_text(*cat_combo);
+
+    unsafe {
+        SendMessageW(*filter_combo, CB_RESETCONTENT, 0, 0);
+        let all_w = wide_z("全部");
+        SendMessageW(*filter_combo, CB_ADDSTRING, 0, all_w.as_ptr() as isize);
+        let mut filter_idx: usize = 0;
+        for (i, c) in cats.iter().enumerate() {
+            let cw = wide_z(c);
+            SendMessageW(*filter_combo, CB_ADDSTRING, 0, cw.as_ptr() as isize);
+            if c.eq_ignore_ascii_case(&current_filter) {
+                filter_idx = i + 1;
+            }
+        }
+        SendMessageW(*filter_combo, CB_SETCURSEL, filter_idx, 0);
+
+        SendMessageW(*cat_combo, CB_RESETCONTENT, 0, 0);
+        for c in &cats {
+            let cw = wide_z(c);
+            SendMessageW(*cat_combo, CB_ADDSTRING, 0, cw.as_ptr() as isize);
+        }
+        if !current_cat.trim().is_empty() {
+            set_text(*cat_combo, &current_cat);
+        } else {
+            SendMessageW(*cat_combo, CB_SETCURSEL, 0, 0);
+        }
+    }
+}
+
+fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
+    let Kind::Notes {
+        filter_combo,
+        search,
+        list,
+        cat_combo,
+        title,
+        content,
+        status,
+        filtered_ids,
+        selected_id,
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+
+    let filter = combo_text(*filter_combo);
+    let query = get_text(*search).trim().to_lowercase();
+    let prev_id = selected_id.clone();
+
+    let items: Vec<(String, String)> = with_app(dlg.owner)
+        .map(|app| {
+            app.store
+                .notes
+                .iter()
+                .filter(|n| {
+                    let cat_ok = filter.is_empty()
+                        || filter == "全部"
+                        || n.category.eq_ignore_ascii_case(&filter);
+                    if !cat_ok {
+                        return false;
+                    }
+                    if query.is_empty() {
+                        return true;
+                    }
+                    n.title.to_lowercase().contains(&query)
+                        || n.category.to_lowercase().contains(&query)
+                        || n.content.to_lowercase().contains(&query)
+                })
+                .map(|n| {
+                    let t = if n.title.trim().is_empty() {
+                        "(无标题)"
+                    } else {
+                        n.title.trim()
+                    };
+                    (n.id.clone(), format!("[{}] {}", n.category, t))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    filtered_ids.clear();
+    unsafe {
+        SendMessageW(*list, LB_RESETCONTENT, 0, 0);
+        for (id, label) in &items {
+            filtered_ids.push(id.clone());
+            let lw = wide_z(label);
+            SendMessageW(*list, LB_ADDSTRING, 0, lw.as_ptr() as isize);
+        }
+    }
+
+    if filtered_ids.is_empty() {
+        *selected_id = None;
+        if sync_editor {
+            let def_cat = if filter != "全部" && !filter.is_empty() {
+                filter.as_str()
+            } else {
+                "OLT"
+            };
+            set_text(*cat_combo, def_cat);
+            set_text(*title, "");
+            set_text(*content, "");
+            let total = with_app(dlg.owner).map(|a| a.store.notes.len()).unwrap_or(0);
+            if total == 0 {
+                set_text(*status, "还没有笔记，填好分类、标题和命令后点「保存」");
+            } else {
+                set_text(*status, "当前筛选条件下没有匹配笔记");
+            }
+        }
+        return;
+    }
+
+    let sel_idx = prev_id
+        .as_deref()
+        .and_then(|pid| filtered_ids.iter().position(|id| id == pid))
+        .unwrap_or(0);
+    unsafe {
+        SendMessageW(*list, LB_SETCURSEL, sel_idx, 0);
+    }
+    if sync_editor {
+        load_selected_note(dlg);
+    }
+}
+
+fn load_selected_note(dlg: &mut Dialog) {
+    let Kind::Notes {
+        list,
+        cat_combo,
+        title,
+        content,
+        status,
+        filtered_ids,
+        selected_id,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    let idx = unsafe { SendMessageW(*list, LB_GETCURSEL, 0, 0) };
+    if idx < 0 || (idx as usize) >= filtered_ids.len() {
+        return;
+    }
+    let id = filtered_ids[idx as usize].clone();
+    *selected_id = Some(id.clone());
+    if let Some(note) = with_app(dlg.owner)
+        .and_then(|a| a.store.notes.iter().find(|n| n.id == id).cloned())
+    {
+        set_text(*cat_combo, &note.category);
+        set_text(*title, &note.title);
+        let display_content = note.content.replace("\r\n", "\n").replace('\n', "\r\n");
+        set_text(*content, &display_content);
+        set_text(*status, &format!("已加载：[{}] {}", note.category, note.title));
+    }
+}
+
+fn notes_start_new(dlg: &mut Dialog) {
+    let Kind::Notes {
+        filter_combo,
+        list,
+        cat_combo,
+        title,
+        content,
+        status,
+        selected_id,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    *selected_id = None;
+    unsafe {
+        SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
+    }
+    let filter = combo_text(*filter_combo);
+    let def_cat = if filter != "全部" && !filter.is_empty() {
+        filter
+    } else {
+        "OLT".to_string()
+    };
+    set_text(*cat_combo, &def_cat);
+    set_text(*title, "");
+    set_text(*content, "");
+    set_text(*status, "新建笔记：填好分类、标题和命令后点「保存」");
+    unsafe {
+        SetFocus(*title);
+    }
+}
+
+fn notes_save_current(dlg: &mut Dialog) {
+    let (cat_raw, title_raw, content_raw, editing_id, status_hwnd, filter_hwnd) = {
+        let Kind::Notes {
+            filter_combo,
+            cat_combo,
+            title,
+            content,
+            status,
+            selected_id,
+            ..
+        } = &dlg.kind
+        else {
+            return;
+        };
+        (
+            get_text(*cat_combo),
+            get_text(*title),
+            get_text(*content),
+            selected_id.clone(),
+            *status,
+            *filter_combo,
+        )
+    };
+
+    let cat = {
+        let c = cat_raw.trim();
+        if c.is_empty() {
+            "Other".to_string()
+        } else {
+            c.to_string()
+        }
+    };
+    let title_s = title_raw.trim().to_string();
+    let content_s = content_raw.replace("\r\n", "\n");
+
+    if title_s.is_empty() && content_s.trim().is_empty() {
+        set_text(status_hwnd, "标题和命令内容不能同时为空");
+        return;
+    }
+    let final_title = if title_s.is_empty() {
+        content_s
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .map(|l| l.trim().chars().take(24).collect::<String>())
+            .unwrap_or_else(|| "未命名命令".to_string())
+    } else {
+        title_s
+    };
+
+    let mut saved_id = None;
+    let save_res = with_app(dlg.owner).map(|app| {
+        if let Some(ref eid) = editing_id {
+            if let Some(existing) = app.store.notes.iter_mut().find(|n| &n.id == eid) {
+                existing.category = cat.clone();
+                existing.title = final_title.clone();
+                existing.content = content_s.clone();
+                saved_id = Some(eid.clone());
+            }
+        }
+        if saved_id.is_none() {
+            let entry = NoteEntry::new(cat.clone(), final_title.clone(), content_s.clone());
+            saved_id = Some(entry.id.clone());
+            app.store.notes.insert(0, entry);
+        }
+        app.store.save_notes()
+    });
+
+    match save_res {
+        Some(Ok(())) => {
+            if let Kind::Notes { selected_id, .. } = &mut dlg.kind {
+                *selected_id = saved_id;
+            }
+            let cur_filter = combo_text(filter_hwnd);
+            let next_filter = if cur_filter != "全部" && !cur_filter.eq_ignore_ascii_case(&cat) {
+                "全部"
+            } else {
+                cur_filter.as_str()
+            };
+            populate_note_categories(dlg, Some(next_filter));
+            refresh_notes_list(dlg, true);
+            set_text(status_hwnd, &format!("已保存：[{}] {}", cat, final_title));
+        }
+        Some(Err(e)) => {
+            set_text(status_hwnd, &format!("保存失败：{}", e));
+        }
+        None => {}
+    }
+}
+
+fn notes_delete_current(dlg: &mut Dialog) {
+    let (target_id, status_hwnd) = {
+        let Kind::Notes {
+            selected_id,
+            status,
+            ..
+        } = &dlg.kind
+        else {
+            return;
+        };
+        (selected_id.clone(), *status)
+    };
+    let Some(id) = target_id else {
+        set_text(status_hwnd, "请先在左侧选中要删除的笔记");
+        return;
+    };
+    let res = with_app(dlg.owner).map(|app| {
+        app.store.notes.retain(|n| n.id != id);
+        app.store.save_notes()
+    });
+    match res {
+        Some(Ok(())) => {
+            if let Kind::Notes { selected_id, .. } = &mut dlg.kind {
+                *selected_id = None;
+            }
+            populate_note_categories(dlg, None);
+            refresh_notes_list(dlg, true);
+            set_text(status_hwnd, "已删除该条笔记");
+        }
+        Some(Err(e)) => {
+            set_text(status_hwnd, &format!("删除失败：{}", e));
+        }
+        None => {}
+    }
+}
+
+fn notes_copy_current(dlg: &Dialog) {
+    let Kind::Notes {
+        content, status, ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    let full = get_text(*content);
+    if full.is_empty() {
+        set_text(*status, "当前命令内容为空");
+        return;
+    }
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    unsafe {
+        SendMessageW(
+            *content,
+            EM_GETSEL,
+            (&mut start as *mut u32) as usize,
+            (&mut end as *mut u32) as isize,
+        );
+    }
+    if end > start {
+        let utf16: Vec<u16> = full.encode_utf16().collect();
+        let s = (start as usize).min(utf16.len());
+        let e = (end as usize).min(utf16.len());
+        if e > s {
+            let sel = String::from_utf16_lossy(&utf16[s..e]);
+            clipboard_set(dlg.hwnd, &sel);
+            set_text(*status, "已复制选中命令");
+            return;
+        }
+    }
+    clipboard_set(dlg.hwnd, &full);
+    set_text(*status, "已复制全部命令");
+}
 unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
     let hwnd = dlg.hwnd;
     let label_edit = edit(hwnd, 110, 12);
@@ -2357,7 +2943,7 @@ fn is_checkbox_id(id: i32) -> bool {
 fn is_primary_id(id: i32) -> bool {
     matches!(
         id,
-        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE
+        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE
     )
 }
 
@@ -2400,7 +2986,11 @@ fn enter_commits(dlg: &Dialog) -> bool {
     }
     .then_some(())
     .map(|_| match &dlg.kind {
-        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } | Kind::Creds { .. } => false,
+        Kind::Script { .. }
+        | Kind::Tftp { .. }
+        | Kind::SessionLog { .. }
+        | Kind::Creds { .. }
+        | Kind::Notes { .. } => false,
         _ => true,
     })
     .unwrap_or(false)
@@ -2411,7 +3001,11 @@ fn commit_default(dlg: &mut Dialog) {
         Kind::Session { quick: true, .. } => D_CONNECT,
         Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } => D_OK,
         Kind::Data { .. } => D_APPLY,
-        Kind::Script { .. } | Kind::Tftp { .. } | Kind::SessionLog { .. } | Kind::Creds { .. } => return,
+        Kind::Script { .. }
+        | Kind::Tftp { .. }
+        | Kind::SessionLog { .. }
+        | Kind::Creds { .. }
+        | Kind::Notes { .. } => return,
     };
     commit(dlg, id);
 }

@@ -54,6 +54,7 @@ const ID_CREDS: i32 = 1019;
 const ID_CMD_SEND: i32 = 1020;
 const ID_CMD_CLEAR: i32 = 1021;
 const ID_CMD_TOGGLE: i32 = 1022;
+const ID_NOTES: i32 = 1023;
 const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
 const ID_GROUP: i32 = 1101;
@@ -569,6 +570,7 @@ impl App {
             (ID_DATA, "Data"),
             (ID_TFTP, "TFTP"),
             (ID_CREDS, "Creds"),
+            (ID_NOTES, "Notes"),
         ] {
             self.toolbar.push(mk_btn(id, label));
         }
@@ -1152,6 +1154,7 @@ impl App {
             ID_DATA => Deferred::Data,
             ID_TFTP => Deferred::Tftp,
             ID_CREDS => Deferred::Creds,
+            ID_NOTES => Deferred::Notes,
             ID_CMD_SEND => {
                 self.send_cmd_bar();
                 Deferred::None
@@ -2043,6 +2046,7 @@ impl App {
             "Data",
             tftp,
             "Creds",
+            "Notes",
         ]
         .into_iter()
         .map(str::to_string)
@@ -2722,6 +2726,7 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     append_menu(tools, ID_DATA, "Data Source", labels);
     append_menu(tools, ID_TFTP, "TFTP Server", labels);
     append_menu(tools, ID_CREDS, "Telnet Creds", labels);
+    append_menu(tools, ID_NOTES, "Command Notes", labels);
     append_menu(tools, ID_BTN_ADD, "New Quick Button", labels);
     append_popup(bar, file, "File", labels);
     append_popup(bar, session, "Session", labels);
@@ -2977,6 +2982,7 @@ enum Deferred {
     Data,
     Tftp,
     Creds,
+    Notes,
     Log,
     AddSession,
     AddFolder,
@@ -2997,6 +3003,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::Data => dialogs::data_source(hwnd),
         Deferred::Tftp => dialogs::tftp(hwnd),
         Deferred::Creds => dialogs::creds(hwnd),
+        Deferred::Notes => dialogs::notes(hwnd),
         Deferred::Log => dialogs::session_log(hwnd),
         Deferred::AddSession => dialogs::session(hwnd, None, false),
         Deferred::AddFolder => dialogs::folder(hwnd, None),

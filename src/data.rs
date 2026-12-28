@@ -112,7 +112,7 @@ pub struct SessionConfig {
     pub anti_idle_enabled: bool,
     #[serde(default = "default_anti_idle_interval")]
     pub anti_idle_interval: u32,
-    #[serde(default = "default_anti_idle_string")]
+    #[serde(default = "new_note_id")]
     pub anti_idle_string: String,
     #[serde(default)]
     pub auto_log: bool,
@@ -322,12 +322,69 @@ pub fn default_buttons() -> Vec<QuickButton> {
 }
 
 /// In-memory view of the portable `data/` directory.
+fn new_note_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("note-{ms}-{n}")
+}
+pub const DEFAULT_NOTE_CATEGORIES: &[&str] = &["OLT", "ONT", "Switch", "Other"];
+
+fn default_note_category() -> String {
+    "Other".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NoteEntry {
+    #[serde(default = "new_note_id")]
+    pub id: String,
+    #[serde(default = "default_note_category")]
+    pub category: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub content: String,
+    #[serde(default)]
+    pub updated_at: String,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl NoteEntry {
+    pub fn new(
+        category: impl Into<String>,
+        title: impl Into<String>,
+        content: impl Into<String>,
+    ) -> Self {
+        let cat = category.into().trim().to_string();
+        Self {
+            id: new_note_id(),
+            category: if cat.is_empty() {
+                default_note_category()
+            } else {
+                cat
+            },
+            title: title.into(),
+            content: content.into(),
+            updated_at: String::new(),
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pub data_dir: PathBuf,
     pub sessions: Vec<SessionConfig>,
     pub folders: Vec<FolderConfig>,
     pub buttons: Vec<QuickButton>,
+    pub notes: Vec<NoteEntry>,
 }
 
 impl Store {
@@ -339,11 +396,13 @@ impl Store {
             .unwrap_or_default();
         let folders = read_json_vec(&data_dir.join("folders.json")).unwrap_or_default();
         let buttons = read_json_vec(&data_dir.join("buttons.json")).unwrap_or_else(default_buttons);
+        let notes = read_json_vec(&data_dir.join("notes.json")).unwrap_or_default();
         Self {
             data_dir,
             sessions,
             folders,
             buttons,
+            notes,
         }
     }
 
@@ -362,10 +421,29 @@ impl Store {
         write_json_vec(&self.data_dir.join("buttons.json"), &self.buttons)
     }
 
+    pub fn save_notes(&self) -> std::io::Result<()> {
+        write_json_vec(&self.data_dir.join("notes.json"), &self.notes)
+    }
+
+    pub fn note_categories(&self) -> Vec<String> {
+        let mut out: Vec<String> = DEFAULT_NOTE_CATEGORIES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        for note in &self.notes {
+            let c = note.category.trim();
+            if !c.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                out.push(c.to_string());
+            }
+        }
+        out
+    }
+
     pub fn save_all(&self) -> std::io::Result<()> {
         self.save_sessions()?;
         self.save_folders()?;
         self.save_buttons()?;
+        self.save_notes()?;
         Ok(())
     }
 
@@ -486,6 +564,34 @@ mod tests {
         let out = serde_json::to_value(&folders).unwrap();
         assert_eq!(out[0]["parentId"], "");
         assert_eq!(out[0]["color"], "blue");
+    }
+
+    #[test]
+    fn notes_round_trip_preserves_unknown_fields() {
+        let raw = r#"[{"id":"n1","category":"OLT","title":"光衰查询","content":"display ont optical-info 0 all","customTag":"huawei"}]"#;
+        let notes: Vec<NoteEntry> = serde_json::from_str(raw).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].category, "OLT");
+        assert_eq!(notes[0].title, "光衰查询");
+        let encoded = serde_json::to_string(&notes).unwrap();
+        assert!(encoded.contains("customTag"));
+    }
+
+    #[test]
+    fn store_note_categories_include_defaults_and_custom() {
+        let dir = std::env::temp_dir().join(format!("omnicrt-notes-test-{}", new_note_id()));
+        let mut store = Store::load(&dir);
+        store.notes.push(NoteEntry::new("Router", "BGP状态", "display bgp peer"));
+        store.save_notes().unwrap();
+        let reloaded = Store::load(&dir);
+        assert_eq!(reloaded.notes.len(), 1);
+        assert_eq!(reloaded.notes[0].category, "Router");
+        let cats = reloaded.note_categories();
+        assert!(cats.iter().any(|c| c == "OLT"));
+        assert!(cats.iter().any(|c| c == "ONT"));
+        assert!(cats.iter().any(|c| c == "Switch"));
+        assert!(cats.iter().any(|c| c == "Router"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
