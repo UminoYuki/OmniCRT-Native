@@ -335,6 +335,29 @@ fn new_note_id() -> String {
 }
 pub const DEFAULT_NOTE_CATEGORIES: &[&str] = &["OLT", "ONT", "Switch", "Other"];
 
+pub fn parse_tags(raw: &str) -> Vec<String> {
+    let items: Vec<String> = raw
+        .split(|c| matches!(c, ',' | '，' | ';' | '；'))
+        .map(|s| s.trim().trim_start_matches('#').trim().to_string())
+        .collect();
+    normalize_tags(&items)
+}
+
+pub fn normalize_tags(tags: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in tags {
+        let t = raw.trim().trim_start_matches('#').trim();
+        if !t.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(t)) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+pub fn format_tags(tags: &[String]) -> String {
+    tags.join(", ")
+}
+
 fn default_note_category() -> String {
     "Other".to_string()
 }
@@ -350,6 +373,8 @@ pub struct NoteEntry {
     pub title: String,
     #[serde(default)]
     pub content: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub updated_at: String,
     #[serde(flatten)]
@@ -372,6 +397,7 @@ impl NoteEntry {
             },
             title: title.into(),
             content: content.into(),
+            tags: Vec::new(),
             updated_at: String::new(),
             extra: serde_json::Map::new(),
         }
@@ -438,6 +464,20 @@ impl Store {
 
     pub fn save_notes(&self) -> std::io::Result<()> {
         write_json_vec(&self.data_dir.join("notes.json"), &self.notes)
+    }
+
+    pub fn note_tags(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for note in &self.notes {
+            for t in &note.tags {
+                let c = t.trim();
+                if !c.is_empty() && !out.iter().any(|x| x.eq_ignore_ascii_case(c)) {
+                    out.push(c.to_string());
+                }
+            }
+        }
+        out.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+        out
     }
 
     pub fn note_categories(&self) -> Vec<String> {
@@ -508,15 +548,18 @@ impl Store {
                     || (n.category.eq_ignore_ascii_case(&entry.category)
                         && n.title.eq_ignore_ascii_case(&entry.title))
             });
+            entry.tags = normalize_tags(&entry.tags);
             if let Some(idx) = existing_idx {
                 let target = &mut self.notes[idx];
                 if target.category != entry.category
                     || target.title != entry.title
                     || target.content != entry.content
+                    || target.tags != entry.tags
                 {
                     target.category = entry.category;
                     target.title = entry.title;
                     target.content = entry.content;
+                    target.tags = entry.tags;
                     if !entry.updated_at.is_empty() {
                         target.updated_at = entry.updated_at;
                     }
@@ -712,6 +755,27 @@ mod tests {
         let (added3, updated3, _) = dst.import_notes_json(raw_arr).unwrap();
         assert_eq!((added3, updated3), (1, 1));
         assert_eq!(dst.notes.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn note_tags_parse_dedupe_and_round_trip() {
+        let parsed = parse_tags("#博通, 海思，AN5516; 博通,  ");
+        assert_eq!(parsed, vec!["博通", "海思", "AN5516"]);
+        assert_eq!(format_tags(&parsed), "博通, 海思, AN5516");
+
+        let dir = std::env::temp_dir().join(format!("omnicrt-tags-test-{}", new_note_id()));
+        let mut store = Store::load(&dir);
+        let mut n = NoteEntry::new("ONT", "抓log", "tail -f /var/tr.log");
+        n.tags = parsed;
+        store.notes.push(n);
+        store.save_notes().unwrap();
+
+        let reloaded = Store::load(&dir);
+        assert_eq!(reloaded.notes[0].tags, vec!["博通", "海思", "AN5516"]);
+        let all_tags = reloaded.note_tags();
+        assert_eq!(all_tags.len(), 3);
+        assert!(all_tags.iter().any(|t| t == "AN5516"));
         let _ = fs::remove_dir_all(&dir);
     }
 

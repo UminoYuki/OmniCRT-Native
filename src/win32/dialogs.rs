@@ -73,6 +73,8 @@ const D_NOTES_ADD_CAT: i32 = 42;
 const D_NOTES_DOCK: i32 = 43;
 const D_NOTES_IMPORT: i32 = 44;
 const D_NOTES_EXPORT: i32 = 45;
+const D_NOTES_TAG_FILTER: i32 = 46;
+const D_NOTES_TAGS: i32 = 47;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -124,6 +126,7 @@ enum Kind {
     },
     Notes {
         filter_combo: HWND,
+        tag_filter_combo: HWND,
         search: HWND,
         list: HWND,
         btn_new: HWND,
@@ -133,6 +136,8 @@ enum Kind {
         btn_add_cat: HWND,
         lbl_title: HWND,
         title: HWND,
+        lbl_tags: HWND,
+        tags_edit: HWND,
         content: HWND,
         status: HWND,
         btn_dock: HWND,
@@ -335,10 +340,12 @@ pub fn sync_docked_notes(x: i32, y: i32, w: i32, h: i32) {
 
 struct NotesSnapshot {
     filter: String,
+    tag_filter: String,
     search: String,
     selected_id: Option<String>,
     cat: String,
     title: String,
+    tags: String,
     content: String,
 }
 
@@ -423,11 +430,13 @@ fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
         }
         if let Some(s) = snap {
             populate_note_categories(&boxed, Some(&s.filter));
+            populate_note_tags(&boxed, Some(&s.tag_filter));
             if let Kind::Notes {
                 search,
                 selected_id,
                 cat_combo,
                 title,
+                tags_edit,
                 content,
                 ..
             } = &mut boxed.kind
@@ -436,10 +445,12 @@ fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
                 *selected_id = s.selected_id;
                 let cat_h = *cat_combo;
                 let title_h = *title;
+                let tags_h = *tags_edit;
                 let content_h = *content;
                 refresh_notes_list(&mut boxed, false);
                 set_text(cat_h, &s.cat);
                 set_text(title_h, &s.title);
+                set_text(tags_h, &s.tags);
                 set_text(content_h, &s.content);
             }
         }
@@ -764,10 +775,12 @@ unsafe extern "system" fn dialog_proc(
                 let state = match &dlg.kind {
                     Kind::Notes {
                         filter_combo,
+                        tag_filter_combo,
                         search,
                         selected_id,
                         cat_combo,
                         title,
+                        tags_edit,
                         content,
                         docked,
                         ..
@@ -775,11 +788,13 @@ unsafe extern "system" fn dialog_proc(
                         dlg.owner,
                         !*docked,
                         NotesSnapshot {
-                            filter: get_text(*filter_combo),
+                            filter: combo_text(*filter_combo),
+                            tag_filter: combo_text(*tag_filter_combo),
                             search: get_text(*search),
                             selected_id: selected_id.clone(),
                             cat: get_text(*cat_combo),
                             title: get_text(*title),
+                            tags: get_text(*tags_edit),
                             content: get_text(*content),
                         },
                     )),
@@ -822,6 +837,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         return;
     }
     if (id == D_NOTES_FILTER && code == CBN_SELCHANGE)
+        || (id == D_NOTES_TAG_FILTER && code == CBN_SELCHANGE)
         || (id == D_NOTES_SEARCH && code == EN_CHANGE)
     {
         refresh_notes_list(dlg, true);
@@ -1958,6 +1974,15 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         D_NOTES_FILTER,
     );
 
+    let tag_filter_combo = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        D_NOTES_TAG_FILTER,
+    );
+
     let search = child(
         hwnd,
         inst(),
@@ -1966,7 +1991,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_SEARCH,
     );
-    set_cue_banner(search, "搜索标题/命令...");
+    set_cue_banner(search, "搜索标题/标签/命令...");
 
     let list = child(
         hwnd,
@@ -2011,6 +2036,17 @@ unsafe fn build_notes(dlg: &mut Dialog) {
     );
     set_cue_banner(title, "如：抓取log / 查光功率");
 
+    let lbl_tags = child(hwnd, inst(), w!("STATIC"), "标签", WS_CHILD | WS_VISIBLE, 0);
+    let tags_edit = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_NOTES_TAGS,
+    );
+    set_cue_banner(tags_edit, "如：博通, 海思, AN5516（逗号分隔）");
+
     let content = child(
         hwnd,
         inst(),
@@ -2050,6 +2086,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Notes {
         filter_combo,
+        tag_filter_combo,
         search,
         list,
         btn_new,
@@ -2059,6 +2096,8 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         btn_add_cat,
         lbl_title,
         title,
+        lbl_tags,
+        tags_edit,
         content,
         status,
         btn_dock,
@@ -2073,12 +2112,14 @@ unsafe fn build_notes(dlg: &mut Dialog) {
 
     layout_notes(dlg);
     populate_note_categories(dlg, Some("全部"));
+    populate_note_tags(dlg, Some("全部标签"));
     refresh_notes_list(dlg, true);
 }
 
 unsafe fn layout_notes(dlg: &Dialog) {
     let Kind::Notes {
         filter_combo,
+        tag_filter_combo,
         search,
         list,
         btn_new,
@@ -2088,6 +2129,8 @@ unsafe fn layout_notes(dlg: &Dialog) {
         btn_add_cat,
         lbl_title,
         title,
+        lbl_tags,
+        tags_edit,
         content,
         status,
         btn_dock,
@@ -2113,13 +2156,16 @@ unsafe fn layout_notes(dlg: &Dialog) {
 
     if *docked || cw < d(520) {
         let inner_w = (cw - pad * 2).max(d(120));
-        let filter_w = d(86).min(inner_w / 2);
-        let search_w = (inner_w - filter_w - gap).max(d(40));
+        let filter_w = ((inner_w - gap) * 45 / 100).max(d(76));
+        let tag_filter_w = (inner_w - filter_w - gap).max(d(76));
         MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
-        MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
+        MoveWindow(*tag_filter_combo, pad + filter_w + gap, pad, tag_filter_w, d(220), 1);
 
-        let list_y = pad + row_h + d(8);
-        let list_h = ((ch * 26) / 100).clamp(d(76), d(190));
+        let search_y = pad + row_h + gap;
+        MoveWindow(*search, pad, search_y, inner_w, row_h, 1);
+
+        let list_y = search_y + row_h + gap;
+        let list_h = ((ch * 23) / 100).clamp(d(70), d(170));
         MoveWindow(*list, pad, list_y, inner_w, list_h, 1);
 
         let row3_y = list_y + list_h + gap;
@@ -2143,10 +2189,14 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*lbl_title, pad, row5_y + d(4), lbl_w, d(20), 1);
         MoveWindow(*title, pad + lbl_w + gap, row5_y, title_w, row_h, 1);
 
+        let row6_y = row5_y + row_h + gap;
+        MoveWindow(*lbl_tags, pad, row6_y + d(4), lbl_w, d(20), 1);
+        MoveWindow(*tags_edit, pad + lbl_w + gap, row6_y, title_w, row_h, 1);
+
         let bottom_y = ch - pad - btn_h;
         let st_h = d(18);
         let st_y = bottom_y - st_h - d(4);
-        let content_y = row5_y + row_h + gap;
+        let content_y = row6_y + row_h + gap;
         let content_h = (st_y - d(4) - content_y).max(d(50));
         MoveWindow(*content, pad, content_y, inner_w, content_h, 1);
         MoveWindow(*status, pad, st_y, inner_w, st_h, 1);
@@ -2165,13 +2215,15 @@ unsafe fn layout_notes(dlg: &Dialog) {
         let right_x = pad + left_w + d(12);
         let right_w = (cw - right_x - pad).max(d(240));
         let bottom_y = ch - pad - btn_h;
-        let body_y = pad + row_h + d(8);
+        let row2_y = pad + row_h + gap;
+        let body_y = row2_y + row_h + d(8);
         let body_h = (bottom_y - d(8) - body_y).max(d(80));
 
-        let filter_w = d(86);
-        let search_w = (left_w - filter_w - gap).max(d(60));
+        let filter_w = ((left_w - gap) * 46 / 100).max(d(84));
+        let tag_filter_w = (left_w - filter_w - gap).max(d(84));
         MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
-        MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
+        MoveWindow(*tag_filter_combo, pad + filter_w + gap, pad, tag_filter_w, d(220), 1);
+        MoveWindow(*search, pad, row2_y, left_w, row_h, 1);
         MoveWindow(*list, pad, body_y, left_w, body_h, 1);
 
         let bgap = d(4);
@@ -2198,6 +2250,10 @@ unsafe fn layout_notes(dlg: &Dialog) {
         rx += lbl_w + d(4);
         let title_w = (right_x + right_w - rx).max(d(80));
         MoveWindow(*title, rx, pad, title_w, row_h, 1);
+
+        let tags_w = (right_w - lbl_w - d(4)).max(d(80));
+        MoveWindow(*lbl_tags, right_x, row2_y + d(4), lbl_w, d(20), 1);
+        MoveWindow(*tags_edit, right_x + lbl_w + d(4), row2_y, tags_w, row_h, 1);
 
         MoveWindow(*content, right_x, body_y, right_w, body_h, 1);
 
@@ -2273,13 +2329,44 @@ fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
     }
 }
 
+fn populate_note_tags(dlg: &Dialog, keep_filter: Option<&str>) {
+    let Kind::Notes {
+        tag_filter_combo, ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    let tags = with_app(dlg.owner)
+        .map(|a| a.store.note_tags())
+        .unwrap_or_default();
+    let current = keep_filter
+        .map(str::to_string)
+        .unwrap_or_else(|| combo_text(*tag_filter_combo));
+    unsafe {
+        SendMessageW(*tag_filter_combo, CB_RESETCONTENT, 0, 0);
+        let all_w = wide_z("全部标签");
+        SendMessageW(*tag_filter_combo, CB_ADDSTRING, 0, all_w.as_ptr() as isize);
+        let mut sel_idx: usize = 0;
+        for (i, t) in tags.iter().enumerate() {
+            let tw = wide_z(t);
+            SendMessageW(*tag_filter_combo, CB_ADDSTRING, 0, tw.as_ptr() as isize);
+            if t.eq_ignore_ascii_case(&current) {
+                sel_idx = i + 1;
+            }
+        }
+        SendMessageW(*tag_filter_combo, CB_SETCURSEL, sel_idx, 0);
+    }
+}
+
 fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
     let Kind::Notes {
         filter_combo,
+        tag_filter_combo,
         search,
         list,
         cat_combo,
         title,
+        tags_edit,
         content,
         status,
         filtered_ids,
@@ -2291,6 +2378,7 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
     };
 
     let filter = combo_text(*filter_combo);
+    let tag_filter = combo_text(*tag_filter_combo);
     let query = get_text(*search).trim().to_lowercase();
     let prev_id = selected_id.clone();
 
@@ -2306,11 +2394,18 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
                     if !cat_ok {
                         return false;
                     }
+                    let tag_ok = tag_filter.is_empty()
+                        || tag_filter == "全部标签"
+                        || n.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag_filter));
+                    if !tag_ok {
+                        return false;
+                    }
                     if query.is_empty() {
                         return true;
                     }
                     n.title.to_lowercase().contains(&query)
                         || n.category.to_lowercase().contains(&query)
+                        || n.tags.iter().any(|t| t.to_lowercase().contains(&query))
                         || n.content.to_lowercase().contains(&query)
                 })
                 .map(|n| {
@@ -2319,7 +2414,18 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
                     } else {
                         n.title.trim()
                     };
-                    (n.id.clone(), format!("[{}] {}", n.category, t))
+                    let label = if n.tags.is_empty() {
+                        format!("[{}] {}", n.category, t)
+                    } else {
+                        let tag_str = n
+                            .tags
+                            .iter()
+                            .map(|x| format!("#{x}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        format!("[{}] {}  {}", n.category, t, tag_str)
+                    };
+                    (n.id.clone(), label)
                 })
                 .collect()
         })
@@ -2345,6 +2451,7 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
             };
             set_text(*cat_combo, def_cat);
             set_text(*title, "");
+            set_text(*tags_edit, "");
             set_text(*content, "");
             let total = with_app(dlg.owner).map(|a| a.store.notes.len()).unwrap_or(0);
             if total == 0 {
@@ -2373,6 +2480,7 @@ fn load_selected_note(dlg: &mut Dialog) {
         list,
         cat_combo,
         title,
+        tags_edit,
         content,
         status,
         filtered_ids,
@@ -2393,6 +2501,7 @@ fn load_selected_note(dlg: &mut Dialog) {
     {
         set_text(*cat_combo, &note.category);
         set_text(*title, &note.title);
+        set_text(*tags_edit, &omnicrt_native::data::format_tags(&note.tags));
         let display_content = note.content.replace("\r\n", "\n").replace('\n', "\r\n");
         set_text(*content, &display_content);
         set_text(*status, &format!("已加载：[{}] {}", note.category, note.title));
@@ -2402,9 +2511,11 @@ fn load_selected_note(dlg: &mut Dialog) {
 fn notes_start_new(dlg: &mut Dialog) {
     let Kind::Notes {
         filter_combo,
+        tag_filter_combo,
         list,
         cat_combo,
         title,
+        tags_edit,
         content,
         status,
         selected_id,
@@ -2423,21 +2534,30 @@ fn notes_start_new(dlg: &mut Dialog) {
     } else {
         "OLT".to_string()
     };
+    let tag_filter = combo_text(*tag_filter_combo);
+    let def_tag = if tag_filter != "全部标签" && !tag_filter.is_empty() {
+        tag_filter
+    } else {
+        String::new()
+    };
     set_text(*cat_combo, &def_cat);
     set_text(*title, "");
+    set_text(*tags_edit, &def_tag);
     set_text(*content, "");
-    set_text(*status, "新建笔记：填好分类、标题和命令后点「保存」");
+    set_text(*status, "新建笔记：填好分类、标题、标签和命令后点「保存」");
     unsafe {
         SetFocus(*title);
     }
 }
 
 fn notes_save_current(dlg: &mut Dialog) {
-    let (cat_raw, title_raw, content_raw, editing_id, status_hwnd, filter_hwnd) = {
+    let (cat_raw, title_raw, tags_raw, content_raw, editing_id, status_hwnd, filter_hwnd, tag_filter_hwnd) = {
         let Kind::Notes {
             filter_combo,
+            tag_filter_combo,
             cat_combo,
             title,
+            tags_edit,
             content,
             status,
             selected_id,
@@ -2449,12 +2569,15 @@ fn notes_save_current(dlg: &mut Dialog) {
         (
             get_text(*cat_combo),
             get_text(*title),
+            get_text(*tags_edit),
             get_text(*content),
             selected_id.clone(),
             *status,
             *filter_combo,
+            *tag_filter_combo,
         )
     };
+    let tags = omnicrt_native::data::parse_tags(&tags_raw);
 
     let cat = {
         let c = cat_raw.trim();
@@ -2487,12 +2610,14 @@ fn notes_save_current(dlg: &mut Dialog) {
             if let Some(existing) = app.store.notes.iter_mut().find(|n| &n.id == eid) {
                 existing.category = cat.clone();
                 existing.title = final_title.clone();
+                existing.tags = tags.clone();
                 existing.content = content_s.clone();
                 saved_id = Some(eid.clone());
             }
         }
         if saved_id.is_none() {
-            let entry = NoteEntry::new(cat.clone(), final_title.clone(), content_s.clone());
+            let mut entry = NoteEntry::new(cat.clone(), final_title.clone(), content_s.clone());
+            entry.tags = tags.clone();
             saved_id = Some(entry.id.clone());
             app.store.notes.insert(0, entry);
         }
@@ -2511,7 +2636,16 @@ fn notes_save_current(dlg: &mut Dialog) {
             } else {
                 cur_filter.as_str()
             };
+            let cur_tag_filter = combo_text(tag_filter_hwnd);
+            let next_tag_filter = if cur_tag_filter != "全部标签"
+                && !tags.iter().any(|t| t.eq_ignore_ascii_case(&cur_tag_filter))
+            {
+                "全部标签"
+            } else {
+                cur_tag_filter.as_str()
+            };
             populate_note_categories(dlg, Some(next_filter));
+            populate_note_tags(dlg, Some(next_tag_filter));
             refresh_notes_list(dlg, true);
             set_text(status_hwnd, &format!("已保存：[{}] {}", cat, final_title));
         }
@@ -2548,6 +2682,7 @@ fn notes_delete_current(dlg: &mut Dialog) {
                 *selected_id = None;
             }
             populate_note_categories(dlg, None);
+            populate_note_tags(dlg, None);
             refresh_notes_list(dlg, true);
             set_text(status_hwnd, "已删除该条笔记");
         }
@@ -2731,6 +2866,7 @@ fn notes_import_json(dlg: &mut Dialog) {
     match result {
         Ok((added, updated)) => {
             populate_note_categories(dlg, None);
+            populate_note_tags(dlg, None);
             refresh_notes_list(dlg, true);
             set_text(status, &format!("导入完成：新增 {added} 条，更新 {updated} 条"));
         }
