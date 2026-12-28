@@ -1768,8 +1768,16 @@ unsafe fn build_creds(dlg: &mut Dialog) {
     }
     SetFocus(input);
 }
+unsafe fn set_cue_banner(edit_hwnd: HWND, hint: &str) {
+    const EM_SETCUEBANNER: u32 = 0x1501;
+    let w = wide_z(hint);
+    SendMessageW(edit_hwnd, EM_SETCUEBANNER, 1, w.as_ptr() as isize);
+}
+
 unsafe fn build_notes(dlg: &mut Dialog) {
     let hwnd = dlg.hwnd;
+
+    // ── Left column (x = 12..236, width = 224): browse, filter, search, add/delete ──
     let filter_combo = child(
         hwnd,
         inst(),
@@ -1778,7 +1786,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         D_NOTES_FILTER,
     );
-    MoveWindow(filter_combo, d(12), d(10), d(106), d(220), 1);
+    MoveWindow(filter_combo, d(12), d(12), d(86), d(220), 1);
 
     let search = child(
         hwnd,
@@ -1788,10 +1796,8 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_SEARCH,
     );
-    MoveWindow(search, d(124), d(10), d(194), d(24), 1);
-
-    place_button(hwnd, D_NOTES_NEW, "+ 新建", 324, 9, 68);
-    place_button(hwnd, D_NOTES_DEL, "删除", 398, 9, 58);
+    MoveWindow(search, d(104), d(12), d(132), d(24), 1);
+    set_cue_banner(search, "搜索标题/命令...");
 
     let list = child(
         hwnd,
@@ -1807,9 +1813,13 @@ unsafe fn build_notes(dlg: &mut Dialog) {
             | LBS_NOINTEGRALHEIGHT as u32,
         D_NOTES_LIST,
     );
-    MoveWindow(list, d(12), d(42), d(232), d(372), 1);
+    MoveWindow(list, d(12), d(44), d(224), d(358), 1);
 
-    wide_label(hwnd, "分类", 254, 46, 34);
+    place_button(hwnd, D_NOTES_NEW, "+ 新建笔记", 12, 410, 126);
+    place_button(hwnd, D_NOTES_DEL, "删除", 146, 410, 90);
+
+    // ── Right column (x = 250..696, width = 446): edit current note & copy ──
+    wide_label(hwnd, "分类", 250, 16, 32);
     let cat_combo = child(
         hwnd,
         inst(),
@@ -1818,10 +1828,10 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWN as u32,
         D_NOTES_CAT,
     );
-    MoveWindow(cat_combo, d(290), d(42), d(96), d(220), 1);
-    place_button(hwnd, D_NOTES_ADD_CAT, "+分类", 390, 41, 54);
+    MoveWindow(cat_combo, d(284), d(12), d(92), d(220), 1);
+    place_button(hwnd, D_NOTES_ADD_CAT, "+", 380, 11, 28);
 
-    wide_label(hwnd, "标题", 452, 46, 34);
+    wide_label(hwnd, "标题", 418, 16, 32);
     let title = child(
         hwnd,
         inst(),
@@ -1830,7 +1840,8 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_TITLE,
     );
-    MoveWindow(title, d(488), d(42), d(208), d(24), 1);
+    MoveWindow(title, d(452), d(12), d(244), d(24), 1);
+    set_cue_banner(title, "如：抓取log / 查光功率");
 
     let content = child(
         hwnd,
@@ -1847,21 +1858,20 @@ unsafe fn build_notes(dlg: &mut Dialog) {
             | ES_WANTRETURN as u32,
         D_NOTES_CONTENT,
     );
-    MoveWindow(content, d(254), d(74), d(442), d(340), 1);
+    MoveWindow(content, d(250), d(44), d(446), d(358), 1);
     SendMessageW(content, EM_SETLIMITTEXT, 0, 0);
 
     let status = child(
         hwnd,
         inst(),
         w!("STATIC"),
-        "左侧按分类/关键字筛选，右侧编辑命令并保存；可直接一键复制",
+        "右侧写好标题和命令后点「保存」；点「复制」一键复制",
         WS_CHILD | WS_VISIBLE,
         0,
     );
-    MoveWindow(status, d(12), d(428), d(454), d(22), 1);
-    place_button(hwnd, D_NOTES_COPY, "复制", 472, 424, 68);
-    place_button(hwnd, D_NOTES_SAVE, "保存", 546, 424, 68);
-    place_button(hwnd, D_CANCEL, "关闭", 620, 424, 76);
+    MoveWindow(status, d(250), d(415), d(290), d(22), 1);
+    place_button(hwnd, D_NOTES_COPY, "复制", 548, 410, 70);
+    place_button(hwnd, D_NOTES_SAVE, "保存", 626, 410, 70);
 
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Notes {
