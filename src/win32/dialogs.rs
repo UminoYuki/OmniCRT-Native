@@ -66,6 +66,7 @@ const D_NOTES_CONTENT: i32 = 39;
 const D_NOTES_SAVE: i32 = 40;
 const D_NOTES_COPY: i32 = 41;
 const D_NOTES_ADD_CAT: i32 = 42;
+const D_NOTES_DOCK: i32 = 43;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -119,10 +120,19 @@ enum Kind {
         filter_combo: HWND,
         search: HWND,
         list: HWND,
+        btn_new: HWND,
+        btn_del: HWND,
+        lbl_cat: HWND,
         cat_combo: HWND,
+        btn_add_cat: HWND,
+        lbl_title: HWND,
         title: HWND,
         content: HWND,
         status: HWND,
+        btn_dock: HWND,
+        btn_copy: HWND,
+        btn_save: HWND,
+        docked: bool,
         filtered_ids: Vec<String>,
         selected_id: Option<String>,
     },
@@ -305,6 +315,24 @@ pub fn close_notes() {
     }
 }
 
+pub fn sync_docked_notes(x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        let hwnd = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return;
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOZORDER | SWP_NOACTIVATE,
+        );
+    }
+}
+
 pub fn notes(owner: HWND) {
     unsafe {
         let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
@@ -326,7 +354,7 @@ pub fn notes(owner: HWND) {
             0,
             w!("OmniCRTDialog"),
             text.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             width,
@@ -552,6 +580,12 @@ unsafe extern "system" fn dialog_proc(
     }
     let dlg = &mut *ptr;
     match msg {
+        WM_SIZE => {
+            if matches!(dlg.kind, Kind::Notes { .. }) {
+                layout_notes(dlg);
+            }
+            0
+        }
         WM_CLOSE => {
             if dlg.modeless {
                 DestroyWindow(hwnd);
@@ -570,6 +604,12 @@ unsafe extern "system" fn dialog_proc(
                 }
                 if NOTES_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     NOTES_HWND.store(0, Ordering::Relaxed);
+                    if let Some(app) = with_app(dlg.owner) {
+                        if app.notes_docked {
+                            app.notes_docked = false;
+                            app.layout();
+                        }
+                    }
                 }
                 if !dlg.bg_brush.is_null() {
                     DeleteObject(dlg.bg_brush as _);
@@ -702,6 +742,9 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         }
         D_NOTES_ADD_CAT => {
             notes_add_category(dlg);
+        }
+        D_NOTES_DOCK => {
+            notes_toggle_dock(dlg);
         }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
@@ -1777,7 +1820,6 @@ unsafe fn set_cue_banner(edit_hwnd: HWND, hint: &str) {
 unsafe fn build_notes(dlg: &mut Dialog) {
     let hwnd = dlg.hwnd;
 
-    // ── Left column (x = 12..236, width = 224): browse, filter, search, add/delete ──
     let filter_combo = child(
         hwnd,
         inst(),
@@ -1786,7 +1828,6 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         D_NOTES_FILTER,
     );
-    MoveWindow(filter_combo, d(12), d(12), d(86), d(220), 1);
 
     let search = child(
         hwnd,
@@ -1796,7 +1837,6 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_SEARCH,
     );
-    MoveWindow(search, d(104), d(12), d(132), d(24), 1);
     set_cue_banner(search, "搜索标题/命令...");
 
     let list = child(
@@ -1813,13 +1853,13 @@ unsafe fn build_notes(dlg: &mut Dialog) {
             | LBS_NOINTEGRALHEIGHT as u32,
         D_NOTES_LIST,
     );
-    MoveWindow(list, d(12), d(44), d(224), d(358), 1);
 
     place_button(hwnd, D_NOTES_NEW, "+ 新建笔记", 12, 410, 126);
     place_button(hwnd, D_NOTES_DEL, "删除", 146, 410, 90);
+    let btn_new = GetDlgItem(hwnd, D_NOTES_NEW);
+    let btn_del = GetDlgItem(hwnd, D_NOTES_DEL);
 
-    // ── Right column (x = 250..696, width = 446): edit current note & copy ──
-    wide_label(hwnd, "分类", 250, 16, 32);
+    let lbl_cat = child(hwnd, inst(), w!("STATIC"), "分类", WS_CHILD | WS_VISIBLE, 0);
     let cat_combo = child(
         hwnd,
         inst(),
@@ -1828,10 +1868,10 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWN as u32,
         D_NOTES_CAT,
     );
-    MoveWindow(cat_combo, d(284), d(12), d(92), d(220), 1);
     place_button(hwnd, D_NOTES_ADD_CAT, "+", 380, 11, 28);
+    let btn_add_cat = GetDlgItem(hwnd, D_NOTES_ADD_CAT);
 
-    wide_label(hwnd, "标题", 418, 16, 32);
+    let lbl_title = child(hwnd, inst(), w!("STATIC"), "标题", WS_CHILD | WS_VISIBLE, 0);
     let title = child(
         hwnd,
         inst(),
@@ -1840,7 +1880,6 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_TITLE,
     );
-    MoveWindow(title, d(452), d(12), d(244), d(24), 1);
     set_cue_banner(title, "如：抓取log / 查光功率");
 
     let content = child(
@@ -1858,36 +1897,233 @@ unsafe fn build_notes(dlg: &mut Dialog) {
             | ES_WANTRETURN as u32,
         D_NOTES_CONTENT,
     );
-    MoveWindow(content, d(250), d(44), d(446), d(358), 1);
     SendMessageW(content, EM_SETLIMITTEXT, 0, 0);
 
     let status = child(
         hwnd,
         inst(),
         w!("STATIC"),
-        "右侧写好标题和命令后点「保存」；点「复制」一键复制",
+        "右侧写好标题和命令后点「保存」；点「靠右」停靠到主窗口右侧",
         WS_CHILD | WS_VISIBLE,
         0,
     );
-    MoveWindow(status, d(250), d(415), d(290), d(22), 1);
-    place_button(hwnd, D_NOTES_COPY, "复制", 548, 410, 70);
-    place_button(hwnd, D_NOTES_SAVE, "保存", 626, 410, 70);
+    place_button(hwnd, D_NOTES_DOCK, "靠右", 482, 410, 62);
+    place_button(hwnd, D_NOTES_COPY, "复制", 550, 410, 68);
+    place_button(hwnd, D_NOTES_SAVE, "保存", 624, 410, 72);
+    let btn_dock = GetDlgItem(hwnd, D_NOTES_DOCK);
+    let btn_copy = GetDlgItem(hwnd, D_NOTES_COPY);
+    let btn_save = GetDlgItem(hwnd, D_NOTES_SAVE);
 
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Notes {
         filter_combo,
         search,
         list,
+        btn_new,
+        btn_del,
+        lbl_cat,
         cat_combo,
+        btn_add_cat,
+        lbl_title,
         title,
         content,
         status,
+        btn_dock,
+        btn_copy,
+        btn_save,
+        docked: false,
         filtered_ids: Vec::new(),
         selected_id: None,
     };
 
+    layout_notes(dlg);
     populate_note_categories(dlg, Some("全部"));
     refresh_notes_list(dlg, true);
+}
+
+unsafe fn layout_notes(dlg: &Dialog) {
+    let Kind::Notes {
+        filter_combo,
+        search,
+        list,
+        btn_new,
+        btn_del,
+        lbl_cat,
+        cat_combo,
+        btn_add_cat,
+        lbl_title,
+        title,
+        content,
+        status,
+        btn_dock,
+        btn_copy,
+        btn_save,
+        docked,
+        ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+
+    let mut rc: RECT = zeroed();
+    GetClientRect(dlg.hwnd, &mut rc);
+    let cw = (rc.right - rc.left).max(d(220));
+    let ch = (rc.bottom - rc.top).max(d(260));
+    let pad = d(10);
+    let gap = d(6);
+    let btn_h = d(28);
+    let row_h = d(24);
+
+    if *docked || cw < d(520) {
+        let inner_w = (cw - pad * 2).max(d(120));
+        let filter_w = d(86).min(inner_w / 2);
+        let search_w = (inner_w - filter_w - gap).max(d(40));
+        MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
+        MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
+
+        let list_y = pad + row_h + gap;
+        let list_h = ((ch * 28) / 100).clamp(d(84), d(200));
+        MoveWindow(*list, pad, list_y, inner_w, list_h, 1);
+
+        let row3_y = list_y + list_h + gap;
+        let dock_w = d(58);
+        let del_w = d(54);
+        let new_w = (inner_w - dock_w - del_w - gap * 2).max(d(60));
+        MoveWindow(*btn_new, pad, row3_y, new_w, btn_h, 1);
+        MoveWindow(*btn_del, pad + new_w + gap, row3_y, del_w, btn_h, 1);
+        MoveWindow(*btn_dock, pad + inner_w - dock_w, row3_y, dock_w, btn_h, 1);
+
+        let row4_y = row3_y + btn_h + d(8);
+        let lbl_w = d(32);
+        let plus_w = d(28);
+        let cat_w = (inner_w - lbl_w - plus_w - gap * 2).max(d(60));
+        MoveWindow(*lbl_cat, pad, row4_y + d(4), lbl_w, d(20), 1);
+        MoveWindow(*cat_combo, pad + lbl_w + gap, row4_y, cat_w, d(220), 1);
+        MoveWindow(*btn_add_cat, pad + inner_w - plus_w, row4_y - d(1), plus_w, d(26), 1);
+
+        let row5_y = row4_y + row_h + gap;
+        let title_w = (inner_w - lbl_w - gap).max(d(60));
+        MoveWindow(*lbl_title, pad, row5_y + d(4), lbl_w, d(20), 1);
+        MoveWindow(*title, pad + lbl_w + gap, row5_y, title_w, row_h, 1);
+
+        let bottom_y = ch - pad - btn_h;
+        let content_y = row5_y + row_h + gap;
+        let content_h = (bottom_y - gap - content_y).max(d(60));
+        MoveWindow(*content, pad, content_y, inner_w, content_h, 1);
+
+        let save_w = d(62);
+        let copy_w = d(62);
+        let st_w = (inner_w - save_w - copy_w - gap * 2).max(d(40));
+        MoveWindow(*status, pad, bottom_y + d(5), st_w, d(20), 1);
+        MoveWindow(*btn_copy, pad + inner_w - save_w - gap - copy_w, bottom_y, copy_w, btn_h, 1);
+        MoveWindow(*btn_save, pad + inner_w - save_w, bottom_y, save_w, btn_h, 1);
+    } else {
+        let left_w = d(224).min((cw - pad * 3) / 3);
+        let right_x = pad + left_w + d(12);
+        let right_w = (cw - right_x - pad).max(d(240));
+        let bottom_y = ch - pad - btn_h;
+        let body_y = pad + row_h + d(8);
+        let body_h = (bottom_y - d(8) - body_y).max(d(80));
+
+        let filter_w = d(86);
+        let search_w = (left_w - filter_w - gap).max(d(60));
+        MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
+        MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
+        MoveWindow(*list, pad, body_y, left_w, body_h, 1);
+
+        let del_w = d(82);
+        let new_w = (left_w - del_w - gap).max(d(80));
+        MoveWindow(*btn_new, pad, bottom_y, new_w, btn_h, 1);
+        MoveWindow(*btn_del, pad + new_w + gap, bottom_y, del_w, btn_h, 1);
+
+        let lbl_w = d(32);
+        let cat_w = d(92);
+        let plus_w = d(28);
+        let mut rx = right_x;
+        MoveWindow(*lbl_cat, rx, pad + d(4), lbl_w, d(20), 1);
+        rx += lbl_w + d(4);
+        MoveWindow(*cat_combo, rx, pad, cat_w, d(220), 1);
+        rx += cat_w + d(4);
+        MoveWindow(*btn_add_cat, rx, pad - d(1), plus_w, d(26), 1);
+        rx += plus_w + d(10);
+        MoveWindow(*lbl_title, rx, pad + d(4), lbl_w, d(20), 1);
+        rx += lbl_w + d(4);
+        let title_w = (right_x + right_w - rx).max(d(80));
+        MoveWindow(*title, rx, pad, title_w, row_h, 1);
+
+        MoveWindow(*content, right_x, body_y, right_w, body_h, 1);
+
+        let save_w = d(68);
+        let copy_w = d(66);
+        let dock_w = d(62);
+        let st_w = (right_w - save_w - copy_w - dock_w - gap * 3).max(d(60));
+        MoveWindow(*status, right_x, bottom_y + d(5), st_w, d(20), 1);
+        let bx = right_x + right_w;
+        MoveWindow(*btn_dock, bx - save_w - copy_w - dock_w - gap * 2, bottom_y, dock_w, btn_h, 1);
+        MoveWindow(*btn_copy, bx - save_w - copy_w - gap, bottom_y, copy_w, btn_h, 1);
+        MoveWindow(*btn_save, bx - save_w, bottom_y, save_w, btn_h, 1);
+    }
+
+    RedrawWindow(
+        dlg.hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+    );
+}
+
+fn notes_toggle_dock(dlg: &mut Dialog) {
+    let (now_docked, btn_dock, status) = {
+        let Kind::Notes {
+            docked,
+            btn_dock,
+            status,
+            ..
+        } = &mut dlg.kind
+        else {
+            return;
+        };
+        *docked = !*docked;
+        (*docked, *btn_dock, *status)
+    };
+
+    unsafe {
+        if now_docked {
+            set_text(btn_dock, "浮动");
+            SetWindowLongPtrW(dlg.hwnd, GWLP_HWNDPARENT, dlg.owner as isize);
+            if let Some(app) = with_app(dlg.owner) {
+                app.notes_docked = true;
+                app.layout();
+            }
+            layout_notes(dlg);
+            set_text(status, "已停靠到主窗口右侧（点「浮动」恢复）");
+        } else {
+            set_text(btn_dock, "靠右");
+            SetWindowLongPtrW(dlg.hwnd, GWLP_HWNDPARENT, 0);
+            if let Some(app) = with_app(dlg.owner) {
+                app.notes_docked = false;
+                app.layout();
+            }
+            let dpi = with_app(dlg.owner).map(|a| a.dpi).unwrap_or(96);
+            let w = dp(dpi, 720);
+            let h = dp(dpi, 500);
+            let mut orc: RECT = zeroed();
+            GetWindowRect(dlg.owner, &mut orc);
+            let x = orc.left + ((orc.right - orc.left) - w) / 2;
+            let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+            SetWindowPos(
+                dlg.hwnd,
+                null_mut(),
+                x.max(20),
+                y.max(20),
+                w,
+                h,
+                SWP_NOZORDER | SWP_SHOWWINDOW,
+            );
+            layout_notes(dlg);
+            set_text(status, "已恢复为独立浮动窗口");
+        }
+    }
 }
 
 fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
@@ -1952,6 +2188,7 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
         status,
         filtered_ids,
         selected_id,
+        ..
     } = &mut dlg.kind
     else {
         return;

@@ -158,6 +158,9 @@ pub struct App {
     status_text: String,
     /// Owner-drawn menu labels. `dwItemData` is an index into this table.
     menu_labels: Vec<String>,
+    pub(super) notes_docked: bool,
+    pub(super) notes_dock_width: i32,
+    notes_dock_rect: RECT,
 }
 
 // windows-sys 0.59 exposes SetProcessWorkingSetSizeEx, not the older
@@ -317,6 +320,14 @@ pub fn run() {
         tftp_toggle_hwnd: null_mut(),
         status_text: "Ready".into(),
         menu_labels: Vec::new(),
+        notes_docked: false,
+        notes_dock_width: 340,
+        notes_dock_rect: RECT {
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 0,
+        },
     });
     let raw = Box::into_raw(app);
 
@@ -417,6 +428,10 @@ unsafe extern "system" fn frame_proc(
                 return 1;
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOVE => {
+            (*ptr).sync_docked_notes();
+            0
         }
         WM_SIZE => {
             if wparam == SIZE_MINIMIZED as usize {
@@ -724,7 +739,7 @@ impl App {
         }
     }
 
-    fn layout(&mut self) {
+    pub(super) fn layout(&mut self) {
         if self.hwnd.is_null() {
             return;
         }
@@ -824,6 +839,15 @@ impl App {
 
         let right = side + split_w;
         let right_w = (w - right).max(1);
+        let dock_w = if self.notes_docked {
+            d(self.notes_dock_width)
+                .min((right_w / 2).max(d(260)))
+                .max(d(240))
+                .min((right_w - d(160)).max(0))
+        } else {
+            0
+        };
+        let term_w = (right_w - dock_w).max(1);
         let avail_h = body_h - tab_h;
         let cmd_split_h = if self.cmd_bar_visible && avail_h > d(140) {
             d(6)
@@ -837,9 +861,15 @@ impl App {
             0
         };
         let term_h = (avail_h - cmd_split_h - cmd_h).max(1);
+        self.notes_dock_rect = RECT {
+            left: right + term_w,
+            top: body_y,
+            right: right + right_w,
+            bottom: body_y + tab_h + term_h,
+        };
         unsafe {
-            MoveWindow(self.tabbar, right, body_y, right_w, tab_h, 1);
-            MoveWindow(self.term, right, body_y + tab_h, right_w, term_h, 1);
+            MoveWindow(self.tabbar, right, body_y, term_w, tab_h, 1);
+            MoveWindow(self.term, right, body_y + tab_h, term_w, term_h, 1);
             if cmd_h > 0 {
                 let split_y = body_y + tab_h + term_h;
                 let cmd_y = split_y + cmd_split_h + d(3);
@@ -900,9 +930,30 @@ impl App {
         self.measure_font();
         self.sync_term_grid(false);
         self.refresh_status();
+        self.sync_docked_notes();
         invalidate(self.term);
         invalidate(self.tabbar);
         invalidate(self.hwnd);
+    }
+
+    pub(super) fn sync_docked_notes(&self) {
+        if !self.notes_docked {
+            return;
+        }
+        unsafe {
+            if IsIconic(self.hwnd) != 0 {
+                return;
+            }
+            let r = self.notes_dock_rect;
+            let rw = r.right - r.left;
+            let rh = r.bottom - r.top;
+            if rw <= 0 || rh <= 0 {
+                return;
+            }
+            let mut pt = POINT { x: r.left, y: r.top };
+            ClientToScreen(self.hwnd, &mut pt);
+            dialogs::sync_docked_notes(pt.x, pt.y, rw, rh);
+        }
     }
 
     fn quick_bar_height(&self, width: i32) -> i32 {
