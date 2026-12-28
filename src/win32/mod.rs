@@ -347,10 +347,14 @@ pub fn run() {
         );
         dialogs::register(instance);
 
+        let win_title = wide_z(&format!(
+            "OmniCRT Native v{} · 极速原生终端",
+            env!("CARGO_PKG_VERSION")
+        ));
         let hwnd = CreateWindowExW(
             0,
             w!("OmniCRTFrame"),
-            w!("OmniCRT Native · 极速原生终端"),
+            win_title.as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT,
             CW_USEDEFAULT,

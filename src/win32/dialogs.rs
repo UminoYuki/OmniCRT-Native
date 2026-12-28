@@ -25,7 +25,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, GetFocus, SetActiveWindow, SetFocus,
+    EnableWindow, GetFocus, GetKeyState, SetActiveWindow, SetFocus, VK_ADD, VK_CONTROL,
+    VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS, VK_SUBTRACT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -75,9 +76,16 @@ const D_NOTES_IMPORT: i32 = 44;
 const D_NOTES_EXPORT: i32 = 45;
 const D_NOTES_TAG_FILTER: i32 = 46;
 const D_NOTES_TAGS: i32 = 47;
+const D_NOTES_FONT_DEC: i32 = 48;
+const D_NOTES_FONT_INC: i32 = 49;
+const NOTES_FONT_MIN: i32 = 10;
+const NOTES_FONT_MAX: i32 = 32;
+const NOTES_FONT_DEFAULT: i32 = 14;
+const WM_APP_NOTES_ZOOM: u32 = WM_APP + 42;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
+static NOTES_CONTENT_ORIG_PROC: AtomicIsize = AtomicIsize::new(0);
 
 fn d(v: i32) -> i32 {
     dp(DLG_DPI.load(Ordering::Relaxed), v)
@@ -144,8 +152,12 @@ enum Kind {
         btn_dock: HWND,
         btn_import: HWND,
         btn_export: HWND,
+        btn_font_dec: HWND,
+        btn_font_inc: HWND,
         btn_copy: HWND,
         btn_save: HWND,
+        content_font: HFONT,
+        content_font_size: i32,
         docked: bool,
         filtered_ids: Vec<String>,
         selected_id: Option<String>,
@@ -691,6 +703,10 @@ unsafe extern "system" fn dialog_proc(
             }
             0
         }
+        WM_APP_NOTES_ZOOM => {
+            notes_zoom_font(dlg, wparam);
+            0
+        }
         WM_CLOSE => {
             if dlg.modeless {
                 DestroyWindow(hwnd);
@@ -724,6 +740,12 @@ unsafe extern "system" fn dialog_proc(
                 }
                 if !dlg.button_brush.is_null() {
                     DeleteObject(dlg.button_brush as _);
+                }
+                if let Kind::Notes { content_font, .. } = &mut dlg.kind {
+                    if !content_font.is_null() {
+                        DeleteObject(*content_font as _);
+                        *content_font = null_mut();
+                    }
                 }
                 drop(Box::from_raw(ptr));
             }
@@ -891,6 +913,12 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         }
         D_NOTES_EXPORT => {
             notes_export_json(dlg);
+        }
+        D_NOTES_FONT_DEC => {
+            notes_zoom_font(dlg, 2);
+        }
+        D_NOTES_FONT_INC => {
+            notes_zoom_font(dlg, 1);
         }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
@@ -2065,6 +2093,17 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         D_NOTES_CONTENT,
     );
     SendMessageW(content, EM_SETLIMITTEXT, 0, 0);
+    let prev_proc = SetWindowLongPtrW(
+        content,
+        GWLP_WNDPROC,
+        notes_content_proc as *const () as usize as isize,
+    );
+    let _ = NOTES_CONTENT_ORIG_PROC.compare_exchange(
+        0,
+        prev_proc,
+        Ordering::SeqCst,
+        Ordering::SeqCst,
+    );
 
     let status = child(
         hwnd,
@@ -2076,16 +2115,25 @@ unsafe fn build_notes(dlg: &mut Dialog) {
     );
     place_button(hwnd, D_NOTES_IMPORT, "导入", 12, 410, 52);
     place_button(hwnd, D_NOTES_EXPORT, "导出", 68, 410, 52);
+    place_button(hwnd, D_NOTES_FONT_DEC, "A-", 124, 410, 30);
+    place_button(hwnd, D_NOTES_FONT_INC, "A+", 158, 410, 30);
     place_button(hwnd, D_NOTES_DOCK, "靠右", 482, 410, 62);
     place_button(hwnd, D_NOTES_COPY, "复制", 550, 410, 68);
     place_button(hwnd, D_NOTES_SAVE, "保存", 624, 410, 72);
     let btn_import = GetDlgItem(hwnd, D_NOTES_IMPORT);
     let btn_export = GetDlgItem(hwnd, D_NOTES_EXPORT);
+    let btn_font_dec = GetDlgItem(hwnd, D_NOTES_FONT_DEC);
+    let btn_font_inc = GetDlgItem(hwnd, D_NOTES_FONT_INC);
     let btn_dock = GetDlgItem(hwnd, D_NOTES_DOCK);
     let btn_copy = GetDlgItem(hwnd, D_NOTES_COPY);
     let btn_save = GetDlgItem(hwnd, D_NOTES_SAVE);
 
     apply_font(dlg.owner, hwnd);
+    let content_font_size = load_notes_font_size(dlg.owner);
+    let content_font = make_notes_content_font(hwnd, content_font_size);
+    if !content_font.is_null() {
+        SendMessageW(content, WM_SETFONT, content_font as usize, 1);
+    }
     dlg.kind = Kind::Notes {
         filter_combo,
         tag_filter_combo,
@@ -2106,8 +2154,12 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         btn_dock,
         btn_import,
         btn_export,
+        btn_font_dec,
+        btn_font_inc,
         btn_copy,
         btn_save,
+        content_font,
+        content_font_size,
         docked: false,
         filtered_ids: Vec::new(),
         selected_id: None,
@@ -2140,6 +2192,8 @@ unsafe fn layout_notes(dlg: &Dialog) {
         btn_dock,
         btn_import,
         btn_export,
+        btn_font_dec,
+        btn_font_inc,
         btn_copy,
         btn_save,
         docked,
@@ -2177,12 +2231,14 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*list, pad, list_y, inner_w, list_h, 1);
 
         let row3_y = list_y + list_h + gap;
-        let dock_w = d(54);
-        let del_w = d(50);
-        let new_w = (inner_w - dock_w - del_w - gap * 2).max(d(60));
+        let fbtn_w = d(30);
+        let fgap = d(4);
+        let del_w = d(48);
+        let new_w = (inner_w - del_w - fbtn_w * 2 - gap - fgap * 2).max(d(60));
         MoveWindow(*btn_new, pad, row3_y, new_w, btn_h, 1);
         MoveWindow(*btn_del, pad + new_w + gap, row3_y, del_w, btn_h, 1);
-        MoveWindow(*btn_dock, pad + inner_w - dock_w, row3_y, dock_w, btn_h, 1);
+        MoveWindow(*btn_font_dec, pad + inner_w - fbtn_w * 2 - fgap, row3_y, fbtn_w, btn_h, 1);
+        MoveWindow(*btn_font_inc, pad + inner_w - fbtn_w, row3_y, fbtn_w, btn_h, 1);
 
         let row4_y = row3_y + btn_h + d(8);
         let lbl_w = d(32);
@@ -2210,13 +2266,15 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*status, pad, st_y, inner_w, st_h, 1);
 
         let bgap = d(4);
-        let imp_w = d(48);
-        let exp_w = d(48);
-        let save_w = d(56);
-        let copy_w = (inner_w - imp_w - exp_w - save_w - bgap * 3).clamp(d(48), d(68));
+        let imp_w = d(44);
+        let exp_w = d(44);
+        let dock_w = d(48);
+        let save_w = d(52);
+        let copy_w = (inner_w - imp_w - exp_w - dock_w - save_w - bgap * 4).clamp(d(44), d(64));
         MoveWindow(*btn_import, pad, bottom_y, imp_w, btn_h, 1);
         MoveWindow(*btn_export, pad + imp_w + bgap, bottom_y, exp_w, btn_h, 1);
-        MoveWindow(*btn_copy, pad + inner_w - save_w - bgap - copy_w, bottom_y, copy_w, btn_h, 1);
+        MoveWindow(*btn_dock, pad + inner_w - save_w - copy_w - dock_w - bgap * 2, bottom_y, dock_w, btn_h, 1);
+        MoveWindow(*btn_copy, pad + inner_w - save_w - copy_w - bgap, bottom_y, copy_w, btn_h, 1);
         MoveWindow(*btn_save, pad + inner_w - save_w, bottom_y, save_w, btn_h, 1);
     } else {
         let left_w = d(256).min((cw - pad * 3) / 3).max(d(220));
@@ -2268,12 +2326,17 @@ unsafe fn layout_notes(dlg: &Dialog) {
 
         MoveWindow(*content, right_x, body_y, right_w, body_h, 1);
 
-        let save_w = d(68);
-        let copy_w = d(66);
-        let dock_w = d(62);
-        let st_w = (right_w - save_w - copy_w - dock_w - gap * 3).max(d(60));
+        let fbtn_w = d(30);
+        let fgap = d(4);
+        let save_w = d(64);
+        let copy_w = d(62);
+        let dock_w = d(58);
+        let btns_w = fbtn_w * 2 + fgap + dock_w + copy_w + save_w + gap * 3;
+        let st_w = (right_w - btns_w - gap).max(d(60));
         MoveWindow(*status, right_x, bottom_y + d(5), st_w, d(20), 1);
         let bx = right_x + right_w;
+        MoveWindow(*btn_font_dec, bx - btns_w, bottom_y, fbtn_w, btn_h, 1);
+        MoveWindow(*btn_font_inc, bx - btns_w + fbtn_w + fgap, bottom_y, fbtn_w, btn_h, 1);
         MoveWindow(*btn_dock, bx - save_w - copy_w - dock_w - gap * 2, bottom_y, dock_w, btn_h, 1);
         MoveWindow(*btn_copy, bx - save_w - copy_w - gap, bottom_y, copy_w, btn_h, 1);
         MoveWindow(*btn_save, bx - save_w, bottom_y, save_w, btn_h, 1);
@@ -2288,6 +2351,130 @@ unsafe fn layout_notes(dlg: &Dialog) {
 }
 
 
+
+unsafe extern "system" fn notes_content_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_MOUSEWHEEL => {
+            let ctrl = (wparam & 0x0008) != 0 || GetKeyState(VK_CONTROL as i32) < 0;
+            if ctrl {
+                let delta = ((wparam >> 16) as i16) as i32;
+                if delta != 0 {
+                    let parent = GetParent(hwnd);
+                    if !parent.is_null() {
+                        SendMessageW(parent, WM_APP_NOTES_ZOOM, if delta > 0 { 1 } else { 2 }, 0);
+                    }
+                }
+                return 0;
+            }
+        }
+        WM_KEYDOWN => {
+            if GetKeyState(VK_CONTROL as i32) < 0 {
+                let vk = wparam as u16;
+                let mode = if vk == VK_OEM_PLUS || vk == VK_ADD {
+                    Some(1usize)
+                } else if vk == VK_OEM_MINUS || vk == VK_SUBTRACT {
+                    Some(2usize)
+                } else if vk == b'0' as u16 || vk == VK_NUMPAD0 {
+                    Some(0usize)
+                } else {
+                    None
+                };
+                if let Some(m) = mode {
+                    let parent = GetParent(hwnd);
+                    if !parent.is_null() {
+                        SendMessageW(parent, WM_APP_NOTES_ZOOM, m, 0);
+                    }
+                    return 0;
+                }
+            }
+        }
+        _ => {}
+    }
+    let orig = NOTES_CONTENT_ORIG_PROC.load(Ordering::Relaxed);
+    if orig != 0 {
+        let proc: WNDPROC = Some(std::mem::transmute(orig as usize));
+        CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+    } else {
+        DefWindowProcW(hwnd, msg, wparam, lparam)
+    }
+}
+
+fn load_notes_font_size(owner: HWND) -> i32 {
+    with_app(owner)
+        .and_then(|app| {
+            app.config
+                .extra
+                .get("notesFontSize")
+                .and_then(|v| v.as_i64())
+                .map(|v| (v as i32).clamp(NOTES_FONT_MIN, NOTES_FONT_MAX))
+        })
+        .unwrap_or(NOTES_FONT_DEFAULT)
+}
+
+fn save_notes_font_size(owner: HWND, size: i32) {
+    if let Some(app) = with_app(owner) {
+        app.config
+            .extra
+            .insert("notesFontSize".into(), serde_json::Value::from(size));
+        let _ = app.config.save(&app.config_path);
+    }
+}
+
+unsafe fn make_notes_content_font(hwnd: HWND, size: i32) -> HFONT {
+    let px = dp(DLG_DPI.load(Ordering::Relaxed), size).max(10);
+    let mut font = create_font(-px, false, w!("Microsoft YaHei UI"));
+    if !font_face_contains(hwnd, font, "yahei") && !font_face_contains(hwnd, font, "雅黑") {
+        DeleteObject(font as _);
+        font = create_font(-px, false, w!("Microsoft YaHei"));
+    }
+    if !font_face_contains(hwnd, font, "yahei") && !font_face_contains(hwnd, font, "雅黑") {
+        DeleteObject(font as _);
+        font = create_font(-px, false, w!("Segoe UI"));
+    }
+    font
+}
+
+fn notes_zoom_font(dlg: &mut Dialog, mode: usize) {
+    let owner = dlg.owner;
+    let hwnd = dlg.hwnd;
+    let Kind::Notes {
+        content,
+        status,
+        content_font,
+        content_font_size,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    let next = match mode {
+        1 => (*content_font_size + 1).clamp(NOTES_FONT_MIN, NOTES_FONT_MAX),
+        2 => (*content_font_size - 1).clamp(NOTES_FONT_MIN, NOTES_FONT_MAX),
+        _ => NOTES_FONT_DEFAULT,
+    };
+    if next == *content_font_size && !content_font.is_null() {
+        set_text(*status, &format!("正文字号：{next}px（已到边界）"));
+        return;
+    }
+    unsafe {
+        let new_font = make_notes_content_font(hwnd, next);
+        if !new_font.is_null() {
+            SendMessageW(*content, WM_SETFONT, new_font as usize, 1);
+            if !content_font.is_null() {
+                DeleteObject(*content_font as _);
+            }
+            *content_font = new_font;
+            *content_font_size = next;
+        }
+    }
+    save_notes_font_size(owner, next);
+    set_text(*status, &format!("正文字号：{next}px（Ctrl+滚轮缩放，Ctrl+0 复位）"));
+}
 
 fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
     let Kind::Notes {
