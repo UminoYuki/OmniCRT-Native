@@ -333,6 +333,140 @@ pub fn sync_docked_notes(x: i32, y: i32, w: i32, h: i32) {
     }
 }
 
+struct NotesSnapshot {
+    filter: String,
+    search: String,
+    selected_id: Option<String>,
+    cat: String,
+    title: String,
+    content: String,
+}
+
+fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
+    unsafe {
+        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+        DLG_DPI.store(dpi, Ordering::Relaxed);
+        let hwnd = if docked {
+            CreateWindowExW(
+                0,
+                w!("OmniCRTDialog"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                0,
+                0,
+                dp(dpi, 340),
+                dp(dpi, 480),
+                owner,
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        } else {
+            let width = dp(dpi, 720);
+            let height = dp(dpi, 500);
+            let mut orc: RECT = zeroed();
+            GetWindowRect(owner, &mut orc);
+            let x = (orc.left + ((orc.right - orc.left) - width) / 2).max(20);
+            let y = (orc.top + ((orc.bottom - orc.top) - height) / 2).max(20);
+            let text = wide_z("常用命令笔记 / Command Notes");
+            CreateWindowExW(
+                0,
+                w!("OmniCRTDialog"),
+                text.as_ptr(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
+                x,
+                y,
+                width,
+                height,
+                null_mut(),
+                null_mut(),
+                GetModuleHandleW(null()),
+                null(),
+            )
+        };
+        if hwnd.is_null() {
+            return;
+        }
+        let mut boxed = Box::new(Dialog {
+            hwnd,
+            owner,
+            done: false,
+            modeless: true,
+            kind: Kind::Data { path: null_mut() },
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+        });
+        build_notes(&mut boxed);
+        prepare_dialog(&mut boxed);
+
+        if let Kind::Notes {
+            docked: d_flag,
+            btn_dock,
+            status,
+            ..
+        } = &mut boxed.kind
+        {
+            *d_flag = docked;
+            set_text(*btn_dock, if docked { "浮动" } else { "靠右" });
+            if snap.is_some() {
+                set_text(
+                    *status,
+                    if docked {
+                        "已靠右停靠（拖左侧边线调宽）"
+                    } else {
+                        "已恢复为独立浮动窗口"
+                    },
+                );
+            }
+        }
+        if let Some(s) = snap {
+            populate_note_categories(&boxed, Some(&s.filter));
+            if let Kind::Notes {
+                search,
+                selected_id,
+                cat_combo,
+                title,
+                content,
+                ..
+            } = &mut boxed.kind
+            {
+                set_text(*search, &s.search);
+                *selected_id = s.selected_id;
+                let cat_h = *cat_combo;
+                let title_h = *title;
+                let content_h = *content;
+                refresh_notes_list(&mut boxed, false);
+                set_text(cat_h, &s.cat);
+                set_text(title_h, &s.title);
+                set_text(content_h, &s.content);
+            }
+        }
+
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        NOTES_HWND.store(hwnd as isize, Ordering::Relaxed);
+
+        if let Some(app) = with_app(owner) {
+            app.notes_docked = docked;
+            app.layout();
+        }
+        layout_notes(&mut *raw);
+        ShowWindow(hwnd, SW_SHOW);
+        if !docked {
+            SetForegroundWindow(hwnd);
+        }
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
+        UpdateWindow(hwnd);
+    }
+}
+
 pub fn notes(owner: HWND) {
     unsafe {
         let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
@@ -350,53 +484,7 @@ pub fn notes(owner: HWND) {
             SetForegroundWindow(existing);
             return;
         }
-        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
-        DLG_DPI.store(dpi, Ordering::Relaxed);
-        let width = dp(dpi, 720);
-        let height = dp(dpi, 500);
-        let text = wide_z("常用命令笔记 / Command Notes");
-        let hwnd = CreateWindowExW(
-            0,
-            w!("OmniCRTDialog"),
-            text.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_THICKFRAME,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            width,
-            height,
-            null_mut(),
-            null_mut(),
-            GetModuleHandleW(null()),
-            null(),
-        );
-        if hwnd.is_null() {
-            return;
-        }
-        let mut boxed = Box::new(Dialog {
-            hwnd,
-            owner,
-            done: false,
-            modeless: true,
-            kind: Kind::Data { path: null_mut() },
-            bg_brush: null_mut(),
-            field_brush: null_mut(),
-            button_brush: null_mut(),
-            checks: Vec::new(),
-        });
-        build_notes(&mut boxed);
-        prepare_dialog(&mut boxed);
-        let raw = Box::into_raw(boxed);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        NOTES_HWND.store(hwnd as isize, Ordering::Relaxed);
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-        RedrawWindow(
-            hwnd,
-            null(),
-            null_mut(),
-            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
-        );
-        UpdateWindow(hwnd);
+        open_notes_window(owner, false, None);
     }
 }
 
@@ -672,6 +760,38 @@ unsafe extern "system" fn dialog_proc(
             let id = (wparam & 0xffff) as i32;
             let code = ((wparam >> 16) & 0xffff) as u32;
             let ctrl = lparam as HWND;
+            if id == D_NOTES_DOCK {
+                let state = match &dlg.kind {
+                    Kind::Notes {
+                        filter_combo,
+                        search,
+                        selected_id,
+                        cat_combo,
+                        title,
+                        content,
+                        docked,
+                        ..
+                    } => Some((
+                        dlg.owner,
+                        !*docked,
+                        NotesSnapshot {
+                            filter: get_text(*filter_combo),
+                            search: get_text(*search),
+                            selected_id: selected_id.clone(),
+                            cat: get_text(*cat_combo),
+                            title: get_text(*title),
+                            content: get_text(*content),
+                        },
+                    )),
+                    _ => None,
+                };
+                if let Some((owner, want_docked, snap)) = state {
+                    NOTES_HWND.store(0, Ordering::Relaxed);
+                    DestroyWindow(hwnd);
+                    open_notes_window(owner, want_docked, Some(snap));
+                    return 0;
+                }
+            }
             if code == CBN_DROPDOWN && !ctrl.is_null() {
                 SetWindowPos(
                     ctrl,
@@ -748,9 +868,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         D_NOTES_ADD_CAT => {
             notes_add_category(dlg);
         }
-        D_NOTES_DOCK => {
-            notes_toggle_dock(dlg);
-        }
+
         D_NOTES_IMPORT => {
             notes_import_json(dlg);
         }
@@ -2000,7 +2118,7 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
         MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
 
-        let list_y = pad + row_h + gap;
+        let list_y = pad + row_h + d(8);
         let list_h = ((ch * 26) / 100).clamp(d(76), d(190));
         MoveWindow(*list, pad, list_y, inner_w, list_h, 1);
 
@@ -2102,84 +2220,7 @@ unsafe fn layout_notes(dlg: &Dialog) {
     );
 }
 
-fn notes_toggle_dock(dlg: &mut Dialog) {
-    let (now_docked, btn_dock, status) = {
-        let Kind::Notes {
-            docked,
-            btn_dock,
-            status,
-            ..
-        } = &mut dlg.kind
-        else {
-            return;
-        };
-        *docked = !*docked;
-        (*docked, *btn_dock, *status)
-    };
 
-    unsafe {
-        if now_docked {
-            set_text(btn_dock, "浮动");
-            SetWindowLongPtrW(
-                dlg.hwnd,
-                GWL_STYLE,
-                (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize,
-            );
-            SetParent(dlg.hwnd, dlg.owner);
-            SetWindowPos(
-                dlg.hwnd,
-                null_mut(),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
-            if let Some(app) = with_app(dlg.owner) {
-                app.notes_docked = true;
-                app.layout();
-            }
-            layout_notes(dlg);
-            set_text(status, "已靠右停靠（拖左侧边线调宽）");
-        } else {
-            set_text(btn_dock, "靠右");
-            SetParent(dlg.hwnd, null_mut());
-            SetWindowLongPtrW(
-                dlg.hwnd,
-                GWL_STYLE,
-                (WS_OVERLAPPED
-                    | WS_CAPTION
-                    | WS_SYSMENU
-                    | WS_MINIMIZEBOX
-                    | WS_THICKFRAME
-                    | WS_VISIBLE) as isize,
-            );
-            SetWindowLongPtrW(dlg.hwnd, GWLP_HWNDPARENT, 0);
-            if let Some(app) = with_app(dlg.owner) {
-                app.notes_docked = false;
-                app.layout();
-            }
-            let dpi = with_app(dlg.owner).map(|a| a.dpi).unwrap_or(96);
-            let w = dp(dpi, 720);
-            let h = dp(dpi, 500);
-            let mut orc: RECT = zeroed();
-            GetWindowRect(dlg.owner, &mut orc);
-            let x = orc.left + ((orc.right - orc.left) - w) / 2;
-            let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
-            SetWindowPos(
-                dlg.hwnd,
-                null_mut(),
-                x.max(20),
-                y.max(20),
-                w,
-                h,
-                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
-            );
-            layout_notes(dlg);
-            set_text(status, "已恢复为独立浮动窗口");
-        }
-    }
-}
 
 fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
     let Kind::Notes {
@@ -3420,18 +3461,21 @@ unsafe fn prepare_dialog(dlg: &mut Dialog) {
     dlg.field_brush = CreateSolidBrush(colors.field.to_colorref());
     dlg.button_brush = CreateSolidBrush(colors.button.to_colorref());
     let dark: i32 = if colors.dark { 1 } else { 0 };
-    let _ = DwmSetWindowAttribute(
-        dlg.hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
-        &dark as *const i32 as *const _,
-        std::mem::size_of::<i32>() as u32,
-    );
-    let _ = DwmSetWindowAttribute(
-        dlg.hwnd,
-        19,
-        &dark as *const i32 as *const _,
-        std::mem::size_of::<i32>() as u32,
-    );
+    let is_child = (GetWindowLongPtrW(dlg.hwnd, GWL_STYLE) as u32 & WS_CHILD) != 0;
+    if !is_child {
+        let _ = DwmSetWindowAttribute(
+            dlg.hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+        let _ = DwmSetWindowAttribute(
+            dlg.hwnd,
+            19,
+            &dark as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
 }
 
 unsafe fn drop_dialog_brushes(dlg: &mut Dialog) {
