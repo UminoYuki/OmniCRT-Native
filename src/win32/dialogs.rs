@@ -127,6 +127,7 @@ enum Kind {
     Notes {
         filter_combo: HWND,
         tag_filter_combo: HWND,
+        lbl_search: HWND,
         search: HWND,
         list: HWND,
         btn_new: HWND,
@@ -1983,6 +1984,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         D_NOTES_TAG_FILTER,
     );
 
+    let lbl_search = child(hwnd, inst(), w!("STATIC"), "搜索", WS_CHILD | WS_VISIBLE, 0);
     let search = child(
         hwnd,
         inst(),
@@ -2087,6 +2089,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
     dlg.kind = Kind::Notes {
         filter_combo,
         tag_filter_combo,
+        lbl_search,
         search,
         list,
         btn_new,
@@ -2120,6 +2123,7 @@ unsafe fn layout_notes(dlg: &Dialog) {
     let Kind::Notes {
         filter_combo,
         tag_filter_combo,
+        lbl_search,
         search,
         list,
         btn_new,
@@ -2155,14 +2159,18 @@ unsafe fn layout_notes(dlg: &Dialog) {
     let row_h = d(24);
 
     if *docked || cw < d(520) {
+        let top_pad = if *docked { d(4) } else { pad };
         let inner_w = (cw - pad * 2).max(d(120));
         let filter_w = ((inner_w - gap) * 45 / 100).max(d(76));
         let tag_filter_w = (inner_w - filter_w - gap).max(d(76));
-        MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
-        MoveWindow(*tag_filter_combo, pad + filter_w + gap, pad, tag_filter_w, d(220), 1);
+        MoveWindow(*filter_combo, pad, top_pad, filter_w, d(220), 1);
+        MoveWindow(*tag_filter_combo, pad + filter_w + gap, top_pad, tag_filter_w, d(220), 1);
 
-        let search_y = pad + row_h + gap;
-        MoveWindow(*search, pad, search_y, inner_w, row_h, 1);
+        let search_y = top_pad + row_h + gap;
+        let slbl_w = d(32);
+        let search_w = (inner_w - slbl_w - gap).max(d(60));
+        MoveWindow(*lbl_search, pad, search_y + d(4), slbl_w, d(20), 1);
+        MoveWindow(*search, pad + slbl_w + gap, search_y, search_w, row_h, 1);
 
         let list_y = search_y + row_h + gap;
         let list_h = ((ch * 23) / 100).clamp(d(70), d(170));
@@ -2223,7 +2231,10 @@ unsafe fn layout_notes(dlg: &Dialog) {
         let tag_filter_w = (left_w - filter_w - gap).max(d(84));
         MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
         MoveWindow(*tag_filter_combo, pad + filter_w + gap, pad, tag_filter_w, d(220), 1);
-        MoveWindow(*search, pad, row2_y, left_w, row_h, 1);
+        let slbl_w = d(32);
+        let search_w = (left_w - slbl_w - d(4)).max(d(60));
+        MoveWindow(*lbl_search, pad, row2_y + d(4), slbl_w, d(20), 1);
+        MoveWindow(*search, pad + slbl_w + d(4), row2_y, search_w, row_h, 1);
         MoveWindow(*list, pad, body_y, left_w, body_h, 1);
 
         let bgap = d(4);
@@ -2362,6 +2373,7 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
     let Kind::Notes {
         filter_combo,
         tag_filter_combo,
+        lbl_search,
         search,
         list,
         cat_combo,
@@ -3589,6 +3601,37 @@ fn dialog_palette(dlg: &Dialog) -> Option<omnicrt_native::theme::DialogColors> {
     with_app(dlg.owner).map(|app| dialog_colors(theme_by_id(app.active_theme_id())))
 }
 
+#[link(name = "uxtheme")]
+extern "system" {
+    fn SetWindowTheme(
+        hwnd: HWND,
+        psz_sub_app_name: *const u16,
+        psz_sub_id_list: *const u16,
+    ) -> i32;
+}
+
+unsafe fn apply_notes_control_theme(dlg: &Dialog, dark: bool) {
+    let Kind::Notes {
+        filter_combo,
+        tag_filter_combo,
+        cat_combo,
+        list,
+        content,
+        ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    let combo_theme = wide_z(if dark { "DarkMode_CFD" } else { "Explorer" });
+    let scroll_theme = wide_z(if dark { "DarkMode_Explorer" } else { "Explorer" });
+    for h in [*filter_combo, *tag_filter_combo, *cat_combo] {
+        let _ = SetWindowTheme(h, combo_theme.as_ptr(), null());
+    }
+    for h in [*list, *content] {
+        let _ = SetWindowTheme(h, scroll_theme.as_ptr(), null());
+    }
+}
+
 unsafe fn prepare_dialog(dlg: &mut Dialog) {
     let Some(colors) = dialog_palette(dlg) else {
         return;
@@ -3612,6 +3655,7 @@ unsafe fn prepare_dialog(dlg: &mut Dialog) {
             std::mem::size_of::<i32>() as u32,
         );
     }
+    apply_notes_control_theme(dlg, colors.dark);
 }
 
 unsafe fn drop_dialog_brushes(dlg: &mut Dialog) {
