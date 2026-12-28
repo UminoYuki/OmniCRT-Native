@@ -1,6 +1,10 @@
 //! Modal Win32 dialogs for connect, session, folder, button, script, and data source.
 
 use super::*;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use omnicrt_native::creds::extract_telnet_creds;
 use omnicrt_native::data::{FolderConfig, NoteEntry, QuickButton, SessionConfig};
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
@@ -67,6 +71,8 @@ const D_NOTES_SAVE: i32 = 40;
 const D_NOTES_COPY: i32 = 41;
 const D_NOTES_ADD_CAT: i32 = 42;
 const D_NOTES_DOCK: i32 = 43;
+const D_NOTES_IMPORT: i32 = 44;
+const D_NOTES_EXPORT: i32 = 45;
 static DLG_DPI: AtomicU32 = AtomicU32::new(96);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
@@ -130,6 +136,8 @@ enum Kind {
         content: HWND,
         status: HWND,
         btn_dock: HWND,
+        btn_import: HWND,
+        btn_export: HWND,
         btn_copy: HWND,
         btn_save: HWND,
         docked: bool,
@@ -321,15 +329,7 @@ pub fn sync_docked_notes(x: i32, y: i32, w: i32, h: i32) {
         if hwnd.is_null() || IsWindow(hwnd) == 0 {
             return;
         }
-        SetWindowPos(
-            hwnd,
-            null_mut(),
-            x,
-            y,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
+        MoveWindow(hwnd, x, y, w, h, 1);
     }
 }
 
@@ -337,6 +337,11 @@ pub fn notes(owner: HWND) {
     unsafe {
         let existing = NOTES_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
+            let is_docked = with_app(owner).map(|a| a.notes_docked).unwrap_or(false);
+            if is_docked {
+                DestroyWindow(existing);
+                return;
+            }
             if IsIconic(existing) != 0 {
                 ShowWindow(existing, SW_RESTORE);
             } else {
@@ -745,6 +750,12 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         }
         D_NOTES_DOCK => {
             notes_toggle_dock(dlg);
+        }
+        D_NOTES_IMPORT => {
+            notes_import_json(dlg);
+        }
+        D_NOTES_EXPORT => {
+            notes_export_json(dlg);
         }
         D_CREDS_PASTE => {
             if let Kind::Creds { input, status, .. } = dlg.kind {
@@ -1907,9 +1918,13 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE,
         0,
     );
+    place_button(hwnd, D_NOTES_IMPORT, "导入", 12, 410, 52);
+    place_button(hwnd, D_NOTES_EXPORT, "导出", 68, 410, 52);
     place_button(hwnd, D_NOTES_DOCK, "靠右", 482, 410, 62);
     place_button(hwnd, D_NOTES_COPY, "复制", 550, 410, 68);
     place_button(hwnd, D_NOTES_SAVE, "保存", 624, 410, 72);
+    let btn_import = GetDlgItem(hwnd, D_NOTES_IMPORT);
+    let btn_export = GetDlgItem(hwnd, D_NOTES_EXPORT);
     let btn_dock = GetDlgItem(hwnd, D_NOTES_DOCK);
     let btn_copy = GetDlgItem(hwnd, D_NOTES_COPY);
     let btn_save = GetDlgItem(hwnd, D_NOTES_SAVE);
@@ -1929,6 +1944,8 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         content,
         status,
         btn_dock,
+        btn_import,
+        btn_export,
         btn_copy,
         btn_save,
         docked: false,
@@ -1956,6 +1973,8 @@ unsafe fn layout_notes(dlg: &Dialog) {
         content,
         status,
         btn_dock,
+        btn_import,
+        btn_export,
         btn_copy,
         btn_save,
         docked,
@@ -1982,12 +2001,12 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
 
         let list_y = pad + row_h + gap;
-        let list_h = ((ch * 28) / 100).clamp(d(84), d(200));
+        let list_h = ((ch * 26) / 100).clamp(d(76), d(190));
         MoveWindow(*list, pad, list_y, inner_w, list_h, 1);
 
         let row3_y = list_y + list_h + gap;
-        let dock_w = d(58);
-        let del_w = d(54);
+        let dock_w = d(54);
+        let del_w = d(50);
         let new_w = (inner_w - dock_w - del_w - gap * 2).max(d(60));
         MoveWindow(*btn_new, pad, row3_y, new_w, btn_h, 1);
         MoveWindow(*btn_del, pad + new_w + gap, row3_y, del_w, btn_h, 1);
@@ -2007,18 +2026,24 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*title, pad + lbl_w + gap, row5_y, title_w, row_h, 1);
 
         let bottom_y = ch - pad - btn_h;
+        let st_h = d(18);
+        let st_y = bottom_y - st_h - d(4);
         let content_y = row5_y + row_h + gap;
-        let content_h = (bottom_y - gap - content_y).max(d(60));
+        let content_h = (st_y - d(4) - content_y).max(d(50));
         MoveWindow(*content, pad, content_y, inner_w, content_h, 1);
+        MoveWindow(*status, pad, st_y, inner_w, st_h, 1);
 
-        let save_w = d(62);
-        let copy_w = d(62);
-        let st_w = (inner_w - save_w - copy_w - gap * 2).max(d(40));
-        MoveWindow(*status, pad, bottom_y + d(5), st_w, d(20), 1);
-        MoveWindow(*btn_copy, pad + inner_w - save_w - gap - copy_w, bottom_y, copy_w, btn_h, 1);
+        let bgap = d(4);
+        let imp_w = d(48);
+        let exp_w = d(48);
+        let save_w = d(56);
+        let copy_w = (inner_w - imp_w - exp_w - save_w - bgap * 3).clamp(d(48), d(68));
+        MoveWindow(*btn_import, pad, bottom_y, imp_w, btn_h, 1);
+        MoveWindow(*btn_export, pad + imp_w + bgap, bottom_y, exp_w, btn_h, 1);
+        MoveWindow(*btn_copy, pad + inner_w - save_w - bgap - copy_w, bottom_y, copy_w, btn_h, 1);
         MoveWindow(*btn_save, pad + inner_w - save_w, bottom_y, save_w, btn_h, 1);
     } else {
-        let left_w = d(224).min((cw - pad * 3) / 3);
+        let left_w = d(256).min((cw - pad * 3) / 3).max(d(220));
         let right_x = pad + left_w + d(12);
         let right_w = (cw - right_x - pad).max(d(240));
         let bottom_y = ch - pad - btn_h;
@@ -2031,10 +2056,15 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*search, pad + filter_w + gap, pad, search_w, row_h, 1);
         MoveWindow(*list, pad, body_y, left_w, body_h, 1);
 
-        let del_w = d(82);
-        let new_w = (left_w - del_w - gap).max(d(80));
+        let bgap = d(4);
+        let exp_w = d(48);
+        let imp_w = d(48);
+        let del_w = d(48);
+        let new_w = (left_w - del_w - imp_w - exp_w - bgap * 3).max(d(58));
         MoveWindow(*btn_new, pad, bottom_y, new_w, btn_h, 1);
-        MoveWindow(*btn_del, pad + new_w + gap, bottom_y, del_w, btn_h, 1);
+        MoveWindow(*btn_del, pad + new_w + bgap, bottom_y, del_w, btn_h, 1);
+        MoveWindow(*btn_import, pad + new_w + bgap + del_w + bgap, bottom_y, imp_w, btn_h, 1);
+        MoveWindow(*btn_export, pad + left_w - exp_w, bottom_y, exp_w, btn_h, 1);
 
         let lbl_w = d(32);
         let cat_w = d(92);
@@ -2090,15 +2120,40 @@ fn notes_toggle_dock(dlg: &mut Dialog) {
     unsafe {
         if now_docked {
             set_text(btn_dock, "浮动");
-            SetWindowLongPtrW(dlg.hwnd, GWLP_HWNDPARENT, dlg.owner as isize);
+            SetWindowLongPtrW(
+                dlg.hwnd,
+                GWL_STYLE,
+                (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN) as isize,
+            );
+            SetParent(dlg.hwnd, dlg.owner);
+            SetWindowPos(
+                dlg.hwnd,
+                null_mut(),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
             if let Some(app) = with_app(dlg.owner) {
                 app.notes_docked = true;
                 app.layout();
             }
             layout_notes(dlg);
-            set_text(status, "已停靠到主窗口右侧（点「浮动」恢复）");
+            set_text(status, "已靠右停靠（拖左侧边线调宽）");
         } else {
             set_text(btn_dock, "靠右");
+            SetParent(dlg.hwnd, null_mut());
+            SetWindowLongPtrW(
+                dlg.hwnd,
+                GWL_STYLE,
+                (WS_OVERLAPPED
+                    | WS_CAPTION
+                    | WS_SYSMENU
+                    | WS_MINIMIZEBOX
+                    | WS_THICKFRAME
+                    | WS_VISIBLE) as isize,
+            );
             SetWindowLongPtrW(dlg.hwnd, GWLP_HWNDPARENT, 0);
             if let Some(app) = with_app(dlg.owner) {
                 app.notes_docked = false;
@@ -2118,7 +2173,7 @@ fn notes_toggle_dock(dlg: &mut Dialog) {
                 y.max(20),
                 w,
                 h,
-                SWP_NOZORDER | SWP_SHOWWINDOW,
+                SWP_NOZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
             );
             layout_notes(dlg);
             set_text(status, "已恢复为独立浮动窗口");
@@ -2498,6 +2553,150 @@ fn notes_copy_current(dlg: &Dialog) {
     clipboard_set(dlg.hwnd, &full);
     set_text(*status, "已复制全部命令");
 }
+fn pick_json_file(owner: HWND, save: bool, default_name: &str) -> Option<std::path::PathBuf> {
+    let mut filter: Vec<u16> = Vec::new();
+    for part in ["JSON 文件 (*.json)", "*.json", "所有文件 (*.*)", "*.*"] {
+        filter.extend(part.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+
+    let mut buf: Vec<u16> = vec![0u16; 1024];
+    for (i, ch) in default_name.encode_utf16().take(buf.len() - 1).enumerate() {
+        buf[i] = ch;
+    }
+    let def_ext = wide_z("json");
+    let title = wide_z(if save {
+        "导出全部笔记 / Export Notes"
+    } else {
+        "导入笔记 / Import Notes"
+    });
+    let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
+    ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.lpstrDefExt = def_ext.as_ptr();
+    ofn.Flags = if save {
+        OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR
+    } else {
+        OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+    };
+
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let s = String::from_utf16_lossy(&buf[..end]);
+    if s.trim().is_empty() {
+        None
+    } else {
+        Some(std::path::PathBuf::from(s))
+    }
+}
+
+fn notes_export_json(dlg: &mut Dialog) {
+    let status = match dlg.kind {
+        Kind::Notes { status, .. } => status,
+        _ => return,
+    };
+    let Some(path) = pick_json_file(dlg.owner, true, "omnicrt-notes.json") else {
+        return;
+    };
+    let Some(app) = with_app(dlg.owner) else {
+        return;
+    };
+    let extra_cats: Vec<String> = app
+        .config
+        .extra
+        .get("noteCategories")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let count = app.store.notes.len();
+    match app.store.export_notes_json(&extra_cats) {
+        Ok(json) => match std::fs::write(&path, json) {
+            Ok(()) => set_text(status, &format!("已导出 {count} 条笔记")),
+            Err(e) => set_text(status, &format!("导出失败: {e}")),
+        },
+        Err(e) => set_text(status, &format!("序列化失败: {e}")),
+    }
+}
+
+fn notes_import_json(dlg: &mut Dialog) {
+    let status = match dlg.kind {
+        Kind::Notes { status, .. } => status,
+        _ => return,
+    };
+    let Some(path) = pick_json_file(dlg.owner, false, "") else {
+        return;
+    };
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(e) => {
+            set_text(status, &format!("读取失败: {e}"));
+            return;
+        }
+    };
+    let result = {
+        let Some(app) = with_app(dlg.owner) else {
+            return;
+        };
+        match app.store.import_notes_json(&raw) {
+            Ok((added, updated, cats)) => {
+                for c in cats {
+                    let trimmed = c.trim();
+                    if !trimmed.is_empty()
+                        && !omnicrt_native::data::DEFAULT_NOTE_CATEGORIES
+                            .iter()
+                            .any(|d| d.eq_ignore_ascii_case(trimmed))
+                    {
+                        let entry = app
+                            .config
+                            .extra
+                            .entry("noteCategories".to_string())
+                            .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+                        if let Some(arr) = entry.as_array_mut() {
+                            if !arr.iter().any(|v| {
+                                v.as_str()
+                                    .is_some_and(|s| s.eq_ignore_ascii_case(trimmed))
+                            }) {
+                                arr.push(serde_json::Value::String(trimmed.to_string()));
+                            }
+                        }
+                    }
+                }
+                let _ = app.store.save_notes();
+                let _ = app.config.save(&app.config_path);
+                Ok((added, updated))
+            }
+            Err(e) => Err(e),
+        }
+    };
+    match result {
+        Ok((added, updated)) => {
+            populate_note_categories(dlg, None);
+            refresh_notes_list(dlg, true);
+            set_text(status, &format!("导入完成：新增 {added} 条，更新 {updated} 条"));
+        }
+        Err(e) => set_text(status, &format!("导入失败: {e}")),
+    }
+}
+
 fn notes_add_category(dlg: &mut Dialog) {
     let mut picked: Option<String> = None;
     let res_ptr: *mut Option<String> = &mut picked;

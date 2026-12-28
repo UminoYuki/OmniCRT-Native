@@ -385,6 +385,94 @@ pub unsafe extern "system" fn cmd_split_proc(
     }
 }
 
+pub unsafe extern "system" fn notes_split_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCCREATE {
+        let cs = &*(lparam as *const CREATESTRUCTW);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
+    if owner.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    match msg {
+        WM_SETCURSOR => {
+            SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
+            1
+        }
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if let Some(app) = with_app(owner) {
+                let theme = theme_by_id(app.active_theme_id());
+                let mut rc: RECT = zeroed();
+                GetClientRect(hwnd, &mut rc);
+                let bg = CreateSolidBrush(theme.panel.to_colorref());
+                FillRect(hdc, &rc, bg);
+                DeleteObject(bg as HGDIOBJ);
+
+                let mid_x = (rc.left + rc.right) / 2;
+                let line_rc = RECT {
+                    left: mid_x,
+                    top: rc.top,
+                    right: (mid_x + 1).min(rc.right),
+                    bottom: rc.bottom,
+                };
+                let line_br = CreateSolidBrush(mix(theme.fg, theme.panel).to_colorref());
+                FillRect(hdc, &line_rc, line_br);
+                DeleteObject(line_br as HGDIOBJ);
+
+                let grip_h = 36.min((rc.bottom - rc.top) / 3).max(12);
+                let cy = (rc.top + rc.bottom) / 2;
+                let grip_rc = RECT {
+                    left: (mid_x - 1).max(rc.left),
+                    top: cy - grip_h / 2,
+                    right: (mid_x + 2).min(rc.right),
+                    bottom: cy + grip_h / 2,
+                };
+                let grip_br = CreateSolidBrush(mix(theme.accent, theme.fg).to_colorref());
+                FillRect(hdc, &grip_rc, grip_br);
+                DeleteObject(grip_br as HGDIOBJ);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            SetCapture(hwnd);
+            0
+        }
+        WM_MOUSEMOVE => {
+            if (wparam & 0x0001) != 0 {
+                if let Some(app) = with_app(owner) {
+                    let mut pt = POINT {
+                        x: xl(lparam),
+                        y: yl(lparam),
+                    };
+                    ClientToScreen(hwnd, &mut pt);
+                    ScreenToClient(owner, &mut pt);
+                    app.drag_notes_splitter(pt.x);
+                }
+            }
+            0
+        }
+        WM_LBUTTONUP => {
+            ReleaseCapture();
+            if let Some(app) = with_app(owner) {
+                app.save_notes_dock_width();
+                schedule_focus_terminal(owner);
+            }
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 pub fn status_color(status: ConnStatus) -> Rgb {
     match status {
         ConnStatus::Connected => Rgb::new(0x3d, 0xd6, 0x8c),

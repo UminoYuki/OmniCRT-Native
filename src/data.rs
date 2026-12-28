@@ -378,6 +378,21 @@ impl NoteEntry {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NotesExportBundle {
+    #[serde(default = "default_notes_export_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub categories: Vec<String>,
+    #[serde(default)]
+    pub notes: Vec<NoteEntry>,
+}
+
+fn default_notes_export_version() -> u32 {
+    1
+}
+
 #[derive(Debug, Clone)]
 pub struct Store {
     pub data_dir: PathBuf,
@@ -437,6 +452,85 @@ impl Store {
             }
         }
         out
+    }
+
+    pub fn export_notes_json(&self, extra_categories: &[String]) -> Result<String, serde_json::Error> {
+        let mut categories = self.note_categories();
+        for c in extra_categories {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && !categories.iter().any(|x| x.eq_ignore_ascii_case(trimmed)) {
+                categories.push(trimmed.to_string());
+            }
+        }
+        let bundle = NotesExportBundle {
+            version: 1,
+            categories,
+            notes: self.notes.clone(),
+        };
+        serde_json::to_string_pretty(&bundle)
+    }
+
+    /// Merge imported JSON (either `NotesExportBundle` or a raw `Vec<NoteEntry>`) into `self.notes`.
+    /// Returns `(added, updated, imported_categories)`.
+    pub fn import_notes_json(&mut self, raw: &str) -> Result<(usize, usize, Vec<String>), String> {
+        let trimmed = raw.trim_start_matches('\u{feff}').trim();
+        let (incoming_notes, mut incoming_cats) =
+            if let Ok(bundle) = serde_json::from_str::<NotesExportBundle>(trimmed) {
+                (bundle.notes, bundle.categories)
+            } else if let Ok(list) = serde_json::from_str::<Vec<NoteEntry>>(trimmed) {
+                (list, Vec::new())
+            } else {
+                return Err("JSON 格式无效，需为 OmniCRT 笔记导出文件或笔记数组".into());
+            };
+
+        let mut added = 0usize;
+        let mut updated = 0usize;
+        for mut entry in incoming_notes {
+            entry.category = entry.category.trim().to_string();
+            if entry.category.is_empty() {
+                entry.category = default_note_category();
+            }
+            if !incoming_cats
+                .iter()
+                .any(|c| c.eq_ignore_ascii_case(&entry.category))
+            {
+                incoming_cats.push(entry.category.clone());
+            }
+            let title_trim = entry.title.trim().to_string();
+            let content_trim = entry.content.trim().to_string();
+            if title_trim.is_empty() && content_trim.is_empty() {
+                continue;
+            }
+            entry.title = title_trim;
+
+            let existing_idx = self.notes.iter().position(|n| {
+                (!entry.id.trim().is_empty() && n.id == entry.id)
+                    || (n.category.eq_ignore_ascii_case(&entry.category)
+                        && n.title.eq_ignore_ascii_case(&entry.title))
+            });
+            if let Some(idx) = existing_idx {
+                let target = &mut self.notes[idx];
+                if target.category != entry.category
+                    || target.title != entry.title
+                    || target.content != entry.content
+                {
+                    target.category = entry.category;
+                    target.title = entry.title;
+                    target.content = entry.content;
+                    if !entry.updated_at.is_empty() {
+                        target.updated_at = entry.updated_at;
+                    }
+                    updated += 1;
+                }
+            } else {
+                if entry.id.trim().is_empty() || self.notes.iter().any(|n| n.id == entry.id) {
+                    entry.id = new_note_id();
+                }
+                self.notes.push(entry);
+                added += 1;
+            }
+        }
+        Ok((added, updated, incoming_cats))
     }
 
     pub fn save_all(&self) -> std::io::Result<()> {
@@ -591,6 +685,33 @@ mod tests {
         assert!(cats.iter().any(|c| c == "ONT"));
         assert!(cats.iter().any(|c| c == "Switch"));
         assert!(cats.iter().any(|c| c == "Router"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn notes_export_and_import_bundle_and_raw_array() {
+        let dir = std::env::temp_dir().join(format!("omnicrt-notes-imp-{}", new_note_id()));
+        let mut src = Store::load(&dir);
+        src.notes.push(NoteEntry::new("OLT", "查光衰", "display ont optical-info 0 all"));
+        src.notes.push(NoteEntry::new("ONT", "抓TR069日志", "tail -f /var/tr.log &"));
+        let json = src.export_notes_json(&["华为OLT".into()]).unwrap();
+        assert!(json.contains("华为OLT"));
+        assert!(json.contains("抓TR069日志"));
+
+        let mut dst = Store::load(&dir);
+        let (added, updated, cats) = dst.import_notes_json(&json).unwrap();
+        assert_eq!(added, 2);
+        assert_eq!(updated, 0);
+        assert!(cats.iter().any(|c| c == "华为OLT"));
+
+        // Re-importing identical data is a no-op; modified content updates in place.
+        let (added2, updated2, _) = dst.import_notes_json(&json).unwrap();
+        assert_eq!((added2, updated2), (0, 0));
+
+        let raw_arr = r#"[{"category":"ONT","title":"抓TR069日志","content":"tail -f /var/tr.log"},{"category":"Switch","title":"看MAC","content":"display mac-address"}]"#;
+        let (added3, updated3, _) = dst.import_notes_json(raw_arr).unwrap();
+        assert_eq!((added3, updated3), (1, 1));
+        assert_eq!(dst.notes.len(), 3);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -158,6 +158,7 @@ pub struct App {
     status_text: String,
     /// Owner-drawn menu labels. `dwItemData` is an index into this table.
     menu_labels: Vec<String>,
+    notes_splitter: HWND,
     pub(super) notes_docked: bool,
     pub(super) notes_dock_width: i32,
     notes_dock_rect: RECT,
@@ -320,6 +321,7 @@ pub fn run() {
         tftp_toggle_hwnd: null_mut(),
         status_text: "Ready".into(),
         menu_labels: Vec::new(),
+        notes_splitter: null_mut(),
         notes_docked: false,
         notes_dock_width: 340,
         notes_dock_rect: RECT {
@@ -338,6 +340,11 @@ pub fn run() {
         register_class(w!("OmniCRTTabs"), Some(chrome::tabs_proc), instance);
         register_class(w!("OmniCRTSplit"), Some(chrome::split_proc), instance);
         register_class(w!("OmniCRTCmdSplit"), Some(chrome::cmd_split_proc), instance);
+        register_class(
+            w!("OmniCRTNotesSplit"),
+            Some(chrome::notes_split_proc),
+            instance,
+        );
         dialogs::register(instance);
 
         let hwnd = CreateWindowExW(
@@ -547,6 +554,14 @@ impl App {
             {
                 self.cmd_bar_height = (height as i32).clamp(56, 1200);
             }
+            if let Some(width) = self
+                .config
+                .extra
+                .get("notesDockWidth")
+                .and_then(|v| v.as_i64())
+            {
+                self.notes_dock_width = (width as i32).clamp(240, 900);
+            }
             self.create_children();
             self.recreate_fonts();
             self.apply_theme();
@@ -681,6 +696,20 @@ impl App {
             0,
             10,
             6,
+            self.hwnd,
+            null_mut(),
+            inst,
+            self.hwnd as *const _,
+        );
+        self.notes_splitter = CreateWindowExW(
+            0,
+            w!("OmniCRTNotesSplit"),
+            w!(""),
+            WS_CHILD,
+            0,
+            0,
+            6,
+            10,
             self.hwnd,
             null_mut(),
             inst,
@@ -839,15 +868,14 @@ impl App {
 
         let right = side + split_w;
         let right_w = (w - right).max(1);
+        let notes_split_w = if self.notes_docked { d(6) } else { 0 };
         let dock_w = if self.notes_docked {
-            d(self.notes_dock_width)
-                .min((right_w / 2).max(d(260)))
-                .max(d(240))
-                .min((right_w - d(160)).max(0))
+            let max_dock = (right_w - notes_split_w - d(160)).max(d(240));
+            d(self.notes_dock_width).clamp(d(240), max_dock)
         } else {
             0
         };
-        let term_w = (right_w - dock_w).max(1);
+        let term_w = (right_w - notes_split_w - dock_w).max(1);
         let avail_h = body_h - tab_h;
         let cmd_split_h = if self.cmd_bar_visible && avail_h > d(140) {
             d(6)
@@ -862,7 +890,7 @@ impl App {
         };
         let term_h = (avail_h - cmd_split_h - cmd_h).max(1);
         self.notes_dock_rect = RECT {
-            left: right + term_w,
+            left: right + term_w + notes_split_w,
             top: body_y,
             right: right + right_w,
             bottom: body_y + tab_h + term_h,
@@ -870,6 +898,19 @@ impl App {
         unsafe {
             MoveWindow(self.tabbar, right, body_y, term_w, tab_h, 1);
             MoveWindow(self.term, right, body_y + tab_h, term_w, term_h, 1);
+            if self.notes_docked {
+                ShowWindow(self.notes_splitter, SW_SHOW);
+                MoveWindow(
+                    self.notes_splitter,
+                    right + term_w,
+                    body_y,
+                    notes_split_w,
+                    tab_h + term_h,
+                    1,
+                );
+            } else {
+                ShowWindow(self.notes_splitter, SW_HIDE);
+            }
             if cmd_h > 0 {
                 let split_y = body_y + tab_h + term_h;
                 let cmd_y = split_y + cmd_split_h + d(3);
@@ -940,20 +981,13 @@ impl App {
         if !self.notes_docked {
             return;
         }
-        unsafe {
-            if IsIconic(self.hwnd) != 0 {
-                return;
-            }
-            let r = self.notes_dock_rect;
-            let rw = r.right - r.left;
-            let rh = r.bottom - r.top;
-            if rw <= 0 || rh <= 0 {
-                return;
-            }
-            let mut pt = POINT { x: r.left, y: r.top };
-            ClientToScreen(self.hwnd, &mut pt);
-            dialogs::sync_docked_notes(pt.x, pt.y, rw, rh);
+        let r = self.notes_dock_rect;
+        let rw = r.right - r.left;
+        let rh = r.bottom - r.top;
+        if rw <= 0 || rh <= 0 {
+            return;
         }
+        dialogs::sync_docked_notes(r.left, r.top, rw, rh);
     }
 
     fn quick_bar_height(&self, width: i32) -> i32 {
@@ -2444,6 +2478,9 @@ impl App {
             if !self.cmd_splitter.is_null() {
                 InvalidateRect(self.cmd_splitter, null(), 0);
             }
+            if !self.notes_splitter.is_null() {
+                InvalidateRect(self.notes_splitter, null(), 0);
+            }
             for h in [self.cmd_edit, self.cmd_send, self.cmd_clear] {
                 if !h.is_null() {
                     InvalidateRect(h, null(), 1);
@@ -2637,6 +2674,37 @@ impl App {
         self.config.extra.insert(
             "cmdBarHeight".into(),
             serde_json::Value::from(self.cmd_bar_height),
+        );
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub(super) fn drag_notes_splitter(&mut self, x: i32) {
+        if !self.notes_docked {
+            return;
+        }
+        let mut rc: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = rc.right - rc.left;
+        let d = |v: i32| dp(self.dpi, v);
+        let side = if self.sidebar_collapsed {
+            0
+        } else {
+            d(self.sidebar_width).clamp(d(180), (w / 2).max(d(180))) + d(4)
+        };
+        let notes_split_w = d(6);
+        let max_phys = (w - side - notes_split_w - d(160)).max(d(240));
+        let desired_phys = (w - x - notes_split_w / 2).clamp(d(240), max_phys);
+        let logical = (desired_phys * 96 / self.dpi.max(1) as i32).clamp(240, 900);
+        if logical != self.notes_dock_width {
+            self.notes_dock_width = logical;
+            self.layout();
+        }
+    }
+
+    pub(super) fn save_notes_dock_width(&mut self) {
+        self.config.extra.insert(
+            "notesDockWidth".into(),
+            serde_json::Value::from(self.notes_dock_width),
         );
         let _ = self.config.save(&self.config_path);
     }
