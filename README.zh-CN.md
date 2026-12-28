@@ -1,6 +1,6 @@
 # OmniCRT Native · 极速原生终端
 
-[English](README.md) | [简体中文](README.zh-CN.md) | [中文使用说明 (Markdown)](docs/使用说明.md) | [中文使用说明 (Word)](docs/OmniCRT-Native使用说明.docx)
+[English](README.md) | [简体中文](README.zh-CN.md) | [更新日志](CHANGELOG.md) | [中文使用说明 (Markdown)](docs/使用说明.md) | [中文使用说明 (Word)](docs/OmniCRT-Native使用说明.docx)
 
 面向网络工程与设备测试场景的轻量、低内存、纯原生 Rust 桌面终端客户端，定位为 Electron 版 SecureCRT 风格客户端的极小体积替代方案。
 
