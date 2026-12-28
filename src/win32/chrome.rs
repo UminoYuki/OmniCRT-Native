@@ -133,13 +133,15 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
     if accent.is_some() {
         text_rc.left += 4;
     }
-    DrawTextW(
-        dis.hDC,
-        wide.as_ptr(),
-        wide.len() as i32,
-        &mut text_rc,
-        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-    );
+    if !wide.is_empty() {
+        DrawTextW(
+            dis.hDC,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut text_rc,
+            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
 }
 
 fn button_label(app: &App, id: i32) -> String {
@@ -175,6 +177,7 @@ fn button_label(app: &App, id: i32) -> String {
             }
         }
         ID_CREDS => "Creds".into(),
+        ID_NOTES => "Notes".into(),
         ID_CMD_SEND => "Send".into(),
         ID_CMD_CLEAR => "Clear".into(),
         ID_ADD_SESSION => "+Session".into(),
