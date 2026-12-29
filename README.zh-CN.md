@@ -4,7 +4,7 @@
 
 面向网络工程与设备测试场景的轻量、低内存、纯原生 Rust 桌面终端客户端，定位为 Electron 版 SecureCRT 风格客户端的极小体积替代方案。
 
-**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.3.1`，单文件可执行程序约 **2.44 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
+**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.4.6`，单文件可执行程序约 **2.52 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
 
 ## 核心特性
 
@@ -17,8 +17,9 @@
 - **快捷按钮栏（Quick Buttons）**：SecureCRT 风格分组快捷按钮，`send` 模式支持 `\r`、`\n`、`\p`（后台停顿 1 秒不卡界面）、`\e`、`\b`、`\t`、`\0`、`\\`、`\xNN`。
 - **命令笔记（Notes）**：独立可最小化窗口或一键吸附主窗口右侧停靠（支持拖动调整宽度），内置 OLT/ONT/Switch 及自定义分类、多标签与关键字筛选、仅复制剪贴板防误发、`Ctrl + 滚轮` / `A-`/`A+` 字体缩放与 JSON 批量导入导出（存储在 `data/notes.json`）。
 - **外部工具启动器（Tools）**：手动浏览选择本机任意外部工具（如密码计算器、批处理脚本等），保存在 `data/tools.json`，点击工具栏 `Tools` 通过深色下拉菜单一键启动（自动切换至工具所在工作目录）。
-- **双模式会话日志与时间戳**：支持 `clean`（剥离 ANSI 控制符）、`raw`、`both` 三种日志模式（保存在 `<dataDir>/logs/YYYY-MM-DD/`），以及屏幕实时 `[HH:mm:ss.SSS]` 时间戳。
-- **内置工具与工具栏状态指示**：顶部 `TFTP`、`Creds`、`Notes`、`Tools` 四个按钮均支持打开态高亮（与 `Log: ON` 一致）：
+- **AI 助手（AI）**：搜索命令、解析设备输出或自由提问，支持任意 OpenAI 兼容接口，内置智谱 GLM（免费）、Groq、Gemini、OpenRouter、硅基流动、Ollama 本机与 DeepSeek 预设；可选设备类型或手输具体型号（如 `华为 S7700 V200R010`），回答只给该型号语法。只发送输入框内容，发送前本地脱敏 IP/MAC/SN/邮箱/密码与账号并在回答中还原，私钥与超长编码串直接拦截，弹窗预览实际发送内容；远程接口强制 https，API Key 按服务商 DPAPI 加密保存。回答可复制、填入命令框（不自动下发）或存为笔记；面板可浮动或像 Notes 一样右侧停靠，配置区折叠并带「测试连接」。
+- **双模式会话日志与时间戳**：支持 `clean`（剥离 ANSI 控制符）、`raw`、`both` 三种日志模式（保存在 `<dataDir>/logs/YYYY-MM-DD/`），以及按行记录到达时刻的屏幕 `[HH:mm:ss.SSS]` 时间戳。
+- **内置工具与工具栏状态指示**：顶部 `TFTP`、`Creds`、`Notes`、`Tools`、`AI` 五个按钮均支持打开态高亮（与 `Log: ON` 一致）：
   - **Creds（Telnet 密码提取器）**：非模态可最小化独立窗口，一键解析 `Fault diagnosis` 输出的 23/26 端口账号密码，支持整组或单字段复制。
   - **TFTP Server**：非模态可最小化窗口，内置 RFC 1350 + `blksize`/`tsize`/`timeout` 服务器，直接适配 BusyBox `tftp -pl` / `tftp -gr`。
   - **Script Runner**：支持 `send`、`waitFor`、`readUntil`、`sleep`、`log` 及内置模板。
@@ -29,7 +30,7 @@
 |---|---|---|
 | 运行时 | Chromium + Node.js | 纯原生 Rust + Win32 / GDI |
 | 常规空闲内存 | 150–400 MB | 极低原生内存占用（约 5–20 MB） |
-| 产物体积 | 80–200 MB（解压后） | 约 2.44 MB（`v0.3.1` MSVC Release 单文件 `.exe`） |
+| 产物体积 | 80–200 MB（解压后） | 约 2.52 MB（`v0.4.6` MSVC Release 单文件 `.exe`） |
 | SSH 实现 | 原生插件或 JS | `russh` + `ring`（无 OpenSSL / aws-lc） |
 
 ## 构建（Windows x64）

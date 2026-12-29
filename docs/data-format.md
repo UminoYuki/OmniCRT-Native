@@ -33,6 +33,12 @@ See `config.example.json`.
 | `cmdBarHeight` | number | Persisted bottom Command Bar height (px). |
 | `notesDockWidth` | number | Persisted right-docked Notes panel width (px). |
 | `notesFontSize` | number | Persisted Notes content editor font size (pt, clamped `8`–`28`). |
+| `aiBaseUrl` | string | AI endpoint base URL (OpenAI-compatible; `/chat/completions` is appended). Remote must be `https://`; `http://` only for localhost. |
+| `aiModel` | string | AI model id, e.g. `glm-4.7-flash`, `deepseek-chat`, `qwen2.5:7b`. |
+| `aiKeys` | object | Per-provider API keys keyed by `host:port`; each value is hex of the Windows DPAPI ciphertext (decryptable only by the same Windows user on the same PC). Pre-0.4.2 `aiKeyEnc` is migrated into this map automatically. |
+| `aiDevice` | string | Target device/model used to constrain AI command syntax; empty = any vendor. |
+| `aiDocked` | bool | Whether the AI panel opens docked on the right. |
+| `aiMaxChars` | number | Max characters per AI request (default `2000`, clamped up to `8000`). |
 
 ## `sessions.json`
 
@@ -119,6 +125,10 @@ Array of External Tools entries shown in the toolbar **Tools** dropdown menu.
 | `name` | string | Display name in the Tools menu. |
 | `path` | string | Absolute path to executable, script, or document. |
 | `args` | string | Optional command-line arguments passed on launch. |
+
+## `ai-audit.log`
+
+`<dataDir>/ai-audit.log` records every AI request (time, endpoint, model, mode, redaction count and the exact redacted text sent) plus the outcome. It rotates at 1 MB. Keys are never written.
 
 ## Logs
 

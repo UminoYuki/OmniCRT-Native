@@ -7,7 +7,7 @@ Designed as a small-binary replacement for an Electron-based SecureCRT-style cli
 
 **OmniCRT Native** is a Windows x64 desktop application (`x86_64-pc-windows-msvc`).
 It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
-The current version (`v0.3.1`) is shown in the top-left window title bar.
+The current version (`v0.4.6`) is shown in the top-left window title bar.
 
 ## Features
 
@@ -21,8 +21,9 @@ The current version (`v0.3.1`) is shown in the top-left window title bar.
 - Resizable multi-line **Command Bar** (`Enter` inserts newline, `Send` dispatches) and SecureCRT-style **Quick Buttons** (`\r`, `\n`, `\p` 1s non-blocking pause, `\e`, `\b`, `\t`, `\0`, `\\`, `\xNN`)
 - **Command Notes (`Notes`)** stored in `<dataDir>/notes.json`: modeless floating or right-side docked panel with draggable splitter, default + custom categories, multi-tag filtering & search, clipboard-only copy (never auto-sends to terminal), font zoom (`Ctrl + wheel`, `Ctrl + +/-`, `Ctrl + 0`, `A-`/`A+`), and JSON bulk import/export.
 - **External Tools Launcher (`Tools`)** stored in `<dataDir>/tools.json`: pick any local executable/script via file dialog, launch with one click from a dark dropdown menu (with the tool's folder as working directory), or manage entries in a modeless manager window.
-- **Built-in network tools & active toolbar indicators**: `TFTP`, `Creds`, `Notes`, and `Tools` buttons highlight when open/running (matching `Log: ON`). Both **TFTP Server** (RFC 1350 + `blksize`/`tsize`/`timeout`) and **Telnet Creds** (`Fault diagnosis` parser) are modeless and minimizable.
-- Dual-mode logger (`raw` / `clean` / `both`) under `<dataDir>/logs/YYYY-MM-DD/`, anti-idle, on-screen `[HH:mm:ss.SSS]` timestamps, five built-in themes, and built-in script runner (`send`, `waitFor`, `readUntil`, `sleep`, `log`).
+- **Built-in network tools & active toolbar indicators**: `TFTP`, `Creds`, `Notes`, `Tools`, and `AI` buttons highlight when open/running (matching `Log: ON`). Both **TFTP Server** (RFC 1350 + `blksize`/`tsize`/`timeout`) and **Telnet Creds** (`Fault diagnosis` parser) are modeless and minimizable.
+- **AI Assistant (`AI`)**: search commands, parse device output, or ask freely through any OpenAI-compatible API (built-in presets for Zhipu GLM, Groq, Gemini, OpenRouter, SiliconFlow, local Ollama and DeepSeek). A device picker (or free-text model such as `Huawei S7700 V200R010`) keeps answers to that model's syntax. Only the input box is sent, after local redaction of IPs, MACs, serials, emails, secrets and account values (restored locally in the answer), a hard block on private keys and long blobs, and a send preview. Remote endpoints must be `https://`. API keys are DPAPI-encrypted per provider. Answers can be copied, filled into the Command Bar (never auto-sent) or saved as a note. The panel floats or docks right like Notes; settings collapse behind a one-line summary with a connection test.
+- Dual-mode logger (`raw` / `clean` / `both`) under `<dataDir>/logs/YYYY-MM-DD/`, anti-idle, on-screen per-line `[HH:mm:ss.SSS]` arrival timestamps, five built-in themes, and built-in script runner (`send`, `waitFor`, `readUntil`, `sleep`, `log`).
 - A disconnected or failed tab shows `[Disconnected — press Enter to reconnect]`. Enter reconnects that tab, including when focus is not already inside the terminal.
 
 ## Architecture and size
@@ -31,7 +32,7 @@ The current version (`v0.3.1`) is shown in the top-left window title bar.
 |---|---|---|
 | Runtime | Chromium + Node.js | Native Rust, Win32 + GDI |
 | Typical idle RAM | 150–400 MB | Low-memory native Working Set (~5–20 MB) |
-| Binary | 80–200 MB unpacked | ~2.44 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.3.1) |
+| Binary | 80–200 MB unpacked | ~2.52 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.4.6) |
 | SSH | Native addon or JS | `russh` with the `ring` backend (no OpenSSL, no aws-lc) |
 
 Release profile: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols, `panic = "abort"`. SSH and Telnet share one lazily started Tokio thread (`net-io`). `scrollbackLines` in `config.json` defaults to 1500 and is clamped to 100–50000.
