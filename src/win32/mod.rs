@@ -144,6 +144,7 @@ pub struct App {
     context_button: Option<String>,
     dpi: u32,
     ui_font: HFONT,
+    ui_font_px: i32,
     term_font: HFONT,
     char_w: i32,
     char_h: i32,
@@ -309,6 +310,7 @@ pub fn run() {
         context_button: None,
         dpi: 96,
         ui_font: null_mut(),
+        ui_font_px: 0,
         term_font: null_mut(),
         char_w: 8,
         char_h: 16,
@@ -2314,7 +2316,12 @@ impl App {
     }
 
     fn recreate_fonts(&mut self) {
-        self.drop_fonts();
+        unsafe {
+            if !self.term_font.is_null() {
+                DeleteObject(self.term_font as HGDIOBJ);
+                self.term_font = null_mut();
+            }
+        }
         let font_size = self
             .active()
             .map(|t| t.font_size)
@@ -2328,6 +2335,14 @@ impl App {
                 DeleteObject(self.term_font as HGDIOBJ);
                 self.term_font = create_font(-px.max(8), true, w!("Consolas"));
             }
+            // Open dialogs hold the UI font handle, so only rebuild it when the
+            // DPI actually changed, and hand dialogs the new one before freeing.
+            if !self.ui_font.is_null() && self.ui_font_px == ui_px {
+                self.measure_font();
+                return;
+            }
+            let old_ui = self.ui_font;
+            self.ui_font_px = ui_px;
             self.ui_font = create_font(-ui_px.max(11), false, w!("Microsoft YaHei UI"));
             if !font_face_contains(self.hwnd, self.ui_font, "yahei")
                 && !font_face_contains(self.hwnd, self.ui_font, "雅黑")
@@ -2342,6 +2357,10 @@ impl App {
                 self.ui_font = create_font(-ui_px.max(11), false, w!("Segoe UI"));
             }
             self.apply_ui_font();
+            dialogs::reapply_ui_font(old_ui, self.ui_font);
+            if !old_ui.is_null() {
+                DeleteObject(old_ui as HGDIOBJ);
+            }
         }
         self.measure_font();
     }
@@ -2519,6 +2538,7 @@ impl App {
         }
         let theme = theme_by_id(self.active_theme());
         self.drop_brushes();
+        dialogs::retheme_open_dialogs();
         unsafe {
             self.panel_brush = CreateSolidBrush(theme.panel.to_colorref());
             self.edit_brush = CreateSolidBrush(theme.bg.to_colorref());
@@ -2898,6 +2918,7 @@ impl App {
             if !self.ui_font.is_null() {
                 DeleteObject(self.ui_font as HGDIOBJ);
                 self.ui_font = null_mut();
+                self.ui_font_px = 0;
             }
         }
     }

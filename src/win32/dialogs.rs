@@ -4935,16 +4935,7 @@ fn open_ai_window(owner: HWND, docked: bool, snap: Option<AiSnapshot>) {
         });
         build_ai(hwnd, &mut boxed, docked);
         prepare_dialog(&mut boxed);
-        if let Some(colors) = dialog_palette(&boxed) {
-            if let Kind::Ai { mode, input, output, .. } = &boxed.kind {
-                let combo_theme = wide_z(if colors.dark { "DarkMode_CFD" } else { "Explorer" });
-                let scroll_theme = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
-                let _ = SetWindowTheme(*mode, combo_theme.as_ptr(), null());
-                let _ = SetWindowTheme(GetDlgItem(hwnd, D_AI_PRESET), combo_theme.as_ptr(), null());
-                let _ = SetWindowTheme(*input, scroll_theme.as_ptr(), null());
-                let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
-            }
-        }
+        ai_apply_control_theme(&boxed);
         if let Some(s) = snap {
             if let Kind::Ai {
                 base,
@@ -5826,4 +5817,64 @@ fn ai_save_note(dlg: &Dialog) {
         }
     }
     ai_set_status(dlg, if saved { "已存入命令笔记（分类 AI）" } else { "保存笔记失败" });
+}
+
+
+fn open_modeless_hwnds() -> Vec<HWND> {
+    [&TFTP_HWND, &CREDS_HWND, &NOTES_HWND, &TOOLS_HWND, &AI_HWND]
+        .iter()
+        .map(|a| a.load(Ordering::Relaxed) as HWND)
+        .filter(|h| !h.is_null() && unsafe { IsWindow(*h) } != 0)
+        .collect()
+}
+
+/// Swap the shared UI font on every open modeless window. Controls that use
+/// their own font (e.g. the notes editor) are left alone.
+pub fn reapply_ui_font(old: HFONT, new: HFONT) {
+    for hwnd in open_modeless_hwnds() {
+        unsafe {
+            let mut c = GetWindow(hwnd, GW_CHILD);
+            while !c.is_null() {
+                let cur = SendMessageW(c, WM_GETFONT, 0, 0) as HFONT;
+                if cur.is_null() || cur == old {
+                    SendMessageW(c, WM_SETFONT, new as usize, 1);
+                }
+                c = GetWindow(c, GW_HWNDNEXT);
+            }
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
+            if !p.is_null() && matches!((*p).kind, Kind::Ai { .. }) {
+                layout_ai(&*p);
+            }
+            RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+        }
+    }
+}
+
+/// Rebuild brushes and control themes of open modeless windows after the
+/// app theme changed, so text background and field fill stay in sync.
+pub fn retheme_open_dialogs() {
+    for hwnd in open_modeless_hwnds() {
+        unsafe {
+            let p = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
+            if p.is_null() {
+                continue;
+            }
+            drop_dialog_brushes(&mut *p);
+            prepare_dialog(&mut *p);
+            ai_apply_control_theme(&*p);
+            RedrawWindow(hwnd, null(), null_mut(), RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_FRAME);
+        }
+    }
+}
+
+unsafe fn ai_apply_control_theme(dlg: &Dialog) {
+    let Some(colors) = dialog_palette(dlg) else { return };
+    if let Kind::Ai { mode, input, output, .. } = &dlg.kind {
+        let combo_theme = wide_z(if colors.dark { "DarkMode_CFD" } else { "Explorer" });
+        let scroll_theme = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
+        let _ = SetWindowTheme(*mode, combo_theme.as_ptr(), null());
+        let _ = SetWindowTheme(GetDlgItem(dlg.hwnd, D_AI_PRESET), combo_theme.as_ptr(), null());
+        let _ = SetWindowTheme(*input, scroll_theme.as_ptr(), null());
+        let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
+    }
 }
