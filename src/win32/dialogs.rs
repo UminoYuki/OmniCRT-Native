@@ -104,6 +104,7 @@ const D_AI_NOTE: i32 = 77;
 const D_AI_DOCK: i32 = 78;
 const D_AI_PRESET: i32 = 79;
 const D_AI_GETKEY: i32 = 80;
+const D_AI_TEST: i32 = 81;
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
 const NOTES_FONT_MAX: i32 = 32;
@@ -1152,6 +1153,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         match id {
             D_AI_SAVE_CFG => ai_save_config(dlg),
             D_AI_GETKEY => ai_open_key_page(dlg),
+            D_AI_TEST => ai_test_connection(dlg),
             D_AI_SEND => ai_send(dlg),
             D_AI_PASTE => {
                 if let (Kind::Ai { input, .. }, Some(clip)) = (&dlg.kind, clipboard_get()) {
@@ -5032,6 +5034,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     set_text(model, &ai_cfg_str(owner, "aiModel"));
     let lbl_key = st("Key");
     let key = ed(D_AI_KEY, ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32);
+    place_button(hwnd, D_AI_TEST, "测试", 0, 0, 56);
     place_button(hwnd, D_AI_SAVE_CFG, "保存配置", 0, 0, 84);
 
     let lbl_mode = st("模式");
@@ -5108,14 +5111,18 @@ fn ai_refresh_key_cue(dlg: &Dialog) {
     let Kind::Ai { base, key, .. } = &dlg.kind else { return };
     let b = get_text(*base);
     let local = omnicrt_native::ai::parse_endpoint(&b).map(|e| e.is_local()).unwrap_or(false);
-    let cue = if ai_has_saved_key(dlg.owner, &b) {
-        "此服务商的 Key 已加密保存（留空则沿用）"
+    let saved = ai_saved_key(dlg.owner, &b);
+    let cue = if !saved.is_empty() {
+        format!("已保存 {}（留空则沿用，输入新 Key 可替换）", omnicrt_native::ai::mask_key(&saved))
+    } else if ai_has_saved_key(dlg.owner, &b) {
+        "已保存，但本机账户无法解密，请重新填写".to_string()
     } else if local {
-        "本机模型无需 Key"
+        "本机模型无需 Key".to_string()
     } else {
-        "API Key（按服务商分别 DPAPI 加密保存）"
+        "API Key（按服务商分别 DPAPI 加密保存）".to_string()
     };
-    unsafe { set_cue_banner(*key, cue) };
+    drop(saved);
+    unsafe { set_cue_banner(*key, &cue) };
 }
 
 fn ai_on_preset_change(dlg: &mut Dialog) {
@@ -5197,6 +5204,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let field_x = pad + lbl_w + gap;
     let field_w = inner_w - lbl_w - gap;
     let save_w = d(84);
+    let test_w = d(56);
 
     let mut y = pad;
     let getkey_w = d(84);
@@ -5214,7 +5222,8 @@ unsafe fn layout_ai(dlg: &Dialog) {
         mv(*model, field_x, y, field_w, row_h);
         y += row_h + gap;
         mv(ctrls[2], pad, y + d(4), lbl_w, d(20));
-        mv(*key, field_x, y, field_w - save_w - gap, row_h);
+        mv(*key, field_x, y, field_w - save_w - test_w - gap * 2, row_h);
+        btn(D_AI_TEST, pad + inner_w - save_w - gap - test_w, y - d(2), test_w);
         btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y - d(2), save_w);
         y += row_h + gap;
     } else {
@@ -5224,7 +5233,8 @@ unsafe fn layout_ai(dlg: &Dialog) {
         let kx = field_x + model_w + gap;
         mv(ctrls[2], kx, y + d(4), d(28), d(20));
         let key_x = kx + d(28) + gap;
-        mv(*key, key_x, y, pad + inner_w - save_w - gap - key_x, row_h);
+        mv(*key, key_x, y, pad + inner_w - save_w - test_w - gap * 2 - key_x, row_h);
+        btn(D_AI_TEST, pad + inner_w - save_w - gap - test_w, y - d(2), test_w);
         btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y - d(2), save_w);
         y += row_h + gap;
     }
@@ -5376,6 +5386,7 @@ struct AiJob {
 
 struct AiResult {
     outcome: Result<String, String>,
+    test: Option<(String, u128)>,
 }
 
 fn ai_send(dlg: &mut Dialog) {
@@ -5496,7 +5507,7 @@ fn ai_send(dlg: &mut Dialog) {
             .and_then(|(status, body)| omnicrt_native::ai::parse_response(status, &body));
         ai_write_audit(&job.audit_path, &job.audit_head, &outcome);
         drop(job);
-        let boxed = Box::into_raw(Box::new(AiResult { outcome }));
+        let boxed = Box::into_raw(Box::new(AiResult { outcome, test: None }));
         unsafe {
             let hwnd = target as HWND;
             if IsWindow(hwnd) == 0 || PostMessageW(hwnd, WM_APP_AI_DONE, 0, boxed as isize) == 0 {
@@ -5528,8 +5539,92 @@ fn ai_write_audit(path: &std::path::Path, head: &str, outcome: &Result<String, S
     let _ = f.write_all(tail.as_bytes());
 }
 
+fn ai_test_connection(dlg: &mut Dialog) {
+    let (base_s, model_s, key_typed, busy) = match &dlg.kind {
+        Kind::Ai { base, model, key, pending, .. } => (
+            get_text(*base).trim().to_string(),
+            get_text(*model).trim().to_string(),
+            get_text(*key).trim().to_string(),
+            pending.is_some(),
+        ),
+        _ => return,
+    };
+    if busy {
+        ai_set_status(dlg, "上一条请求还在进行中");
+        return;
+    }
+    let endpoint = match omnicrt_native::ai::parse_endpoint(&base_s) {
+        Ok(e) => e,
+        Err(e) => {
+            ai_set_status(dlg, if base_s.is_empty() { "请先填写接口地址" } else { &e });
+            return;
+        }
+    };
+    if model_s.is_empty() {
+        ai_set_status(dlg, "请先填写模型名称");
+        return;
+    }
+    let key = if key_typed.is_empty() { ai_saved_key(dlg.owner, &base_s) } else { key_typed };
+    if key.is_empty() && !endpoint.is_local() {
+        ai_set_status(dlg, "还没有这个服务商的 Key，填好后再测试");
+        return;
+    }
+    let audit_path = with_app(dlg.owner)
+        .map(|a| a.store.data_dir.join("ai-audit.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("ai-audit.log"));
+    let audit_head = format!(
+        "[{}] test {}://{}{} model={model_s}\n>>> ping\n",
+        chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+        if endpoint.https { "https" } else { "http" },
+        endpoint.host,
+        endpoint.path
+    );
+    let body = omnicrt_native::ai::build_test_body(&model_s);
+    if let Kind::Ai { pending, .. } = &mut dlg.kind {
+        *pending = Some(Vec::new());
+    }
+    unsafe {
+        EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 0);
+        EnableWindow(GetDlgItem(dlg.hwnd, D_AI_TEST), 0);
+    }
+    ai_set_status(dlg, &format!("正在测试 {} …（只发送 \"ping\"）", endpoint.host));
+    let target = dlg.hwnd as isize;
+    std::thread::spawn(move || {
+        let t0 = std::time::Instant::now();
+        let outcome = super::ai_net::post_json(&endpoint, &key, &body)
+            .and_then(|(status, body)| omnicrt_native::ai::parse_response(status, &body));
+        let ms = t0.elapsed().as_millis();
+        ai_write_audit(&audit_path, &audit_head, &outcome);
+        drop(key);
+        let boxed = Box::into_raw(Box::new(AiResult { outcome, test: Some((model_s, ms)) }));
+        unsafe {
+            let hwnd = target as HWND;
+            if IsWindow(hwnd) == 0 || PostMessageW(hwnd, WM_APP_AI_DONE, 0, boxed as isize) == 0 {
+                drop(Box::from_raw(boxed));
+            }
+        }
+    });
+}
+
 fn ai_on_done(dlg: &mut Dialog, result: AiResult) {
-    unsafe { EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 1) };
+    unsafe {
+        EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 1);
+        EnableWindow(GetDlgItem(dlg.hwnd, D_AI_TEST), 1);
+    }
+    if let Some((model, ms)) = &result.test {
+        if let Kind::Ai { pending, .. } = &mut dlg.kind {
+            *pending = None;
+        }
+        let msg = match &result.outcome {
+            Ok(_) => format!("✔ 连接成功 · {model} · {ms} ms"),
+            Err(e) => {
+                let short: String = e.chars().take(90).collect();
+                format!("✘ 连接失败：{short}")
+            }
+        };
+        ai_set_status(dlg, &msg);
+        return;
+    }
     let Kind::Ai { pending, output, last_answer, .. } = &mut dlg.kind else {
         return;
     };

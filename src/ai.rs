@@ -745,6 +745,32 @@ pub fn build_request_body(model: &str, mode: AiMode, redacted_user: &str) -> Str
     .to_string()
 }
 
+/// Minimal request used by the connection test: no user data at all.
+pub fn build_test_body(model: &str) -> String {
+    json!({
+        "model": model,
+        "stream": false,
+        "max_tokens": 8,
+        "messages": [{"role": "user", "content": "ping"}]
+    })
+    .to_string()
+}
+
+/// Show only enough of a key to recognise it: `sk-…a1b2`.
+pub fn mask_key(key: &str) -> String {
+    let chars: Vec<char> = key.trim().chars().collect();
+    if chars.len() < 8 {
+        return "…".repeat(1) + &"*".repeat(chars.len().min(4));
+    }
+    let tail: String = chars[chars.len() - 4..].iter().collect();
+    let head: String = chars.iter().take_while(|c| **c != '-' && **c != '_').take(4).collect();
+    let sep = chars.get(head.chars().count()).copied().filter(|c| *c == '-' || *c == '_');
+    match sep {
+        Some(s) if !head.is_empty() => format!("{head}{s}…{tail}"),
+        _ => format!("…{tail}"),
+    }
+}
+
 pub fn parse_response(status: u32, body: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(body).map_err(|_| {
         let snippet: String = body.chars().take(160).collect();
@@ -905,6 +931,18 @@ mod tests {
         let long = "x ".repeat(1500);
         assert!(matches!(check_input(&long, 2000), Err(Blocked::TooLong { .. })));
         assert!(check_input("display version", 2000).is_ok());
+    }
+
+    #[test]
+    fn key_masking_hides_middle() {
+        assert_eq!(mask_key("sk-1234567890abcdefa1b2"), "sk-…a1b2");
+        assert_eq!(mask_key("gsk_ABCDEFGHIJKLMNOP9z9z"), "gsk_…9z9z");
+        assert_eq!(mask_key("abcdef0123456789wxyz"), "…wxyz");
+        assert_eq!(mask_key("short"), "…****");
+        let m = mask_key("sk-verysecretmiddlepartXYZW");
+        assert!(!m.contains("secret"));
+        let b: serde_json::Value = serde_json::from_str(&build_test_body("m")).unwrap();
+        assert_eq!(b["messages"][0]["content"], "ping");
     }
 
     #[test]
