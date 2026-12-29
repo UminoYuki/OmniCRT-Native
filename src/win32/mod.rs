@@ -813,11 +813,38 @@ impl App {
         let captions = self.toolbar_captions();
         for (btn, label) in self.toolbar.iter().zip(captions.iter()) {
             let label_w = self.measure_ui(label) + d(18);
-            unsafe { MoveWindow(*btn, x, d(5), label_w, d(26), 1) };
+            // NOCOPYBITS: a caption change (e.g. "Log" -> "Log: ON") shifts every
+            // later button; letting Windows blit old pixels left ghosted labels.
+            unsafe {
+                SetWindowPos(
+                    *btn,
+                    null_mut(),
+                    x,
+                    d(5),
+                    label_w,
+                    d(26),
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                )
+            };
             x += label_w + d(4);
         }
         unsafe {
-            MoveWindow(self.theme_combo, x + d(4), d(6), d(150), d(220), 1);
+            SetWindowPos(
+                self.theme_combo,
+                null_mut(),
+                x + d(4),
+                d(6),
+                d(150),
+                d(220),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            let strip = RECT { left: 0, top: 0, right: w, bottom: tool_h };
+            RedrawWindow(
+                self.hwnd,
+                &strip,
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+            );
         }
 
         let status_y = h - status_h;
