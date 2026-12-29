@@ -1,6 +1,6 @@
 [package]
 name = "omnicrt-native"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 description = "OmniCRT Native · 极速原生终端 — lightweight native Rust terminal client"
 license = "MIT"
@@ -59,6 +59,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
     "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

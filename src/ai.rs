@@ -1,0 +1,877 @@
+//! AI assistant core: local redaction, input limits, endpoint policy, and
+//! OpenAI-compatible request/response JSON. No network code lives here so the
+//! privacy rules stay unit-testable.
+
+use serde_json::{json, Value};
+
+pub const DEFAULT_MAX_CHARS: usize = 2000;
+pub const MAX_CHARS_LIMIT: usize = 8000;
+const LONG_BLOB_LEN: usize = 200;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiMode {
+    Search,
+    Parse,
+    Ask,
+}
+
+impl AiMode {
+    pub fn from_index(i: usize) -> Self {
+        match i {
+            1 => AiMode::Parse,
+            2 => AiMode::Ask,
+            _ => AiMode::Search,
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            AiMode::Search => "搜索命令",
+            AiMode::Parse => "解析输出",
+            AiMode::Ask => "自由提问",
+        }
+    }
+}
+
+const PLACEHOLDER_RULE: &str = "文本中形如 <IP_1>、<IP6_1>、<MAC_1>、<SN_1>、<EMAIL_1>、<ID_1>、<SECRET_1> 的占位符代表已在本地脱敏的真实值，回答中需要用到时请原样保留占位符，不要猜测、展开或替换。绝不要求用户提供密码、密钥或未脱敏的原始数据。";
+
+pub fn system_prompt(mode: AiMode) -> String {
+    let role = match mode {
+        AiMode::Search => "你是资深网络与光接入设备工程师助手（OLT/ONT/交换机/路由器/Linux/BusyBox）。根据用户的中文描述给出可直接使用的命令：命令统一放在 ``` 代码块里，每行一条；代码块后用简短中文说明关键参数、适用厂商与注意事项。不确定厂商时分别给出华为/中兴/烽火等常见写法。",
+        AiMode::Parse => "你是资深网络与光接入设备排障工程师。解析用户提供的命令输出或报错：先一句话结论，再列出关键字段含义与异常点，最后把建议的下一步排查命令放在 ``` 代码块里。",
+        AiMode::Ask => "你是资深网络与嵌入式设备工程师助手，回答简洁准确，涉及命令时放在 ``` 代码块里。",
+    };
+    format!("{role}\n{PLACEHOLDER_RULE}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Blocked {
+    Empty,
+    TooLong { chars: usize, max: usize },
+    PrivateKey,
+    LongBlob,
+}
+
+impl Blocked {
+    pub fn message(&self) -> String {
+        match self {
+            Blocked::Empty => "输入为空".into(),
+            Blocked::TooLong { chars, max } => {
+                format!("输入 {chars} 字，超过单次上限 {max} 字，请删减后再发")
+            }
+            Blocked::PrivateKey => "检测到私钥/证书内容，已拒绝发送".into(),
+            Blocked::LongBlob => "检测到超长编码串（疑似密钥、配置导出或固件数据），已拒绝发送".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Redacted {
+    pub text: String,
+    /// (placeholder, original)
+    pub map: Vec<(String, String)>,
+}
+
+impl Redacted {
+    pub fn count(&self) -> usize {
+        self.map.len()
+    }
+}
+
+struct Ctx {
+    map: Vec<(String, String)>,
+}
+
+impl Ctx {
+    fn tag(&mut self, kind: &str, original: &str) -> String {
+        if let Some((p, _)) = self.map.iter().find(|(p, o)| o == original && p.starts_with(&format!("<{kind}_"))) {
+            return p.clone();
+        }
+        let n = self
+            .map
+            .iter()
+            .filter(|(p, _)| p.starts_with(&format!("<{kind}_")))
+            .count()
+            + 1;
+        let p = format!("<{kind}_{n}>");
+        self.map.push((p.clone(), original.to_string()));
+        p
+    }
+}
+
+pub fn clamp_max_chars(v: usize) -> usize {
+    v.clamp(200, MAX_CHARS_LIMIT)
+}
+
+/// Hard checks that refuse to send at all.
+pub fn check_input(input: &str, max_chars: usize) -> Result<(), Blocked> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() {
+        return Err(Blocked::Empty);
+    }
+    let chars = trimmed.chars().count();
+    if chars > max_chars {
+        return Err(Blocked::TooLong { chars, max: max_chars });
+    }
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.contains("PRIVATE KEY-----")
+        || upper.contains("BEGIN CERTIFICATE")
+        || upper.contains("BEGIN OPENSSH")
+        || upper.contains("PUTTY-USER-KEY-FILE")
+    {
+        return Err(Blocked::PrivateKey);
+    }
+    let mut run = 0usize;
+    for c in trimmed.chars() {
+        if c.is_ascii_alphanumeric() || c == '+' || c == '/' || c == '=' {
+            run += 1;
+            if run >= LONG_BLOB_LEN {
+                return Err(Blocked::LongBlob);
+            }
+        } else {
+            run = 0;
+        }
+    }
+    Ok(())
+}
+
+/// Validate input then redact it. Never returns unredacted text on success.
+pub fn prepare(input: &str, max_chars: usize) -> Result<Redacted, Blocked> {
+    check_input(input, max_chars)?;
+    Ok(redact(input.trim()))
+}
+
+const SECRET_KEYS: &[&str] = &[
+    "password", "passwd", "pwd", "pass", "passphrase", "secret", "token", "apikey", "api_key",
+    "api-key", "key", "community", "psk", "wpa-psk", "wpakey", "pre-shared-key", "authkey",
+    "auth-key", "enable-password", "telecomadmin", "密码", "口令", "密钥",
+];
+const ID_KEYS: &[&str] = &[
+    "user", "username", "user-name", "login", "account", "pppoe", "local-user", "loid", "sn",
+    "serial", "serialnumber", "serial-number", "ploam", "imei", "账号", "用户名",
+];
+const VALUE_MODIFIERS: &[&str] = &[
+    "cipher", "irreversible-cipher", "simple", "plain", "encrypted", "hash", "sha256", "md5",
+    "0", "5", "7", "8", "9", "read", "write", "ro", "rw", "is", "=", ":", "：",
+];
+
+const CRED_CONTEXT: &[&str] = &[
+    "telnet", "ssh", "login", "port", "ftp", "root", "admin", "账号", "密码", "登录", "credential",
+];
+
+/// `root/hg2x0` style user/password pairs.
+fn user_slash_pass(tok: &str) -> Option<(String, String)> {
+    let t = tok.trim_matches(|c: char| matches!(c, ',' | ';' | '(' | ')' | '"' | '\''));
+    let (u, p) = t.split_once('/')?;
+    if p.contains('/') || u.is_empty() || u.len() > 32 || p.len() < 4 || p.len() > 64 {
+        return None;
+    }
+    if !u.chars().next()?.is_ascii_alphabetic()
+        || !u.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+    {
+        return None;
+    }
+    let has_alpha = p.chars().any(|c| c.is_ascii_alphabetic());
+    let has_other = p.chars().any(|c| c.is_ascii_digit() || (c.is_ascii_punctuation() && c != '.'));
+    if !(has_alpha && has_other) || p.contains('.') || p.chars().any(char::is_whitespace) {
+        return None;
+    }
+    Some((u.to_string(), p.to_string()))
+}
+
+fn norm_key(tok: &str) -> String {
+    tok.trim_matches(|c: char| c == '"' || c == '\'' || c == '{' || c == ',')
+        .trim_end_matches(|c| c == '=' || c == ':' || c == '：')
+        .trim_matches(|c: char| c == '"' || c == '\'')
+        .to_lowercase()
+}
+
+fn key_kind(tok: &str) -> Option<&'static str> {
+    let k = norm_key(tok);
+    if k.is_empty() {
+        return None;
+    }
+    if SECRET_KEYS.iter().any(|s| *s == k) {
+        Some("SECRET")
+    } else if ID_KEYS.iter().any(|s| *s == k) {
+        Some("ID")
+    } else {
+        None
+    }
+}
+
+fn is_placeholder(tok: &str) -> bool {
+    tok.starts_with('<') && tok.ends_with('>') && tok.contains('_')
+}
+
+fn strip_value(tok: &str) -> (&str, &str, &str) {
+    // returns (prefix, core, suffix) peeling quotes/commas/braces
+    let start = tok
+        .char_indices()
+        .find(|(_, c)| !matches!(c, '"' | '\'' | '(' | '['))
+        .map(|(i, _)| i)
+        .unwrap_or(tok.len());
+    let end = tok
+        .char_indices()
+        .rev()
+        .find(|(_, c)| !matches!(c, '"' | '\'' | ',' | ';' | '}' | ')' | ']'))
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(start);
+    if end <= start {
+        return (tok, "", "");
+    }
+    (&tok[..start], &tok[start..end], &tok[end..])
+}
+
+fn redact_line_keywords(line: &str, ctx: &mut Ctx) -> String {
+    // Split keeping whitespace so formatting survives.
+    let mut parts: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_ws = None;
+    for c in line.chars() {
+        let ws = c.is_whitespace();
+        if in_ws == Some(!ws) && !cur.is_empty() {
+            parts.push(std::mem::take(&mut cur));
+        }
+        in_ws = Some(ws);
+        cur.push(c);
+    }
+    if !cur.is_empty() {
+        parts.push(cur);
+    }
+
+    let low_line = line.to_lowercase();
+    let cred_context = CRED_CONTEXT.iter().any(|w| low_line.contains(w));
+    let mut pending: Option<&'static str> = None;
+    for part in parts.iter_mut() {
+        if part.chars().all(char::is_whitespace) {
+            continue;
+        }
+        if cred_context && pending.is_none() {
+            if let Some((u, pw)) = user_slash_pass(part) {
+                let a = ctx.tag("ID", &u);
+                let b = ctx.tag("SECRET", &pw);
+                *part = format!("{a}/{b}");
+                continue;
+            }
+        }
+        // key=value / key:value inside one token
+        if let Some(pos) = part.find(['=', ':', '：']) {
+            let (k, rest) = part.split_at(pos);
+            let sep_len = rest.chars().next().map(|c| c.len_utf8()).unwrap_or(1);
+            let v = &rest[sep_len..];
+            if let Some(kind) = key_kind(k) {
+                if v.trim_matches(|c: char| c == '"' || c == '\'' || c == ',').is_empty() {
+                    pending = Some(kind);
+                    continue;
+                }
+                let (pre, core, suf) = strip_value(v);
+                if !core.is_empty() && !is_placeholder(core) {
+                    let p = ctx.tag(kind, core);
+                    *part = format!("{k}{}{pre}{p}{suf}", &rest[..sep_len]);
+                }
+                pending = None;
+                continue;
+            }
+        }
+        if let Some(kind) = pending {
+            let low = part.to_lowercase();
+            if VALUE_MODIFIERS.iter().any(|m| *m == low) {
+                continue;
+            }
+            let (pre, core, suf) = strip_value(part);
+            if !core.is_empty() && !is_placeholder(core) {
+                let p = ctx.tag(kind, core);
+                *part = format!("{pre}{p}{suf}");
+            }
+            pending = None;
+            continue;
+        }
+        if let Some(kind) = key_kind(part) {
+            pending = Some(kind);
+        }
+    }
+    parts.concat()
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn ipv4_at(chars: &[char], i: usize) -> Option<usize> {
+    if i > 0 && (is_word_char(chars[i - 1]) || chars[i - 1] == '.') {
+        return None;
+    }
+    let mut j = i;
+    for octet in 0..4 {
+        let start = j;
+        while j < chars.len() && chars[j].is_ascii_digit() && j - start < 3 {
+            j += 1;
+        }
+        if j == start {
+            return None;
+        }
+        let v: u32 = chars[start..j].iter().collect::<String>().parse().ok()?;
+        if v > 255 {
+            return None;
+        }
+        if octet < 3 {
+            if j >= chars.len() || chars[j] != '.' {
+                return None;
+            }
+            j += 1;
+        }
+    }
+    if j < chars.len() && (is_word_char(chars[j]) || (chars[j] == '.' && chars.get(j + 1).is_some_and(|c| c.is_ascii_digit()))) {
+        return None;
+    }
+    Some(j)
+}
+
+fn hex_run(chars: &[char], i: usize, n: usize) -> bool {
+    i + n <= chars.len() && chars[i..i + n].iter().all(|c| c.is_ascii_hexdigit())
+}
+
+fn mac_at(chars: &[char], i: usize) -> Option<usize> {
+    if i > 0 && (chars[i - 1].is_ascii_alphanumeric() || matches!(chars[i - 1], ':' | '-' | '.')) {
+        return None;
+    }
+    let end_ok = |j: usize| j >= chars.len() || !(chars[j].is_ascii_alphanumeric() || matches!(chars[j], ':' | '-'));
+    // aa:bb:cc:dd:ee:ff or aa-bb-...
+    if hex_run(chars, i, 2) {
+        if let Some(&sep) = chars.get(i + 2) {
+            if sep == ':' || sep == '-' {
+                let mut j = i;
+                let mut ok = true;
+                for g in 0..6 {
+                    if !hex_run(chars, j, 2) {
+                        ok = false;
+                        break;
+                    }
+                    j += 2;
+                    if g < 5 {
+                        if chars.get(j) != Some(&sep) {
+                            ok = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                if ok && end_ok(j) {
+                    return Some(j);
+                }
+            }
+        }
+    }
+    // aabb.ccdd.eeff or aabb-ccdd-eeff
+    if hex_run(chars, i, 4) {
+        if let Some(&sep) = chars.get(i + 4) {
+            if sep == '.' || sep == '-' {
+                let mut j = i;
+                let mut ok = true;
+                let mut has_alpha_or_digit_mix = false;
+                for g in 0..3 {
+                    if !hex_run(chars, j, 4) {
+                        ok = false;
+                        break;
+                    }
+                    if chars[j..j + 4].iter().any(|c| c.is_ascii_alphabetic()) {
+                        has_alpha_or_digit_mix = true;
+                    }
+                    j += 4;
+                    if g < 2 {
+                        if chars.get(j) != Some(&sep) {
+                            ok = false;
+                            break;
+                        }
+                        j += 1;
+                    }
+                }
+                let _ = has_alpha_or_digit_mix;
+                if ok && end_ok(j) && !(j < chars.len() && chars[j] == '.') {
+                    return Some(j);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ipv6_at(chars: &[char], i: usize) -> Option<usize> {
+    if i > 0 && (chars[i - 1].is_ascii_alphanumeric() || chars[i - 1] == ':') {
+        if !(chars[i] == ':' && i > 0 && !chars[i - 1].is_ascii_alphanumeric() && chars[i - 1] != ':') {
+            return None;
+        }
+    }
+    if !(chars[i].is_ascii_hexdigit() || chars[i] == ':') {
+        return None;
+    }
+    let mut j = i;
+    while j < chars.len() && (chars[j].is_ascii_hexdigit() || chars[j] == ':') {
+        j += 1;
+    }
+    // allow embedded IPv4 tail like ::ffff:1.2.3.4
+    let tok: String = chars[i..j].iter().collect();
+    let colons = tok.matches(':').count();
+    let double = tok.contains("::");
+    if !(double && colons >= 2 || colons >= 5) {
+        return None;
+    }
+    if tok.len() < 3 || tok.split(':').any(|g| g.len() > 4) {
+        return None;
+    }
+    if !tok.chars().any(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    if j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '.') {
+        return None;
+    }
+    Some(j)
+}
+
+fn sn_at(chars: &[char], i: usize) -> Option<usize> {
+    // GPON SN style: 4 uppercase letters + 8 hex (HWTC1234ABCD, FHTT0011AABB, ZTEGC0FFEE01)
+    if i > 0 && chars[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    if i + 12 > chars.len() {
+        return None;
+    }
+    if !chars[i..i + 4].iter().all(|c| c.is_ascii_uppercase()) {
+        return None;
+    }
+    if !hex_run(chars, i + 4, 8) {
+        return None;
+    }
+    if !chars[i + 4..i + 12].iter().any(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let j = i + 12;
+    if j < chars.len() && chars[j].is_ascii_alphanumeric() {
+        return None;
+    }
+    Some(j)
+}
+
+fn email_at(chars: &[char], i: usize) -> Option<usize> {
+    let local = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '+');
+    if !local(chars[i]) || (i > 0 && local(chars[i - 1])) {
+        return None;
+    }
+    let mut j = i;
+    while j < chars.len() && local(chars[j]) {
+        j += 1;
+    }
+    if j == i || chars.get(j) != Some(&'@') {
+        return None;
+    }
+    j += 1;
+    let dom_start = j;
+    while j < chars.len() && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '.' | '-')) {
+        j += 1;
+    }
+    let dom: String = chars[dom_start..j].iter().collect();
+    let dom = dom.trim_end_matches('.');
+    if !dom.contains('.') {
+        return None;
+    }
+    Some(dom_start + dom.chars().count())
+}
+
+fn long_hex_at(chars: &[char], i: usize) -> Option<usize> {
+    if i > 0 && chars[i - 1].is_ascii_alphanumeric() {
+        return None;
+    }
+    let mut j = i;
+    while j < chars.len() && chars[j].is_ascii_hexdigit() {
+        j += 1;
+    }
+    if j - i >= 24 && (j >= chars.len() || !chars[j].is_ascii_alphanumeric()) {
+        Some(j)
+    } else {
+        None
+    }
+}
+
+fn redact_patterns(text: &str, ctx: &mut Ctx) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        // skip existing placeholders
+        if chars[i] == '<' {
+            if let Some(rel) = chars[i..].iter().take(24).position(|c| *c == '>') {
+                let tok: String = chars[i..=i + rel].iter().collect();
+                if is_placeholder(&tok) {
+                    out.push_str(&tok);
+                    i += rel + 1;
+                    continue;
+                }
+            }
+        }
+        let hit = if let Some(j) = mac_at(&chars, i) {
+            Some(("MAC", j))
+        } else if let Some(j) = ipv4_at(&chars, i) {
+            let s: String = chars[i..j].iter().collect();
+            if s == "0.0.0.0" || s.starts_with("255.") || s.starts_with("127.") {
+                None
+            } else {
+                Some(("IP", j))
+            }
+        } else if let Some(j) = email_at(&chars, i) {
+            Some(("EMAIL", j))
+        } else if let Some(j) = sn_at(&chars, i) {
+            Some(("SN", j))
+        } else if let Some(j) = long_hex_at(&chars, i) {
+            Some(("SECRET", j))
+        } else if let Some(j) = ipv6_at(&chars, i) {
+            let s: String = chars[i..j].iter().collect();
+            if s == "::" || s == "::1" {
+                None
+            } else {
+                Some(("IP6", j))
+            }
+        } else {
+            None
+        };
+        match hit {
+            Some((kind, j)) => {
+                let s: String = chars[i..j].iter().collect();
+                out.push_str(&ctx.tag(kind, &s));
+                i = j;
+            }
+            None => {
+                out.push(chars[i]);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+pub fn redact(input: &str) -> Redacted {
+    let mut ctx = Ctx { map: Vec::new() };
+    let mut lines = Vec::new();
+    for line in input.split('\n') {
+        lines.push(redact_line_keywords(line, &mut ctx));
+    }
+    let joined = lines.join("\n");
+    let text = redact_patterns(&joined, &mut ctx);
+    Redacted { text, map: ctx.map }
+}
+
+pub fn restore(text: &str, map: &[(String, String)]) -> String {
+    let mut out = text.to_string();
+    for (p, o) in map {
+        out = out.replace(p, o);
+    }
+    out
+}
+
+/// Pull commands out of ``` fences; falls back to the whole answer.
+pub fn extract_commands(answer: &str) -> String {
+    let mut blocks = Vec::new();
+    let mut inside = false;
+    let mut cur = Vec::new();
+    for line in answer.lines() {
+        if line.trim_start().starts_with("```") {
+            if inside {
+                blocks.push(cur.join("\n"));
+                cur.clear();
+            }
+            inside = !inside;
+            continue;
+        }
+        if inside {
+            cur.push(line);
+        }
+    }
+    if blocks.is_empty() {
+        answer.trim().to_string()
+    } else {
+        blocks.join("\n").trim().to_string()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Endpoint {
+    pub https: bool,
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+impl Endpoint {
+    pub fn is_local(&self) -> bool {
+        is_local_host(&self.host)
+    }
+}
+
+fn is_local_host(h: &str) -> bool {
+    let h = h.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    h == "localhost" || h == "::1" || h.starts_with("127.")
+}
+
+/// Parse an OpenAI-compatible base URL (e.g. `https://api.deepseek.com/v1`).
+/// Plain `http://` is only allowed for local models (Ollama / LM Studio).
+pub fn parse_endpoint(base: &str) -> Result<Endpoint, String> {
+    let base = base.trim();
+    let (https, rest) = if let Some(r) = base.strip_prefix("https://") {
+        (true, r)
+    } else if let Some(r) = base.strip_prefix("http://") {
+        (false, r)
+    } else {
+        return Err("接口地址需以 https:// 开头（本机模型可用 http://127.0.0.1）".into());
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    if hostport.is_empty() || hostport.contains('@') {
+        return Err("接口地址格式不正确".into());
+    }
+    let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
+        let end = stripped.find(']').ok_or("IPv6 地址格式不正确")?;
+        let h = &stripped[..end];
+        let p = stripped[end + 1..].strip_prefix(':');
+        (h.to_string(), p.map(|s| s.parse::<u16>()).transpose().map_err(|_| "端口无效")?)
+    } else if let Some((h, p)) = hostport.rsplit_once(':') {
+        (h.to_string(), Some(p.parse::<u16>().map_err(|_| "端口无效")?))
+    } else {
+        (hostport.to_string(), None)
+    };
+    if !https && !is_local_host(&host) {
+        return Err("为防止明文泄露，远程接口必须使用 https://；http:// 仅允许本机模型".into());
+    }
+    let mut path = path.trim_end_matches('/').to_string();
+    if !path.ends_with("/chat/completions") {
+        path.push_str("/chat/completions");
+    }
+    Ok(Endpoint {
+        https,
+        port: port.unwrap_or(if https { 443 } else { 80 }),
+        host,
+        path,
+    })
+}
+
+pub fn build_request_body(model: &str, mode: AiMode, redacted_user: &str) -> String {
+    json!({
+        "model": model,
+        "stream": false,
+        "temperature": 0.2,
+        "messages": [
+            {"role": "system", "content": system_prompt(mode)},
+            {"role": "user", "content": redacted_user},
+        ]
+    })
+    .to_string()
+}
+
+pub fn parse_response(status: u32, body: &str) -> Result<String, String> {
+    let v: Value = serde_json::from_str(body).map_err(|_| {
+        let snippet: String = body.chars().take(160).collect();
+        format!("HTTP {status}：返回内容无法解析 {snippet}")
+    })?;
+    if let Some(msg) = v.pointer("/error/message").and_then(|m| m.as_str()) {
+        return Err(format!("HTTP {status}：{msg}"));
+    }
+    if let Some(msg) = v.get("error").and_then(|m| m.as_str()) {
+        return Err(format!("HTTP {status}：{msg}"));
+    }
+    if let Some(c) = v.pointer("/choices/0/message/content").and_then(|m| m.as_str()) {
+        return Ok(c.trim().to_string());
+    }
+    if let Some(c) = v.pointer("/message/content").and_then(|m| m.as_str()) {
+        return Ok(c.trim().to_string());
+    }
+    Err(format!("HTTP {status}：返回中没有回答内容"))
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn from_hex(s: &str) -> Option<Vec<u8>> {
+    let s = s.trim();
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(s.get(i..i + 2)?, 16).ok())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_ipv4_but_keeps_masks_and_loopback() {
+        let r = redact("ping 192.168.1.1 mask 255.255.255.0 via 10.0.0.254, lo 127.0.0.1");
+        assert_eq!(r.text, "ping <IP_1> mask 255.255.255.0 via <IP_2>, lo 127.0.0.1");
+        assert_eq!(restore(&r.text, &r.map), "ping 192.168.1.1 mask 255.255.255.0 via 10.0.0.254, lo 127.0.0.1");
+    }
+
+    #[test]
+    fn same_value_reuses_placeholder() {
+        let r = redact("telnet 192.168.1.1 23\nping 192.168.1.1");
+        assert_eq!(r.text, "telnet <IP_1> 23\nping <IP_1>");
+        assert_eq!(r.count(), 1);
+    }
+
+    #[test]
+    fn ip_with_port_and_prefix() {
+        let r = redact("connect 192.168.15.1:23 route 172.16.0.0/16");
+        assert_eq!(r.text, "connect <IP_1>:23 route <IP_2>/16");
+    }
+
+    #[test]
+    fn version_numbers_are_not_ips() {
+        let r = redact("firmware V1.2.3.4.5 and 1.2.3");
+        assert_eq!(r.text, "firmware V1.2.3.4.5 and 1.2.3");
+    }
+
+    #[test]
+    fn redacts_macs_in_three_formats() {
+        let r = redact("a 00:1A:2b:3c:4D:5e b 00-11-22-33-44-55 c 001a.2b3c.4d5e d 4c1f-cc12-ab34");
+        assert_eq!(r.text, "a <MAC_1> b <MAC_2> c <MAC_3> d <MAC_4>");
+    }
+
+    #[test]
+    fn times_are_not_macs_or_ipv6() {
+        let r = redact("uptime 12:30:45 at 2026-12-28 21:50:00");
+        assert_eq!(r.text, "uptime 12:30:45 at 2026-12-28 21:50:00");
+    }
+
+    #[test]
+    fn redacts_ipv6() {
+        let r = redact("addr 2408:8207:abcd::1 and fe80::1ff:fe23:4567:890a/64 lo ::1");
+        assert_eq!(r.text, "addr <IP6_1> and <IP6_2>/64 lo ::1");
+    }
+
+    #[test]
+    fn redacts_gpon_sn() {
+        let r = redact("ont add 0 1 sn-auth HWTC1A2B3C4D omci");
+        assert!(r.text.contains("<SN_1>") || r.text.contains("<ID_1>"), "{}", r.text);
+        assert!(!r.text.contains("HWTC1A2B3C4D"));
+        let r2 = redact("found FHTT0011AABB online");
+        assert_eq!(r2.text, "found <SN_1> online");
+    }
+
+    #[test]
+    fn redacts_password_keyword_values() {
+        let r = redact("local-user admin password irreversible-cipher Admin@123\nsnmp-agent community read Public123");
+        assert!(!r.text.contains("Admin@123"), "{}", r.text);
+        assert!(!r.text.contains("Public123"), "{}", r.text);
+        assert!(!r.text.contains("admin password"), "{}", r.text);
+        assert!(r.text.contains("irreversible-cipher <SECRET_1>"), "{}", r.text);
+    }
+
+    #[test]
+    fn redacts_key_value_and_json_forms() {
+        let r = redact("pwd=abc123 user:root \"password\": \"s3cr3t\", token=xyz");
+        assert!(!r.text.contains("abc123"));
+        assert!(!r.text.contains("root"));
+        assert!(!r.text.contains("s3cr3t"));
+        assert!(!r.text.contains("xyz"));
+        let back = restore(&r.text, &r.map);
+        assert_eq!(back, "pwd=abc123 user:root \"password\": \"s3cr3t\", token=xyz");
+    }
+
+    #[test]
+    fn user_slash_pass_in_cred_context() {
+        let r = redact("port 26 root/hg2x0 and interface gpon 0/1 file var/tr.log");
+        assert_eq!(r.text, "port 26 <ID_1>/<SECRET_1> and interface gpon 0/1 file var/tr.log");
+        let r2 = redact("cd 2ONU/var2 now");
+        assert_eq!(r2.text, "cd 2ONU/var2 now");
+    }
+
+    #[test]
+    fn fault_diagnosis_lines() {
+        let r = redact("Telnet Level1 username: admin1\nTelnet Level1 password: Pa55w0rd!\n26 port username: root");
+        assert!(!r.text.contains("admin1") && !r.text.contains("Pa55w0rd!") && !r.text.contains(": root"), "{}", r.text);
+    }
+
+    #[test]
+    fn cisco_password_7() {
+        let r = redact("enable password 7 0822455D0A16");
+        assert!(r.text.contains("password 7 <SECRET_1>"), "{}", r.text);
+    }
+
+    #[test]
+    fn chinese_keywords() {
+        let r = redact("密码：Abc12345 账号: test01");
+        assert!(!r.text.contains("Abc12345"), "{}", r.text);
+        assert!(!r.text.contains("test01"), "{}", r.text);
+    }
+
+    #[test]
+    fn redacts_email_and_long_hex() {
+        let r = redact("mail ops@example.com hash 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b");
+        assert_eq!(r.text, "mail <EMAIL_1> hash <SECRET_1>");
+    }
+
+    #[test]
+    fn plain_commands_unchanged() {
+        let s = "display ont info 0 1 all\ncfg_cmd set InternetGatewayDevice.DeviceInfo.X_FH_MODULE_LOG.Enable 1\ncd /var; tar cvf var.tar.gz .";
+        assert_eq!(redact(s).text, s);
+    }
+
+    #[test]
+    fn blocks_private_keys_and_blobs() {
+        assert_eq!(check_input("-----BEGIN RSA PRIVATE KEY-----\nabc", 2000), Err(Blocked::PrivateKey));
+        let blob = "A".repeat(250);
+        assert_eq!(check_input(&blob, 2000), Err(Blocked::LongBlob));
+        assert_eq!(check_input("   ", 2000), Err(Blocked::Empty));
+        let long = "x ".repeat(1500);
+        assert!(matches!(check_input(&long, 2000), Err(Blocked::TooLong { .. })));
+        assert!(check_input("display version", 2000).is_ok());
+    }
+
+    #[test]
+    fn endpoint_policy() {
+        let e = parse_endpoint("https://api.deepseek.com/v1").unwrap();
+        assert_eq!((e.https, e.host.as_str(), e.port, e.path.as_str()), (true, "api.deepseek.com", 443, "/v1/chat/completions"));
+        let e = parse_endpoint("http://127.0.0.1:11434/v1/").unwrap();
+        assert_eq!((e.https, e.port, e.path.as_str()), (false, 11434, "/v1/chat/completions"));
+        assert!(e.is_local());
+        let e = parse_endpoint("https://x.com/v1/chat/completions").unwrap();
+        assert_eq!(e.path, "/v1/chat/completions");
+        assert!(parse_endpoint("http://api.openai.com/v1").is_err());
+        assert!(parse_endpoint("ftp://a").is_err());
+        assert!(parse_endpoint("https://user@evil.com/v1").is_err());
+    }
+
+    #[test]
+    fn response_parsing() {
+        let ok = r#"{"choices":[{"message":{"role":"assistant","content":" hi "}}]}"#;
+        assert_eq!(parse_response(200, ok).unwrap(), "hi");
+        let err = r#"{"error":{"message":"bad key"}}"#;
+        assert!(parse_response(401, err).unwrap_err().contains("bad key"));
+        assert!(parse_response(502, "<html>").is_err());
+    }
+
+    #[test]
+    fn request_body_has_system_rule() {
+        let b = build_request_body("m", AiMode::Search, "<IP_1>");
+        let v: Value = serde_json::from_str(&b).unwrap();
+        assert_eq!(v["model"], "m");
+        assert!(v["messages"][0]["content"].as_str().unwrap().contains("占位符"));
+        assert_eq!(v["messages"][1]["content"], "<IP_1>");
+    }
+
+    #[test]
+    fn extracts_fenced_commands() {
+        let a = "说明\n```bash\ndisplay ont optical-info 0 1\n```\n再看\n```\nquit\n```";
+        assert_eq!(extract_commands(a), "display ont optical-info 0 1\nquit");
+        assert_eq!(extract_commands("just text"), "just text");
+    }
+
+    #[test]
+    fn hex_round_trip() {
+        let b = vec![0u8, 1, 0xab, 0xff];
+        assert_eq!(from_hex(&to_hex(&b)).unwrap(), b);
+        assert!(from_hex("abc").is_none());
+    }
+}

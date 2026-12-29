@@ -2,6 +2,7 @@
 //! serves glyphs from the shared font cache. No font file is read into this
 //! process, and the window never creates an OpenGL or Direct3D device.
 
+mod ai_net;
 mod chrome;
 mod dialogs;
 mod keys;
@@ -57,6 +58,7 @@ const ID_CMD_TOGGLE: i32 = 1022;
 const ID_NOTES: i32 = 1023;
 const ID_TOOLS: i32 = 1024;
 const ID_TOOLS_MANAGE: i32 = 1025;
+const ID_AI: i32 = 1026;
 const ID_EXT_TOOL_BASE: i32 = 4200;
 const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
@@ -610,6 +612,7 @@ impl App {
             (ID_CREDS, "Creds"),
             (ID_NOTES, "Notes"),
             (ID_TOOLS, "Tools"),
+            (ID_AI, "AI"),
         ] {
             self.toolbar.push(mk_btn(id, label));
         }
@@ -1268,6 +1271,7 @@ impl App {
                 }
             }
             ID_TOOLS_MANAGE => Deferred::ToolsManage,
+            ID_AI => Deferred::Ai,
             ID_CMD_SEND => {
                 self.send_cmd_bar();
                 Deferred::None
@@ -2161,6 +2165,7 @@ impl App {
             "Creds",
             "Notes",
             "Tools",
+            "AI",
         ]
         .into_iter()
         .map(str::to_string)
@@ -3011,6 +3016,7 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     append_menu(tools, ID_CREDS, "Telnet Creds", labels);
     append_menu(tools, ID_NOTES, "Command Notes", labels);
     append_menu(tools, ID_TOOLS_MANAGE, "External Tools...", labels);
+    append_menu(tools, ID_AI, "AI Assistant", labels);
     append_menu(tools, ID_BTN_ADD, "New Quick Button", labels);
     append_popup(bar, file, "File", labels);
     append_popup(bar, session, "Session", labels);
@@ -3268,6 +3274,7 @@ enum Deferred {
     Creds,
     Notes,
     ToolsManage,
+    Ai,
     Log,
     AddSession,
     AddFolder,
@@ -3290,6 +3297,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::Creds => dialogs::creds(hwnd),
         Deferred::Notes => dialogs::notes(hwnd),
         Deferred::ToolsManage => dialogs::ext_tools(hwnd),
+        Deferred::Ai => dialogs::ai(hwnd),
         Deferred::Log => dialogs::session_log(hwnd),
         Deferred::AddSession => dialogs::session(hwnd, None, false),
         Deferred::AddFolder => dialogs::folder(hwnd, None),

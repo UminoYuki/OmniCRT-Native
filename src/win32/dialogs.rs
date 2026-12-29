@@ -5,6 +5,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT,
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
+use omnicrt_native::ai::AiMode;
 use omnicrt_native::creds::extract_telnet_creds;
 use omnicrt_native::data::{ExternalTool, FolderConfig, NoteEntry, QuickButton, SessionConfig};
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
@@ -87,6 +88,20 @@ const D_TOOLS_BROWSE: i32 = 55;
 const D_TOOLS_ARGS: i32 = 56;
 const D_TOOLS_LAUNCH: i32 = 57;
 const D_TOOLS_SAVE: i32 = 58;
+const D_AI_BASE: i32 = 60;
+const D_AI_MODEL: i32 = 61;
+const D_AI_KEY: i32 = 62;
+const D_AI_SAVE_CFG: i32 = 63;
+const D_AI_MODE: i32 = 64;
+const D_AI_INPUT: i32 = 65;
+const D_AI_PASTE: i32 = 66;
+const D_AI_CLEAR: i32 = 67;
+const D_AI_SEND: i32 = 68;
+const D_AI_OUTPUT: i32 = 69;
+const D_AI_COPY: i32 = 75;
+const D_AI_FILL: i32 = 76;
+const D_AI_NOTE: i32 = 77;
+const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
 const NOTES_FONT_MAX: i32 = 32;
 const NOTES_FONT_DEFAULT: i32 = 14;
@@ -96,6 +111,7 @@ static TFTP_HWND: AtomicIsize = AtomicIsize::new(0);
 static CREDS_HWND: AtomicIsize = AtomicIsize::new(0);
 static NOTES_HWND: AtomicIsize = AtomicIsize::new(0);
 static TOOLS_HWND: AtomicIsize = AtomicIsize::new(0);
+static AI_HWND: AtomicIsize = AtomicIsize::new(0);
 
 fn hwnd_alive(slot: &AtomicIsize) -> bool {
     let h = slot.load(Ordering::Relaxed) as HWND;
@@ -225,6 +241,21 @@ enum Kind {
         args: HWND,
         status: HWND,
         selected_id: Option<String>,
+    },
+    Ai {
+        ctrls: Vec<HWND>,
+        base: HWND,
+        model: HWND,
+        key: HWND,
+        mode: HWND,
+        input: HWND,
+        counter: HWND,
+        output: HWND,
+        status: HWND,
+        /// Placeholder map of the in-flight request; `Some` while busy.
+        pending: Option<Vec<(String, String)>>,
+        last_question: String,
+        last_answer: String,
     },
     Button {
         editing_id: Option<String>,
@@ -880,6 +911,15 @@ unsafe extern "system" fn dialog_proc(
         WM_SIZE => {
             if matches!(dlg.kind, Kind::Notes { .. }) {
                 layout_notes(dlg);
+            } else if matches!(dlg.kind, Kind::Ai { .. }) && wparam as u32 != SIZE_MINIMIZED {
+                layout_ai(dlg);
+            }
+            0
+        }
+        WM_APP_AI_DONE => {
+            if lparam != 0 {
+                let result = *Box::from_raw(lparam as *mut AiResult);
+                ai_on_done(dlg, result);
             }
             0
         }
@@ -916,6 +956,10 @@ unsafe extern "system" fn dialog_proc(
                 if TOOLS_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     TOOLS_HWND.store(0, Ordering::Relaxed);
                     refresh_toolbar_btn(dlg.owner, ID_TOOLS);
+                }
+                if AI_HWND.load(Ordering::Relaxed) == hwnd as isize {
+                    AI_HWND.store(0, Ordering::Relaxed);
+                    refresh_toolbar_btn(dlg.owner, ID_AI);
                 }
                 if NOTES_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     NOTES_HWND.store(0, Ordering::Relaxed);
@@ -1063,6 +1107,33 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
     }
     if id == D_NOTES_LIST && code == LBN_SELCHANGE {
         load_selected_note(dlg);
+        return;
+    }
+    if id == D_AI_INPUT && code == EN_CHANGE {
+        ai_update_counter(dlg);
+        return;
+    }
+    if matches!(dlg.kind, Kind::Ai { .. }) && (code == BN_CLICKED as u32 || code == 0) {
+        match id {
+            D_AI_SAVE_CFG => ai_save_config(dlg),
+            D_AI_SEND => ai_send(dlg),
+            D_AI_PASTE => {
+                if let (Kind::Ai { input, .. }, Some(clip)) = (&dlg.kind, clipboard_get()) {
+                    set_text(*input, &crlf(&clip));
+                }
+                ai_update_counter(dlg);
+            }
+            D_AI_CLEAR => {
+                if let Kind::Ai { input, .. } = &dlg.kind {
+                    set_text(*input, "");
+                }
+                ai_update_counter(dlg);
+            }
+            D_AI_COPY => ai_copy(dlg),
+            D_AI_FILL => ai_fill_cmd_bar(dlg),
+            D_AI_NOTE => ai_save_note(dlg),
+            _ => {}
+        }
         return;
     }
     if id == D_TOOLS_LIST && code == LBN_SELCHANGE {
@@ -1428,7 +1499,7 @@ fn commit(dlg: &mut Dialog, id: i32) {
             }
             dlg.done = true;
         }
-        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } | Kind::ExtTools { .. } => dlg.done = true,
+        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } | Kind::ExtTools { .. } | Kind::Ai { .. } => dlg.done = true,
     }
 }
 
@@ -4484,7 +4555,7 @@ fn is_checkbox_id(id: i32) -> bool {
 fn is_primary_id(id: i32) -> bool {
     matches!(
         id,
-        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE | D_TOOLS_SAVE
+        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE | D_TOOLS_SAVE | D_AI_SEND
     )
 }
 
@@ -4532,7 +4603,8 @@ fn enter_commits(dlg: &Dialog) -> bool {
         | Kind::SessionLog { .. }
         | Kind::Creds { .. }
         | Kind::Notes { .. }
-        | Kind::ExtTools { .. } => false,
+        | Kind::ExtTools { .. }
+        | Kind::Ai { .. } => false,
         _ => true,
     })
     .unwrap_or(false)
@@ -4548,7 +4620,655 @@ fn commit_default(dlg: &mut Dialog) {
         | Kind::SessionLog { .. }
         | Kind::Creds { .. }
         | Kind::Notes { .. }
-        | Kind::ExtTools { .. } => return,
+        | Kind::ExtTools { .. }
+        | Kind::Ai { .. } => return,
     };
     commit(dlg, id);
+}
+
+// ───────────────────────── AI assistant window ─────────────────────────
+
+const AI_DEFAULT_TIP: &str = "仅发送下方输入框内容 · 发送前本地脱敏并预览 · 回答只复制/填入命令框，绝不直接下发";
+
+pub fn is_ai_open() -> bool {
+    hwnd_alive(&AI_HWND)
+}
+
+fn ai_cfg_str(owner: HWND, key: &str) -> String {
+    with_app(owner)
+        .and_then(|a| a.config.extra.get(key).and_then(|v| v.as_str()).map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn ai_max_chars(owner: HWND) -> usize {
+    with_app(owner)
+        .and_then(|a| a.config.extra.get("aiMaxChars").and_then(|v| v.as_u64()))
+        .map(|v| omnicrt_native::ai::clamp_max_chars(v as usize))
+        .unwrap_or(omnicrt_native::ai::DEFAULT_MAX_CHARS)
+}
+
+fn ai_has_saved_key(owner: HWND) -> bool {
+    !ai_cfg_str(owner, "aiKeyEnc").is_empty()
+}
+
+fn ai_saved_key(owner: HWND) -> String {
+    let hex = ai_cfg_str(owner, "aiKeyEnc");
+    omnicrt_native::ai::from_hex(&hex)
+        .and_then(|c| super::ai_net::unprotect(&c))
+        .and_then(|p| String::from_utf8(p).ok())
+        .unwrap_or_default()
+}
+
+fn crlf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+pub fn ai(owner: HWND) {
+    unsafe {
+        let existing = AI_HWND.load(Ordering::Relaxed) as HWND;
+        if !existing.is_null() && IsWindow(existing) != 0 {
+            ShowWindow(existing, SW_RESTORE);
+            ShowWindow(existing, SW_SHOW);
+            SetForegroundWindow(existing);
+            return;
+        }
+        let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
+        DLG_DPI.store(dpi, Ordering::Relaxed);
+        let width = dp(dpi, 660);
+        let height = dp(dpi, 640);
+        let title = wide_z("AI 助手 / AI Assistant（本地脱敏）");
+        let mut or: RECT = zeroed();
+        GetWindowRect(owner, &mut or);
+        let x = or.left + ((or.right - or.left) - width) / 2;
+        let y = or.top + ((or.bottom - or.top) - height) / 2;
+        let hwnd = CreateWindowExW(
+            0,
+            w!("OmniCRTDialog"),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
+            x.max(40),
+            y.max(40),
+            width,
+            height,
+            owner,
+            null_mut(),
+            inst(),
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let mut boxed = Box::new(Dialog {
+            hwnd,
+            owner,
+            done: false,
+            modeless: true,
+            bg_brush: null_mut(),
+            field_brush: null_mut(),
+            button_brush: null_mut(),
+            checks: Vec::new(),
+            kind: Kind::Ai {
+                ctrls: Vec::new(),
+                base: null_mut(),
+                model: null_mut(),
+                key: null_mut(),
+                mode: null_mut(),
+                input: null_mut(),
+                counter: null_mut(),
+                output: null_mut(),
+                status: null_mut(),
+                pending: None,
+                last_question: String::new(),
+                last_answer: String::new(),
+            },
+        });
+        build_ai(hwnd, &mut boxed);
+        prepare_dialog(&mut boxed);
+        if let Some(colors) = dialog_palette(&boxed) {
+            if let Kind::Ai { mode, input, output, .. } = &boxed.kind {
+                let combo_theme = wide_z(if colors.dark { "DarkMode_CFD" } else { "Explorer" });
+                let scroll_theme = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
+                let _ = SetWindowTheme(*mode, combo_theme.as_ptr(), null());
+                let _ = SetWindowTheme(*input, scroll_theme.as_ptr(), null());
+                let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
+            }
+        }
+        let raw = Box::into_raw(boxed);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        AI_HWND.store(hwnd as isize, Ordering::Relaxed);
+        refresh_toolbar_btn(owner, ID_AI);
+        layout_ai(&*raw);
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        if let Kind::Ai { input, .. } = &(*raw).kind {
+            SetFocus(*input);
+        }
+    }
+}
+
+unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog) {
+    let owner = dlg.owner;
+    let st = |text: &str| child(hwnd, inst(), w!("STATIC"), text, WS_CHILD | WS_VISIBLE, 0);
+    let ed = |id: i32, extra: u32| {
+        child(
+            hwnd,
+            inst(),
+            w!("EDIT"),
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | extra,
+            id,
+        )
+    };
+    let lbl_base = st("接口");
+    let base = ed(D_AI_BASE, ES_AUTOHSCROLL as u32);
+    set_cue_banner(base, "https://api.deepseek.com/v1  或本机 http://127.0.0.1:11434/v1");
+    set_text(base, &ai_cfg_str(owner, "aiBaseUrl"));
+
+    let lbl_model = st("模型");
+    let model = ed(D_AI_MODEL, ES_AUTOHSCROLL as u32);
+    set_cue_banner(model, "deepseek-chat / qwen2.5:7b");
+    set_text(model, &ai_cfg_str(owner, "aiModel"));
+    let lbl_key = st("Key");
+    let key = ed(D_AI_KEY, ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32);
+    set_cue_banner(
+        key,
+        if ai_has_saved_key(owner) {
+            "已加密保存（留空则沿用）"
+        } else {
+            "API Key（DPAPI 加密保存，本机模型可留空）"
+        },
+    );
+    place_button(hwnd, D_AI_SAVE_CFG, "保存配置", 0, 0, 84);
+
+    let lbl_mode = st("模式");
+    let mode = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | combo_style(),
+        D_AI_MODE,
+    );
+    for m in [AiMode::Search, AiMode::Parse, AiMode::Ask] {
+        combo_add(mode, m.label());
+    }
+    SendMessageW(mode, CB_SETCURSEL, 0, 0);
+    let tip = st(AI_DEFAULT_TIP);
+
+    let input = ed(
+        D_AI_INPUT,
+        ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32 | WS_VSCROLL,
+    );
+    set_cue_banner(input, "例如：华为 OLT 查看 0/1 口下 ONT 的光功率；或粘贴一段报错让 AI 解析");
+    SendMessageW(input, EM_SETLIMITTEXT, omnicrt_native::ai::MAX_CHARS_LIMIT * 2, 0);
+    let counter = st("");
+    place_button(hwnd, D_AI_PASTE, "粘贴", 0, 0, 60);
+    place_button(hwnd, D_AI_CLEAR, "清空", 0, 0, 60);
+    place_button(hwnd, D_AI_SEND, "预览并发送", 0, 0, 110);
+
+    let lbl_out = st("AI 回答（占位符已在本地还原）");
+    let output = ed(
+        D_AI_OUTPUT,
+        ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_READONLY as u32 | WS_VSCROLL,
+    );
+    let status = st("");
+    place_button(hwnd, D_AI_NOTE, "存为笔记", 0, 0, 84);
+    place_button(hwnd, D_AI_FILL, "填入命令框", 0, 0, 96);
+    place_button(hwnd, D_AI_COPY, "复制", 0, 0, 64);
+
+    apply_font(owner, hwnd);
+    dlg.kind = Kind::Ai {
+        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out],
+        base,
+        model,
+        key,
+        mode,
+        input,
+        counter,
+        output,
+        status,
+        pending: None,
+        last_question: String::new(),
+        last_answer: String::new(),
+    };
+    ai_update_counter(dlg);
+}
+
+unsafe fn layout_ai(dlg: &Dialog) {
+    let Kind::Ai {
+        ctrls,
+        base,
+        model,
+        key,
+        mode,
+        input,
+        counter,
+        output,
+        status,
+        ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    if ctrls.len() < 6 {
+        return;
+    }
+    let hwnd = dlg.hwnd;
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let cw = (rc.right - rc.left).max(d(520));
+    let ch = (rc.bottom - rc.top).max(d(460));
+    let pad = d(12);
+    let gap = d(8);
+    let lbl_w = d(40);
+    let row_h = d(24);
+    let btn_h = d(28);
+    let inner_w = cw - pad * 2;
+    let mv = |h: HWND, x: i32, y: i32, w: i32, hh: i32| {
+        MoveWindow(h, x, y, w.max(d(20)), hh, 1);
+    };
+    let btn = |id: i32, x: i32, y: i32, w: i32| {
+        MoveWindow(GetDlgItem(hwnd, id), x, y, w, btn_h, 1);
+    };
+
+    let y1 = pad;
+    mv(ctrls[0], pad, y1 + d(4), lbl_w, d(20));
+    mv(*base, pad + lbl_w + gap, y1, inner_w - lbl_w - gap, row_h);
+
+    let y2 = y1 + row_h + gap;
+    let save_w = d(84);
+    let model_w = d(170);
+    mv(ctrls[1], pad, y2 + d(4), lbl_w, d(20));
+    mv(*model, pad + lbl_w + gap, y2, model_w, row_h);
+    let kx = pad + lbl_w + gap + model_w + gap;
+    mv(ctrls[2], kx, y2 + d(4), d(28), d(20));
+    let key_x = kx + d(28) + gap;
+    mv(*key, key_x, y2, pad + inner_w - save_w - gap - key_x, row_h);
+    btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y2 - d(2), save_w);
+
+    let y3 = y2 + row_h + gap;
+    let mode_w = d(120);
+    mv(ctrls[3], pad, y3 + d(4), lbl_w, d(20));
+    mv(*mode, pad + lbl_w + gap, y3, mode_w, d(200));
+    let tip_x = pad + lbl_w + gap + mode_w + gap;
+    mv(ctrls[4], tip_x, y3 + d(4), pad + inner_w - tip_x, d(20));
+
+    let y4 = y3 + row_h + gap + d(2);
+    let bottom_y = ch - pad - btn_h;
+    let avail = bottom_y - gap - y4;
+    // input | send row | output label | output
+    let send_row = btn_h + gap;
+    let out_lbl = d(20) + d(4);
+    let flex = (avail - send_row - out_lbl - gap).max(d(160));
+    let input_h = (flex * 35 / 100).max(d(70));
+    let output_h = (flex - input_h).max(d(80));
+    mv(*input, pad, y4, inner_w, input_h);
+    let y5 = y4 + input_h + gap;
+    let send_w = d(110);
+    let small = d(60);
+    btn(D_AI_SEND, pad + inner_w - send_w, y5, send_w);
+    btn(D_AI_CLEAR, pad + inner_w - send_w - gap - small, y5, small);
+    btn(D_AI_PASTE, pad + inner_w - send_w - gap * 2 - small * 2, y5, small);
+    mv(*counter, pad, y5 + d(5), inner_w - send_w - small * 2 - gap * 4, d(20));
+    let y6 = y5 + btn_h + gap;
+    mv(ctrls[5], pad, y6, inner_w, d(20));
+    let y7 = y6 + out_lbl;
+    mv(*output, pad, y7, inner_w, output_h.max(bottom_y - gap - y7));
+
+    let copy_w = d(64);
+    let fill_w = d(96);
+    let note_w = d(84);
+    btn(D_AI_COPY, pad + inner_w - copy_w, bottom_y, copy_w);
+    btn(D_AI_FILL, pad + inner_w - copy_w - gap - fill_w, bottom_y, fill_w);
+    btn(D_AI_NOTE, pad + inner_w - copy_w - fill_w - note_w - gap * 2, bottom_y, note_w);
+    mv(
+        *status,
+        pad,
+        bottom_y + d(5),
+        inner_w - copy_w - fill_w - note_w - gap * 4,
+        d(20),
+    );
+    InvalidateRect(hwnd, null(), 1);
+}
+
+fn ai_update_counter(dlg: &Dialog) {
+    let Kind::Ai { input, counter, .. } = &dlg.kind else {
+        return;
+    };
+    let max = ai_max_chars(dlg.owner);
+    let n = get_text(*input).trim().chars().count();
+    let warn = if n > max { "（超出上限，无法发送）" } else { "" };
+    set_text(*counter, &format!("{n} / {max} 字{warn}"));
+}
+
+fn ai_set_status(dlg: &Dialog, text: &str) {
+    if let Kind::Ai { status, .. } = &dlg.kind {
+        set_text(*status, text);
+    }
+}
+
+fn ai_save_config(dlg: &mut Dialog) {
+    let Kind::Ai { base, model, key, .. } = &dlg.kind else {
+        return;
+    };
+    let (base_s, model_s, key_s) = (get_text(*base).trim().to_string(), get_text(*model).trim().to_string(), get_text(*key));
+    let key_h = *key;
+    if !base_s.is_empty() {
+        if let Err(e) = omnicrt_native::ai::parse_endpoint(&base_s) {
+            ai_set_status(dlg, &e);
+            return;
+        }
+    }
+    let mut key_saved = false;
+    if let Some(app) = with_app(dlg.owner) {
+        app.config.extra.insert("aiBaseUrl".into(), base_s.into());
+        app.config.extra.insert("aiModel".into(), model_s.into());
+        let k = key_s.trim();
+        if !k.is_empty() {
+            match super::ai_net::protect(k.as_bytes()) {
+                Some(c) => {
+                    app.config
+                        .extra
+                        .insert("aiKeyEnc".into(), omnicrt_native::ai::to_hex(&c).into());
+                    key_saved = true;
+                }
+                None => {
+                    ai_set_status(dlg, "Key 加密失败，未保存");
+                    return;
+                }
+            }
+        }
+        let _ = app.config.save(&app.config_path);
+    }
+    if key_saved {
+        set_text(key_h, "");
+        unsafe { set_cue_banner(key_h, "已加密保存（留空则沿用）") };
+    }
+    ai_set_status(
+        dlg,
+        if key_saved {
+            "配置已保存，Key 已用 Windows DPAPI 加密（仅本机本账户可解密）"
+        } else {
+            "配置已保存"
+        },
+    );
+}
+
+struct AiJob {
+    endpoint: omnicrt_native::ai::Endpoint,
+    key: String,
+    body: String,
+    audit_path: std::path::PathBuf,
+    audit_head: String,
+}
+
+struct AiResult {
+    outcome: Result<String, String>,
+}
+
+fn ai_send(dlg: &mut Dialog) {
+    let (base_s, model_s, key_typed, mode_idx, input_s, busy) = match &dlg.kind {
+        Kind::Ai { base, model, key, mode, input, pending, .. } => (
+            get_text(*base).trim().to_string(),
+            get_text(*model).trim().to_string(),
+            get_text(*key).trim().to_string(),
+            combo_index(*mode),
+            get_text(*input),
+            pending.is_some(),
+        ),
+        _ => return,
+    };
+    if busy {
+        ai_set_status(dlg, "上一条请求还在进行中");
+        return;
+    }
+    let endpoint = match omnicrt_native::ai::parse_endpoint(&base_s) {
+        Ok(e) => e,
+        Err(e) => {
+            ai_set_status(dlg, if base_s.is_empty() { "请先填写接口地址" } else { &e });
+            return;
+        }
+    };
+    if model_s.is_empty() {
+        ai_set_status(dlg, "请先填写模型名称");
+        return;
+    }
+    let key = if key_typed.is_empty() { ai_saved_key(dlg.owner) } else { key_typed };
+    if key.is_empty() && !endpoint.is_local() {
+        ai_set_status(dlg, "远程接口需要 API Key，填好后点「保存配置」");
+        return;
+    }
+    let max = ai_max_chars(dlg.owner);
+    let mode = AiMode::from_index(mode_idx);
+    let red = match omnicrt_native::ai::prepare(&input_s, max) {
+        Ok(r) => r,
+        Err(b) => {
+            let msg = b.message();
+            ai_set_status(dlg, &msg);
+            let body = wide_z(&format!("{msg}\n\n本次内容不会发送到任何地方。"));
+            let title = wide_z("AI 助手 · 已拦截");
+            unsafe { MessageBoxW(dlg.hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
+            return;
+        }
+    };
+    let mut kinds: Vec<&str> = Vec::new();
+    for (p, _) in &red.map {
+        let k = p.trim_start_matches('<').split('_').next().unwrap_or("");
+        let label = match k {
+            "IP" | "IP6" => "IP",
+            "MAC" => "MAC",
+            "SN" => "SN",
+            "EMAIL" => "邮箱",
+            "ID" => "账号/标识",
+            _ => "密码/密钥",
+        };
+        if !kinds.contains(&label) {
+            kinds.push(label);
+        }
+    }
+    let red_summary = if red.count() == 0 {
+        "未发现敏感字段".to_string()
+    } else {
+        format!("已脱敏 {} 处（{}）", red.count(), kinds.join("、"))
+    };
+    let where_ = format!(
+        "{}://{}{}{}",
+        if endpoint.https { "https" } else { "http" },
+        endpoint.host,
+        if (endpoint.https && endpoint.port == 443) || (!endpoint.https && endpoint.port == 80) {
+            String::new()
+        } else {
+            format!(":{}", endpoint.port)
+        },
+        endpoint.path
+    );
+    let preview = format!(
+        "将发送到：{where_}{}\n模型：{model_s}　模式：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
+        if endpoint.is_local() { "（本机模型，不出网）" } else { "" },
+        mode.label(),
+        red.text
+    );
+    let body_w = wide_z(&preview);
+    let title_w = wide_z("AI 助手 · 发送前预览");
+    let yes = unsafe { MessageBoxW(dlg.hwnd, body_w.as_ptr(), title_w.as_ptr(), MB_YESNO | MB_ICONQUESTION) } == IDYES;
+    if !yes {
+        ai_set_status(dlg, "已取消，未发送任何内容");
+        return;
+    }
+    let audit_path = with_app(dlg.owner)
+        .map(|a| a.store.data_dir.join("ai-audit.log"))
+        .unwrap_or_else(|| std::path::PathBuf::from("ai-audit.log"));
+    let job = AiJob {
+        body: omnicrt_native::ai::build_request_body(&model_s, mode, &red.text),
+        audit_head: format!(
+            "[{}] {where_} model={model_s} mode={} redactions={}\n>>> {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            mode.label(),
+            red.count(),
+            red.text.replace('\n', "\n    ")
+        ),
+        endpoint,
+        key,
+        audit_path,
+    };
+    if let Kind::Ai { pending, last_question, output, .. } = &mut dlg.kind {
+        *pending = Some(red.map.clone());
+        *last_question = input_s.trim().to_string();
+        set_text(*output, "");
+    }
+    unsafe { EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 0) };
+    ai_set_status(dlg, &format!("正在请求 {} …", job.endpoint.host));
+    let target = dlg.hwnd as isize;
+    std::thread::spawn(move || {
+        let outcome = super::ai_net::post_json(&job.endpoint, &job.key, &job.body)
+            .and_then(|(status, body)| omnicrt_native::ai::parse_response(status, &body));
+        ai_write_audit(&job.audit_path, &job.audit_head, &outcome);
+        drop(job);
+        let boxed = Box::into_raw(Box::new(AiResult { outcome }));
+        unsafe {
+            let hwnd = target as HWND;
+            if IsWindow(hwnd) == 0 || PostMessageW(hwnd, WM_APP_AI_DONE, 0, boxed as isize) == 0 {
+                drop(Box::from_raw(boxed));
+            }
+        }
+    });
+}
+
+fn ai_write_audit(path: &std::path::Path, head: &str, outcome: &Result<String, String>) {
+    use std::io::Write;
+    if let Ok(meta) = std::fs::metadata(path) {
+        if meta.len() > 1024 * 1024 {
+            let _ = std::fs::rename(path, path.with_extension("log.old"));
+        }
+    }
+    let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) else {
+        return;
+    };
+    let tail = match outcome {
+        // Raw answer still carries placeholders, so no real values hit the disk.
+        Ok(a) => {
+            let short: String = a.chars().take(4000).collect();
+            format!("<<< {}\n\n", short.replace('\n', "\n    "))
+        }
+        Err(e) => format!("!!! {e}\n\n"),
+    };
+    let _ = f.write_all(head.as_bytes());
+    let _ = f.write_all(tail.as_bytes());
+}
+
+fn ai_on_done(dlg: &mut Dialog, result: AiResult) {
+    unsafe { EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 1) };
+    let Kind::Ai { pending, output, last_answer, .. } = &mut dlg.kind else {
+        return;
+    };
+    let map = pending.take().unwrap_or_default();
+    match result.outcome {
+        Ok(answer) => {
+            let restored = omnicrt_native::ai::restore(&answer, &map);
+            set_text(*output, &crlf(&restored));
+            *last_answer = restored;
+            let n = map.len();
+            ai_set_status(
+                dlg,
+                &if n == 0 {
+                    "完成".to_string()
+                } else {
+                    format!("完成 · 已在本地还原 {n} 处占位符")
+                },
+            );
+        }
+        Err(e) => {
+            set_text(*output, &crlf(&format!("请求失败：{e}")));
+            last_answer.clear();
+            ai_set_status(dlg, "请求失败，详情见回答框");
+        }
+    }
+}
+
+fn ai_selected_or_all(edit_h: HWND) -> String {
+    let full = get_text(edit_h);
+    let mut start: u32 = 0;
+    let mut end: u32 = 0;
+    unsafe {
+        SendMessageW(
+            edit_h,
+            EM_GETSEL,
+            (&mut start as *mut u32) as usize,
+            (&mut end as *mut u32) as isize,
+        );
+    }
+    if end > start {
+        let u: Vec<u16> = full.encode_utf16().collect();
+        let s = (start as usize).min(u.len());
+        let e = (end as usize).min(u.len());
+        if e > s {
+            return String::from_utf16_lossy(&u[s..e]);
+        }
+    }
+    full
+}
+
+fn ai_copy(dlg: &Dialog) {
+    let Kind::Ai { output, .. } = &dlg.kind else {
+        return;
+    };
+    let text = ai_selected_or_all(*output);
+    if text.trim().is_empty() {
+        ai_set_status(dlg, "还没有回答可复制");
+        return;
+    }
+    clipboard_set(dlg.hwnd, &text);
+    ai_set_status(dlg, "已复制到剪贴板");
+}
+
+fn ai_fill_cmd_bar(dlg: &Dialog) {
+    let Kind::Ai { last_answer, .. } = &dlg.kind else {
+        return;
+    };
+    if last_answer.trim().is_empty() {
+        ai_set_status(dlg, "还没有回答可填入");
+        return;
+    }
+    let cmds = omnicrt_native::ai::extract_commands(last_answer);
+    if let Some(app) = with_app(dlg.owner) {
+        set_text(app.cmd_edit, &crlf(&cmds));
+        if !app.cmd_bar_visible {
+            app.cmd_bar_visible = true;
+            app.layout();
+            app.sync_term_grid(false);
+        }
+    }
+    ai_set_status(dlg, "已填入底部命令框（未发送，核对后自己点 Send）");
+}
+
+fn ai_save_note(dlg: &Dialog) {
+    let Kind::Ai { last_answer, last_question, .. } = &dlg.kind else {
+        return;
+    };
+    if last_answer.trim().is_empty() {
+        ai_set_status(dlg, "还没有回答可保存");
+        return;
+    }
+    let first: String = last_question.lines().next().unwrap_or("").chars().take(30).collect();
+    let title = if first.is_empty() { "AI 回答".to_string() } else { format!("AI：{first}") };
+    let mut note = NoteEntry::new("AI", title, last_answer.clone());
+    note.tags = vec!["AI".into()];
+    note.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    let saved = with_app(dlg.owner)
+        .map(|app| {
+            app.store.notes.push(note);
+            app.store.save_notes().is_ok()
+        })
+        .unwrap_or(false);
+    let nh = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+    if !nh.is_null() && unsafe { IsWindow(nh) } != 0 {
+        let p = unsafe { GetWindowLongPtrW(nh, GWLP_USERDATA) } as *mut Dialog;
+        if !p.is_null() {
+            unsafe {
+                populate_note_categories(&*p, None);
+                refresh_notes_list(&mut *p, false);
+            }
+        }
+    }
+    ai_set_status(dlg, if saved { "已存入命令笔记（分类 AI）" } else { "保存笔记失败" });
 }

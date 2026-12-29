@@ -81,6 +81,7 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
         ID_CREDS => dialogs::is_creds_open(),
         ID_NOTES => dialogs::is_notes_open(),
         ID_TOOLS => dialogs::is_tools_open(),
+        ID_AI => dialogs::is_ai_open(),
         _ => false,
     };
     let selected = (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id)
