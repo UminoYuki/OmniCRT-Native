@@ -101,6 +101,7 @@ const D_AI_OUTPUT: i32 = 69;
 const D_AI_COPY: i32 = 75;
 const D_AI_FILL: i32 = 76;
 const D_AI_NOTE: i32 = 77;
+const D_AI_DOCK: i32 = 78;
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
 const NOTES_FONT_MAX: i32 = 32;
@@ -139,10 +140,11 @@ pub fn is_notes_hwnd_or_child(hwnd: HWND) -> bool {
         return false;
     }
     let nh = NOTES_HWND.load(Ordering::Relaxed) as HWND;
-    if nh.is_null() {
-        return false;
+    if !nh.is_null() && (hwnd == nh || unsafe { IsChild(nh, hwnd) != 0 }) {
+        return true;
     }
-    hwnd == nh || unsafe { IsChild(nh, hwnd) != 0 }
+    let ah = AI_HWND.load(Ordering::Relaxed) as HWND;
+    !ah.is_null() && (hwnd == ah || unsafe { IsChild(ah, hwnd) != 0 })
 }
 
 fn refresh_toolbar_btn(owner: HWND, id: i32) {
@@ -256,6 +258,7 @@ enum Kind {
         pending: Option<Vec<(String, String)>>,
         last_question: String,
         last_answer: String,
+        docked: bool,
     },
     Button {
         editing_id: Option<String>,
@@ -456,6 +459,9 @@ struct NotesSnapshot {
 }
 
 fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
+    if docked {
+        float_ai_if_docked(owner);
+    }
     unsafe {
         let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
         DLG_DPI.store(dpi, Ordering::Relaxed);
@@ -959,6 +965,12 @@ unsafe extern "system" fn dialog_proc(
                 }
                 if AI_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     AI_HWND.store(0, Ordering::Relaxed);
+                    if let Some(app) = with_app(dlg.owner) {
+                        if app.ai_docked {
+                            app.ai_docked = false;
+                            app.layout();
+                        }
+                    }
                     refresh_toolbar_btn(dlg.owner, ID_AI);
                 }
                 if NOTES_HWND.load(Ordering::Relaxed) == hwnd as isize {
@@ -1033,6 +1045,18 @@ unsafe extern "system" fn dialog_proc(
             let id = (wparam & 0xffff) as i32;
             let code = ((wparam >> 16) & 0xffff) as u32;
             let ctrl = lparam as HWND;
+            if id == D_AI_DOCK {
+                if let Some((owner, want_docked, snap)) = ai_snapshot(dlg) {
+                    AI_HWND.store(0, Ordering::Relaxed);
+                    DestroyWindow(hwnd);
+                    if let Some(app) = with_app(owner) {
+                        app.config.extra.insert("aiDocked".into(), want_docked.into());
+                        let _ = app.config.save(&app.config_path);
+                    }
+                    open_ai_window(owner, want_docked, Some(snap));
+                }
+                return 0;
+            }
             if id == D_NOTES_DOCK {
                 let state = match &dlg.kind {
                     Kind::Notes {
@@ -4667,34 +4691,144 @@ pub fn ai(owner: HWND) {
     unsafe {
         let existing = AI_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
+            let is_docked = with_app(owner).map(|a| a.ai_docked).unwrap_or(false);
+            if is_docked {
+                DestroyWindow(existing);
+                return;
+            }
             ShowWindow(existing, SW_RESTORE);
             ShowWindow(existing, SW_SHOW);
             SetForegroundWindow(existing);
             return;
         }
+    }
+    let docked = with_app(owner)
+        .and_then(|a| a.config.extra.get("aiDocked").and_then(|v| v.as_bool()))
+        .unwrap_or(false);
+    open_ai_window(owner, docked, None);
+}
+
+struct AiSnapshot {
+    base: String,
+    model: String,
+    key: String,
+    mode: usize,
+    input: String,
+    output: String,
+    last_question: String,
+    last_answer: String,
+}
+
+fn ai_snapshot(dlg: &Dialog) -> Option<(HWND, bool, AiSnapshot)> {
+    let Kind::Ai {
+        base,
+        model,
+        key,
+        mode,
+        input,
+        output,
+        pending,
+        last_question,
+        last_answer,
+        docked,
+        ..
+    } = &dlg.kind
+    else {
+        return None;
+    };
+    if pending.is_some() {
+        ai_set_status(dlg, "请求进行中，回答回来后再切换停靠");
+        return None;
+    }
+    Some((
+        dlg.owner,
+        !*docked,
+        AiSnapshot {
+            base: get_text(*base),
+            model: get_text(*model),
+            key: get_text(*key),
+            mode: combo_index(*mode),
+            input: get_text(*input),
+            output: get_text(*output),
+            last_question: last_question.clone(),
+            last_answer: last_answer.clone(),
+        },
+    ))
+}
+
+/// Float the AI panel if it currently occupies the right dock.
+fn float_ai_if_docked(owner: HWND) {
+    let docked = with_app(owner).map(|a| a.ai_docked).unwrap_or(false);
+    let h = AI_HWND.load(Ordering::Relaxed) as HWND;
+    if docked && !h.is_null() && unsafe { IsWindow(h) } != 0 {
+        unsafe { SendMessageW(h, WM_COMMAND, D_AI_DOCK as usize, 0) };
+    }
+}
+
+/// Float the Notes panel if it currently occupies the right dock.
+fn float_notes_if_docked(owner: HWND) {
+    let docked = with_app(owner).map(|a| a.notes_docked).unwrap_or(false);
+    let h = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+    if docked && !h.is_null() && unsafe { IsWindow(h) } != 0 {
+        unsafe { SendMessageW(h, WM_COMMAND, D_NOTES_DOCK as usize, 0) };
+    }
+}
+
+pub fn sync_docked_ai(x: i32, y: i32, w: i32, h: i32) {
+    unsafe {
+        let hwnd = AI_HWND.load(Ordering::Relaxed) as HWND;
+        if hwnd.is_null() || IsWindow(hwnd) == 0 {
+            return;
+        }
+        MoveWindow(hwnd, x, y, w, h, 1);
+    }
+}
+
+fn open_ai_window(owner: HWND, docked: bool, snap: Option<AiSnapshot>) {
+    if docked {
+        float_notes_if_docked(owner);
+    }
+    unsafe {
         let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
         DLG_DPI.store(dpi, Ordering::Relaxed);
-        let width = dp(dpi, 660);
-        let height = dp(dpi, 640);
-        let title = wide_z("AI 助手 / AI Assistant（本地脱敏）");
-        let mut or: RECT = zeroed();
-        GetWindowRect(owner, &mut or);
-        let x = or.left + ((or.right - or.left) - width) / 2;
-        let y = or.top + ((or.bottom - or.top) - height) / 2;
-        let hwnd = CreateWindowExW(
-            0,
-            w!("OmniCRTDialog"),
-            title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
-            x.max(40),
-            y.max(40),
-            width,
-            height,
-            owner,
-            null_mut(),
-            inst(),
-            null(),
-        );
+        let hwnd = if docked {
+            CreateWindowExW(
+                0,
+                w!("OmniCRTDialog"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
+                0,
+                0,
+                dp(dpi, 340),
+                dp(dpi, 480),
+                owner,
+                null_mut(),
+                inst(),
+                null(),
+            )
+        } else {
+            let width = dp(dpi, 660);
+            let height = dp(dpi, 640);
+            let title = wide_z("AI 助手 / AI Assistant（本地脱敏）");
+            let mut or: RECT = zeroed();
+            GetWindowRect(owner, &mut or);
+            let x = or.left + ((or.right - or.left) - width) / 2;
+            let y = or.top + ((or.bottom - or.top) - height) / 2;
+            CreateWindowExW(
+                0,
+                w!("OmniCRTDialog"),
+                title.as_ptr(),
+                WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN,
+                x.max(40),
+                y.max(40),
+                width,
+                height,
+                owner,
+                null_mut(),
+                inst(),
+                null(),
+            )
+        };
         if hwnd.is_null() {
             return;
         }
@@ -4720,9 +4854,10 @@ pub fn ai(owner: HWND) {
                 pending: None,
                 last_question: String::new(),
                 last_answer: String::new(),
+                docked,
             },
         });
-        build_ai(hwnd, &mut boxed);
+        build_ai(hwnd, &mut boxed, docked);
         prepare_dialog(&mut boxed);
         if let Some(colors) = dialog_palette(&boxed) {
             if let Kind::Ai { mode, input, output, .. } = &boxed.kind {
@@ -4733,20 +4868,60 @@ pub fn ai(owner: HWND) {
                 let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
             }
         }
+        if let Some(s) = snap {
+            if let Kind::Ai {
+                base,
+                model,
+                key,
+                mode,
+                input,
+                output,
+                last_question,
+                last_answer,
+                ..
+            } = &mut boxed.kind
+            {
+                set_text(*base, &s.base);
+                set_text(*model, &s.model);
+                set_text(*key, &s.key);
+                SendMessageW(*mode, CB_SETCURSEL, s.mode, 0);
+                set_text(*input, &s.input);
+                set_text(*output, &s.output);
+                *last_question = s.last_question;
+                *last_answer = s.last_answer;
+            }
+            ai_update_counter(&boxed);
+            ai_set_status(
+                &boxed,
+                if docked { "已靠右停靠（拖左侧边线调宽）" } else { "已恢复为独立浮动窗口" },
+            );
+        }
         let raw = Box::into_raw(boxed);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         AI_HWND.store(hwnd as isize, Ordering::Relaxed);
+        if let Some(app) = with_app(owner) {
+            app.ai_docked = docked;
+            app.layout();
+        }
         refresh_toolbar_btn(owner, ID_AI);
         layout_ai(&*raw);
         ShowWindow(hwnd, SW_SHOW);
-        UpdateWindow(hwnd);
+        if !docked {
+            SetForegroundWindow(hwnd);
+        }
+        RedrawWindow(
+            hwnd,
+            null(),
+            null_mut(),
+            RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW,
+        );
         if let Kind::Ai { input, .. } = &(*raw).kind {
             SetFocus(*input);
         }
     }
 }
 
-unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog) {
+unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     let owner = dlg.owner;
     let st = |text: &str| child(hwnd, inst(), w!("STATIC"), text, WS_CHILD | WS_VISIBLE, 0);
     let ed = |id: i32, extra: u32| {
@@ -4812,6 +4987,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog) {
         ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_READONLY as u32 | WS_VSCROLL,
     );
     let status = st("");
+    place_button(hwnd, D_AI_DOCK, if docked { "浮动" } else { "靠右" }, 0, 0, 62);
     place_button(hwnd, D_AI_NOTE, "存为笔记", 0, 0, 84);
     place_button(hwnd, D_AI_FILL, "填入命令框", 0, 0, 96);
     place_button(hwnd, D_AI_COPY, "复制", 0, 0, 64);
@@ -4830,6 +5006,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog) {
         pending: None,
         last_question: String::new(),
         last_answer: String::new(),
+        docked,
     };
     ai_update_counter(dlg);
 }
@@ -4856,78 +5033,109 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let hwnd = dlg.hwnd;
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
-    let cw = (rc.right - rc.left).max(d(520));
-    let ch = (rc.bottom - rc.top).max(d(460));
-    let pad = d(12);
-    let gap = d(8);
-    let lbl_w = d(40);
+    let cw = (rc.right - rc.left).max(d(280));
+    let ch = (rc.bottom - rc.top).max(d(360));
+    let narrow = cw < d(560);
+    let pad = if narrow { d(8) } else { d(12) };
+    let gap = if narrow { d(6) } else { d(8) };
+    let lbl_w = d(36);
     let row_h = d(24);
     let btn_h = d(28);
     let inner_w = cw - pad * 2;
     let mv = |h: HWND, x: i32, y: i32, w: i32, hh: i32| {
-        MoveWindow(h, x, y, w.max(d(20)), hh, 1);
+        MoveWindow(h, x, y, w.max(d(16)), hh, 1);
     };
     let btn = |id: i32, x: i32, y: i32, w: i32| {
         MoveWindow(GetDlgItem(hwnd, id), x, y, w, btn_h, 1);
     };
-
-    let y1 = pad;
-    mv(ctrls[0], pad, y1 + d(4), lbl_w, d(20));
-    mv(*base, pad + lbl_w + gap, y1, inner_w - lbl_w - gap, row_h);
-
-    let y2 = y1 + row_h + gap;
+    let field_x = pad + lbl_w + gap;
+    let field_w = inner_w - lbl_w - gap;
     let save_w = d(84);
-    let model_w = d(170);
-    mv(ctrls[1], pad, y2 + d(4), lbl_w, d(20));
-    mv(*model, pad + lbl_w + gap, y2, model_w, row_h);
-    let kx = pad + lbl_w + gap + model_w + gap;
-    mv(ctrls[2], kx, y2 + d(4), d(28), d(20));
-    let key_x = kx + d(28) + gap;
-    mv(*key, key_x, y2, pad + inner_w - save_w - gap - key_x, row_h);
-    btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y2 - d(2), save_w);
 
-    let y3 = y2 + row_h + gap;
+    let mut y = pad;
+    mv(ctrls[0], pad, y + d(4), lbl_w, d(20));
+    mv(*base, field_x, y, field_w, row_h);
+    y += row_h + gap;
+
+    if narrow {
+        mv(ctrls[1], pad, y + d(4), lbl_w, d(20));
+        mv(*model, field_x, y, field_w, row_h);
+        y += row_h + gap;
+        mv(ctrls[2], pad, y + d(4), lbl_w, d(20));
+        mv(*key, field_x, y, field_w - save_w - gap, row_h);
+        btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y - d(2), save_w);
+        y += row_h + gap;
+    } else {
+        let model_w = d(170);
+        mv(ctrls[1], pad, y + d(4), lbl_w, d(20));
+        mv(*model, field_x, y, model_w, row_h);
+        let kx = field_x + model_w + gap;
+        mv(ctrls[2], kx, y + d(4), d(28), d(20));
+        let key_x = kx + d(28) + gap;
+        mv(*key, key_x, y, pad + inner_w - save_w - gap - key_x, row_h);
+        btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y - d(2), save_w);
+        y += row_h + gap;
+    }
+
     let mode_w = d(120);
-    mv(ctrls[3], pad, y3 + d(4), lbl_w, d(20));
-    mv(*mode, pad + lbl_w + gap, y3, mode_w, d(200));
-    let tip_x = pad + lbl_w + gap + mode_w + gap;
-    mv(ctrls[4], tip_x, y3 + d(4), pad + inner_w - tip_x, d(20));
+    mv(ctrls[3], pad, y + d(4), lbl_w, d(20));
+    mv(*mode, field_x, y, mode_w, d(200));
+    let tip_x = field_x + mode_w + gap;
+    if narrow {
+        ShowWindow(ctrls[4], SW_HIDE);
+    } else {
+        ShowWindow(ctrls[4], SW_SHOW);
+        mv(ctrls[4], tip_x, y + d(4), pad + inner_w - tip_x, d(20));
+    }
+    y += row_h + gap + d(2);
 
-    let y4 = y3 + row_h + gap + d(2);
+    // Bottom area: status line (own row when narrow) + action buttons.
+    let dock_w = d(62);
+    let copy_w = d(64);
+    let fill_w = if narrow { d(88) } else { d(96) };
+    let note_w = if narrow { d(76) } else { d(84) };
     let bottom_y = ch - pad - btn_h;
-    let avail = bottom_y - gap - y4;
-    // input | send row | output label | output
+    let actions_w = dock_w + note_w + fill_w + copy_w + gap * 3;
+    let status_own_row = narrow || inner_w - actions_w - gap < d(120);
+    let status_h = d(20);
+    let content_bottom = if status_own_row {
+        bottom_y - gap - status_h - d(2)
+    } else {
+        bottom_y - gap
+    };
+
     let send_row = btn_h + gap;
-    let out_lbl = d(20) + d(4);
-    let flex = (avail - send_row - out_lbl - gap).max(d(160));
-    let input_h = (flex * 35 / 100).max(d(70));
-    let output_h = (flex - input_h).max(d(80));
-    mv(*input, pad, y4, inner_w, input_h);
-    let y5 = y4 + input_h + gap;
-    let send_w = d(110);
-    let small = d(60);
+    let out_lbl = d(24);
+    let flex = (content_bottom - y - send_row - out_lbl - gap).max(d(120));
+    let input_h = (flex * 35 / 100).max(d(60));
+    let output_h = (flex - input_h).max(d(60));
+    mv(*input, pad, y, inner_w, input_h);
+    let y5 = y + input_h + gap;
+    let send_w = if narrow { d(96) } else { d(110) };
+    let small = d(52);
     btn(D_AI_SEND, pad + inner_w - send_w, y5, send_w);
     btn(D_AI_CLEAR, pad + inner_w - send_w - gap - small, y5, small);
     btn(D_AI_PASTE, pad + inner_w - send_w - gap * 2 - small * 2, y5, small);
-    mv(*counter, pad, y5 + d(5), inner_w - send_w - small * 2 - gap * 4, d(20));
+    mv(*counter, pad, y5 + d(5), inner_w - send_w - small * 2 - gap * 3, d(20));
     let y6 = y5 + btn_h + gap;
     mv(ctrls[5], pad, y6, inner_w, d(20));
     let y7 = y6 + out_lbl;
-    mv(*output, pad, y7, inner_w, output_h.max(bottom_y - gap - y7));
+    mv(*output, pad, y7, inner_w, output_h.max(content_bottom - y7));
 
-    let copy_w = d(64);
-    let fill_w = d(96);
-    let note_w = d(84);
-    btn(D_AI_COPY, pad + inner_w - copy_w, bottom_y, copy_w);
-    btn(D_AI_FILL, pad + inner_w - copy_w - gap - fill_w, bottom_y, fill_w);
-    btn(D_AI_NOTE, pad + inner_w - copy_w - fill_w - note_w - gap * 2, bottom_y, note_w);
-    mv(
-        *status,
-        pad,
-        bottom_y + d(5),
-        inner_w - copy_w - fill_w - note_w - gap * 4,
-        d(20),
-    );
+    // Buttons right-aligned; when they do not fit, shrink from the left.
+    let mut x = pad + inner_w - copy_w;
+    btn(D_AI_COPY, x, bottom_y, copy_w);
+    x -= gap + fill_w;
+    btn(D_AI_FILL, x, bottom_y, fill_w);
+    x -= gap + note_w;
+    btn(D_AI_NOTE, x, bottom_y, note_w);
+    x -= gap + dock_w;
+    btn(D_AI_DOCK, x.max(pad), bottom_y, dock_w);
+    if status_own_row {
+        mv(*status, pad, bottom_y - gap - status_h, inner_w, status_h);
+    } else {
+        mv(*status, pad, bottom_y + d(5), inner_w - actions_w - gap, status_h);
+    }
     InvalidateRect(hwnd, null(), 1);
 }
 

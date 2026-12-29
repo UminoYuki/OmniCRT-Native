@@ -4,6 +4,7 @@
 //! here so they can be unit-tested without opening a GUI window.
 
 pub mod ai;
+pub mod linestamps;
 pub mod anti_idle;
 pub mod backend;
 pub mod config;

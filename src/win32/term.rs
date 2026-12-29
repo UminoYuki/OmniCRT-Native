@@ -260,11 +260,15 @@ impl App {
         let cursor_style = tab.cursor_style.clone();
         let focused = unsafe { GetFocus() } == self.term;
         let blink_on = self.blink_on || !tab.cursor_blink;
-        let stamp = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+        let view_offset = screen.scrollback();
 
         for row in 0..rows {
             let y = row as i32 * ch;
-            if tab.timestamps {
+            if let Some(stamp) = tab
+                .timestamps
+                .then(|| tab.stamps.for_view(view_offset, row))
+                .flatten()
+            {
                 draw_text(
                     mem,
                     2,

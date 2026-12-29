@@ -88,6 +88,8 @@ pub(super) struct Tab {
     logging: bool,
     log_path: String,
     timestamps: bool,
+    stamps: omnicrt_native::linestamps::LineStamps,
+    scrollback_cap: usize,
     font_size: f32,
     theme: String,
     cursor_style: String,
@@ -165,6 +167,7 @@ pub struct App {
     menu_labels: Vec<String>,
     notes_splitter: HWND,
     pub(super) notes_docked: bool,
+    pub(super) ai_docked: bool,
     pub(super) notes_dock_width: i32,
     notes_dock_rect: RECT,
 }
@@ -328,6 +331,7 @@ pub fn run() {
         menu_labels: Vec::new(),
         notes_splitter: null_mut(),
         notes_docked: false,
+        ai_docked: false,
         notes_dock_width: 340,
         notes_dock_rect: RECT {
             left: 0,
@@ -879,8 +883,9 @@ impl App {
 
         let right = side + split_w;
         let right_w = (w - right).max(1);
-        let notes_split_w = if self.notes_docked { d(6) } else { 0 };
-        let dock_w = if self.notes_docked {
+        let any_docked = self.notes_docked || self.ai_docked;
+        let notes_split_w = if any_docked { d(6) } else { 0 };
+        let dock_w = if any_docked {
             let max_dock = (right_w - notes_split_w - d(160)).max(d(240));
             d(self.notes_dock_width).clamp(d(240), max_dock)
         } else {
@@ -909,7 +914,7 @@ impl App {
         unsafe {
             MoveWindow(self.tabbar, right, body_y, term_w, tab_h, 1);
             MoveWindow(self.term, right, body_y + tab_h, term_w, term_h, 1);
-            if self.notes_docked {
+            if any_docked {
                 ShowWindow(self.notes_splitter, SW_SHOW);
                 MoveWindow(
                     self.notes_splitter,
@@ -989,7 +994,7 @@ impl App {
     }
 
     pub(super) fn sync_docked_notes(&self) {
-        if !self.notes_docked {
+        if !self.notes_docked && !self.ai_docked {
             return;
         }
         let r = self.notes_dock_rect;
@@ -998,7 +1003,11 @@ impl App {
         if rw <= 0 || rh <= 0 {
             return;
         }
-        dialogs::sync_docked_notes(r.left, r.top, rw, rh);
+        if self.notes_docked {
+            dialogs::sync_docked_notes(r.left, r.top, rw, rh);
+        } else {
+            dialogs::sync_docked_ai(r.left, r.top, rw, rh);
+        }
     }
 
     fn quick_bar_height(&self, width: i32) -> i32 {
@@ -1057,8 +1066,6 @@ impl App {
         if blink && self.tick % 15 == 0 {
             self.blink_on = !self.blink_on;
             invalidate(self.term);
-        } else if self.active().map(|t| t.timestamps).unwrap_or(false) && self.tick % 8 == 0 {
-            invalidate(self.term);
         }
         if !self.script_log_hwnd.is_null() {
             if let Some(tab) = self.active() {
@@ -1102,10 +1109,7 @@ impl App {
                 }
                 BackendEvt::Data { id, text, .. } => {
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.parser.process(text.as_bytes());
-                        if tab.parser.screen().scrollback() == 0 {
-                            // stay pinned to the live screen
-                        }
+                        feed_tab(tab, &text);
                     }
                     dirty = true;
                 }
@@ -1143,8 +1147,7 @@ impl App {
         }
         for tab in &mut self.tabs {
             if tab.reconnect_hint_pending && !tab.reconnect_hint_shown {
-                tab.parser
-                    .process("\r\n[Disconnected — press Enter to reconnect]\r\n".as_bytes());
+                feed_tab(tab, "\r\n[Disconnected — press Enter to reconnect]\r\n");
                 tab.reconnect_hint_shown = true;
                 dirty = true;
             }
@@ -1539,6 +1542,10 @@ impl App {
             logging,
             log_path: String::new(),
             timestamps,
+            stamps: omnicrt_native::linestamps::LineStamps::new(
+                self.config.clamped_scrollback() + rows as usize + 64,
+            ),
+            scrollback_cap: self.config.clamped_scrollback(),
             font_size,
             theme,
             cols,
@@ -2763,7 +2770,7 @@ impl App {
     }
 
     pub(super) fn drag_notes_splitter(&mut self, x: i32) {
-        if !self.notes_docked {
+        if !self.notes_docked && !self.ai_docked {
             return;
         }
         let mut rc: RECT = unsafe { zeroed() };
@@ -3338,6 +3345,59 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
             (*ptr).stop_tftp();
             (*ptr).save_config();
             DestroyWindow(hwnd);
+        }
+    }
+}
+
+fn scrollback_len(parser: &mut vt100::Parser) -> usize {
+    let screen = parser.screen_mut();
+    let cur = screen.scrollback();
+    screen.set_scrollback(usize::MAX);
+    let n = screen.scrollback();
+    screen.set_scrollback(cur);
+    n
+}
+
+/// Feed terminal output line by line so each row gets the time its text
+/// first arrived; the stamp is frozen afterwards.
+fn feed_tab(tab: &mut Tab, text: &str) {
+    let now = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+    for piece in text.split_inclusive('\n') {
+        let (body, nl) = match piece.strip_suffix('\n') {
+            Some(b) => (b, true),
+            None => (piece, false),
+        };
+        let mut before = scrollback_len(&mut tab.parser);
+        if !body.is_empty() {
+            if body.contains("\x1b[2J") || body.contains("\x1b[3J") {
+                tab.stamps.clear_live(0);
+            } else if body.contains("\x1b[J") || body.contains("\x1b[0J") {
+                let (r, _) = tab.parser.screen().cursor_position();
+                tab.stamps.clear_live(r + 1);
+            }
+            tab.parser.process(body.as_bytes());
+            let after = scrollback_len(&mut tab.parser);
+            if after > before {
+                tab.stamps.add_scrolled((after - before) as u64);
+            }
+            before = after;
+            let visible = body.chars().any(|c| !c.is_control() && c != ' ');
+            if visible {
+                let (r, _) = tab.parser.screen().cursor_position();
+                tab.stamps.mark(r, &now);
+            }
+        }
+        if nl {
+            let (r, _) = tab.parser.screen().cursor_position();
+            let at_bottom = r + 1 >= tab.rows;
+            tab.stamps.mark(r, &now);
+            tab.parser.process(b"\n");
+            let after = scrollback_len(&mut tab.parser);
+            if after > before {
+                tab.stamps.add_scrolled((after - before) as u64);
+            } else if at_bottom && before >= tab.scrollback_cap {
+                tab.stamps.add_scrolled(1);
+            }
         }
     }
 }
