@@ -7,14 +7,14 @@ Designed as a small-binary replacement for an Electron-based SecureCRT-style cli
 
 **OmniCRT Native** is a Windows x64 desktop application (`x86_64-pc-windows-msvc`).
 It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
-The current version (`v0.4.6`) is shown in the top-left window title bar.
+The current version (`v0.4.8`) is shown in the top-left window title bar.
 
 ## Features
 
 - **SSH2** via pure-Rust `russh` (password and RSA/Ed25519 key auth, optional passphrase, PTY resize, keepalive, legacy KEX/cipher/MAC for older gear). Key loading uses the `russh::keys` API, which is the in-crate successor of `russh-keys`.
 - **Telnet** with RFC 854 IAC negotiation (`WILL`/`WONT`/`DO`/`DONT`, SGA, ECHO, TTYPE, NAWS)
 - **Serial console** (COM ports, 110–921600 baud, 7/8 data bits, 1/2 stop bits, parity, flow control)
-- VT100/ANSI emulator with 16 / 256 / 24-bit color, scrollback, mouse selection, clipboard, full keyboard map
+- VT100/ANSI emulator with 16 / 256 / 24-bit color, scrollback, mouse selection (auto-copy), right-click menu with **AI parse of the selection** (`Ctrl+Shift+A`), clipboard, full keyboard map
 - Streaming **UTF-8 / GBK (CP936) / GB2312 / Big5** decoding so split CJK packets never corrupt
 - Win32 + GDI window with embedded ComCtl32 v6 manifest and native dark controls/scrollbars. Terminal text uses `CreateFontW` (`Cascadia Mono`, then Consolas); controls use Microsoft YaHei UI. Per-monitor v2 DPI awareness keeps the window sharp on HiDPI displays.
 - Session bookmarks compatible with legacy OmniCRT `data/` JSON (`sessions.json`, `folders.json`, `buttons.json`)
@@ -32,7 +32,7 @@ The current version (`v0.4.6`) is shown in the top-left window title bar.
 |---|---|---|
 | Runtime | Chromium + Node.js | Native Rust, Win32 + GDI |
 | Typical idle RAM | 150–400 MB | Low-memory native Working Set (~5–20 MB) |
-| Binary | 80–200 MB unpacked | ~2.52 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.4.6) |
+| Binary | 80–200 MB unpacked | ~2.52 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.4.8) |
 | SSH | Native addon or JS | `russh` with the `ring` backend (no OpenSSL, no aws-lc) |
 
 Release profile: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols, `panic = "abort"`. SSH and Telnet share one lazily started Tokio thread (`net-io`). `scrollbackLines` in `config.json` defaults to 1500 and is clamped to 100–50000.

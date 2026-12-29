@@ -4,14 +4,14 @@
 
 面向网络工程与设备测试场景的轻量、低内存、纯原生 Rust 桌面终端客户端，定位为 Electron 版 SecureCRT 风格客户端的极小体积替代方案。
 
-**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.4.6`，单文件可执行程序约 **2.52 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
+**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.4.8`，单文件可执行程序约 **2.52 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
 
 ## 核心特性
 
 - **SSH2**：基于纯 Rust `russh`（`ring` 后端，无 OpenSSL 依赖），支持密码与 RSA/Ed25519 私钥认证（含口令）、PTY 自适应、保活及兼容老设备的传统加密套件。
 - **Telnet**：标准 RFC 854 IAC 协商（`WILL`/`WONT`/`DO`/`DONT`、SGA、ECHO、TTYPE、NAWS）。
 - **串口控制台（Serial / COM）**：支持 110–921600 波特率、7/8 数据位、1/2 停止位、校验位与流控。
-- **终端仿真与编码**：VT100/ANSI（16/256/24 位真彩）、流式 **UTF-8 / GBK (CP936) / GB2312 / Big5** 解码不乱码、划选即复制、右键智能复制/粘贴、历史滚动缓冲。
+- **终端仿真与编码**：VT100/ANSI（16/256/24 位真彩）、流式 **UTF-8 / GBK (CP936) / GB2312 / Big5** 解码不乱码、划选即复制、右键菜单（复制 / AI 解析选中内容 / 填入 AI 输入框，`Ctrl+Shift+A` 一键解析；无选中时右键直接粘贴）、历史滚动缓冲。
 - **Win32 + GDI 原生界面**：内嵌 ComCtl32 v6 清单与原生深色控件/滚动条，高 DPI（Per-Monitor v2）清晰渲染，5 套内置主题，默认竖线光标（支持 `bar`/`block`/`underline`），断线后按 `Enter` 直接重连。
 - **底部批量命令编辑区（Command Bar）**：多行批量命令粘贴与编辑，`Enter` 只换行不误发，点 `Send` 统一下发；支持拖动横向分隔条自由拉高/拉矮并自动记住高度。
 - **快捷按钮栏（Quick Buttons）**：SecureCRT 风格分组快捷按钮，`send` 模式支持 `\r`、`\n`、`\p`（后台停顿 1 秒不卡界面）、`\e`、`\b`、`\t`、`\0`、`\\`、`\xNN`。
@@ -30,7 +30,7 @@
 |---|---|---|
 | 运行时 | Chromium + Node.js | 纯原生 Rust + Win32 / GDI |
 | 常规空闲内存 | 150–400 MB | 极低原生内存占用（约 5–20 MB） |
-| 产物体积 | 80–200 MB（解压后） | 约 2.52 MB（`v0.4.6` MSVC Release 单文件 `.exe`） |
+| 产物体积 | 80–200 MB（解压后） | 约 2.52 MB（`v0.4.8` MSVC Release 单文件 `.exe`） |
 | SSH 实现 | 原生插件或 JS | `russh` + `ring`（无 OpenSSL / aws-lc） |
 
 ## 构建（Windows x64）
