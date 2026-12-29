@@ -60,6 +60,10 @@ const ID_TOOLS: i32 = 1024;
 const ID_TOOLS_MANAGE: i32 = 1025;
 const ID_AI: i32 = 1026;
 const ID_EXT_TOOL_BASE: i32 = 4200;
+pub(super) const ID_TERM_COPY: i32 = 4101;
+pub(super) const ID_TERM_AI_PARSE: i32 = 4102;
+pub(super) const ID_TERM_AI_FILL: i32 = 4103;
+pub(super) const ID_TERM_PASTE: i32 = 4104;
 const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
 const ID_GROUP: i32 = 1101;
@@ -2478,6 +2482,31 @@ impl App {
             DestroyMenu(menu);
             self.menu_labels.clear();
             schedule_focus_terminal(self.hwnd);
+        }
+    }
+
+    /// Right-click menu over a terminal selection; returns the chosen id or 0.
+    pub(super) fn popup_term_menu(&mut self, x: i32, y: i32) -> i32 {
+        unsafe {
+            self.menu_labels.clear();
+            let menu = CreatePopupMenu();
+            append_menu(menu, ID_TERM_COPY, "复制", &mut self.menu_labels);
+            append_menu(menu, ID_TERM_AI_PARSE, "AI 解析选中内容    Ctrl+Shift+A", &mut self.menu_labels);
+            append_menu(menu, ID_TERM_AI_FILL, "填入 AI 输入框（补充问题后再发）", &mut self.menu_labels);
+            AppendMenuW(menu, MF_SEPARATOR | MF_OWNERDRAW, 0, MENU_SEPARATOR as *const u16);
+            append_menu(menu, ID_TERM_PASTE, "粘贴", &mut self.menu_labels);
+            let cmd = TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+                x,
+                y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            DestroyMenu(menu);
+            self.menu_labels.clear();
+            cmd
         }
     }
 

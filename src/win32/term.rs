@@ -97,11 +97,32 @@ pub unsafe extern "system" fn term_proc(
                     .map(|(a, b)| a != b)
                     .unwrap_or(false);
                 if has_sel {
-                    app.copy_selection();
-                    if let Some(tab) = app.active_mut() {
-                        tab.selection = None;
+                    let sel_text = app.selection_text();
+                    let mut pt = POINT { x: 0, y: 0 };
+                    GetCursorPos(&mut pt);
+                    let cmd = app.popup_term_menu(pt.x, pt.y);
+                    match cmd {
+                        ID_TERM_COPY => app.copy_selection(),
+                        ID_TERM_PASTE => {
+                            if let Some(text) = clipboard_get() {
+                                app.paste_text(&text);
+                            }
+                        }
+                        _ => {}
+                    }
+                    if cmd != 0 {
+                        if let Some(tab) = app.active_mut() {
+                            tab.selection = None;
+                        }
                     }
                     invalidate(hwnd);
+                    if let Some(text) = sel_text {
+                        match cmd {
+                            ID_TERM_AI_PARSE => super::dialogs::ai_with_text(owner, &text, Some(1), true),
+                            ID_TERM_AI_FILL => super::dialogs::ai_with_text(owner, &text, None, false),
+                            _ => {}
+                        }
+                    }
                 } else if let Some(text) = clipboard_get() {
                     app.paste_text(&text);
                 }
@@ -152,6 +173,17 @@ pub unsafe extern "system" fn term_proc(
                 }
                 if ctrl && (vk == VK_OEM_MINUS as u16 || vk == VK_SUBTRACT as u16) {
                     app.zoom(-1);
+                    return 0;
+                }
+                if ctrl && vk == 0x41 && key_down(VK_SHIFT) {
+                    // Ctrl+Shift+A: AI-parse the current selection
+                    if let Some(text) = app.selection_text() {
+                        if let Some(tab) = app.active_mut() {
+                            tab.selection = None;
+                        }
+                        invalidate(hwnd);
+                        super::dialogs::ai_with_text(owner, &text, Some(1), true);
+                    }
                     return 0;
                 }
                 if ctrl && vk == 0x43 && key_down(VK_SHIFT) {
@@ -444,19 +476,19 @@ impl App {
         )
     }
 
-    pub(super) fn copy_selection(&mut self) {
-        let Some(tab) = self.tabs.get(self.active) else {
-            return;
-        };
-        let Some((a, b)) = tab.selection else {
-            return;
-        };
+    pub(super) fn selection_text(&self) -> Option<String> {
+        let tab = self.tabs.get(self.active)?;
+        let (a, b) = tab.selection?;
         let (r1, c1, r2, c2) = order_sel(a, b);
         let text = tab
             .parser
             .screen()
             .contents_between(r1, c1, r2, c2.saturating_add(1));
-        if !text.is_empty() {
+        (!text.trim().is_empty()).then_some(text)
+    }
+
+    pub(super) fn copy_selection(&mut self) {
+        if let Some(text) = self.selection_text() {
             let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
             clipboard_set(self.hwnd, &text);
             self.set_status("Copied selection");

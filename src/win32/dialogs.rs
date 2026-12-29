@@ -5925,3 +5925,54 @@ unsafe fn ai_apply_control_theme(dlg: &Dialog) {
         let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
     }
 }
+
+
+/// Open (or focus) the AI panel with `text` in the input box, optionally
+/// switching mode and going straight to the send preview.
+pub fn ai_with_text(owner: HWND, text: &str, mode: Option<usize>, send: bool) {
+    unsafe {
+        let mut h = AI_HWND.load(Ordering::Relaxed) as HWND;
+        if h.is_null() || IsWindow(h) == 0 {
+            ai(owner);
+            h = AI_HWND.load(Ordering::Relaxed) as HWND;
+            if h.is_null() || IsWindow(h) == 0 {
+                return;
+            }
+        } else if (GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CHILD) == 0 {
+            ShowWindow(h, SW_RESTORE);
+            ShowWindow(h, SW_SHOW);
+            SetForegroundWindow(h);
+        }
+        let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Dialog;
+        if p.is_null() {
+            return;
+        }
+        let dlg = &mut *p;
+        let Kind::Ai { mode: mode_h, input, pending, .. } = &dlg.kind else {
+            return;
+        };
+        if pending.is_some() {
+            ai_set_status(dlg, "上一条请求还在进行中，稍后再试");
+            return;
+        }
+        if let Some(i) = mode {
+            SendMessageW(*mode_h, CB_SETCURSEL, i, 0);
+        }
+        let body = text
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        set_text(*input, &crlf(body.trim_matches('\n')));
+        let input_h = *input;
+        SetFocus(input_h);
+        SendMessageW(input_h, EM_SETSEL, usize::MAX, -1);
+        SendMessageW(input_h, EM_SCROLLCARET, 0, 0);
+        ai_update_counter(dlg);
+        if send {
+            ai_send(dlg);
+        } else {
+            ai_set_status(dlg, "已填入终端选中内容，可在后面补充问题再发送");
+        }
+    }
+}
