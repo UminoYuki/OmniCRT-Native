@@ -457,6 +457,7 @@ impl App {
             .screen()
             .contents_between(r1, c1, r2, c2.saturating_add(1));
         if !text.is_empty() {
+            let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
             clipboard_set(self.hwnd, &text);
             self.set_status("Copied selection");
         }
@@ -475,7 +476,9 @@ impl App {
         if bracket {
             payload.extend_from_slice(b"\x1b[200~");
         }
-        payload.extend(encode_text(&encoding, text));
+        // Terminals expect CR for Enter; CRLF from the clipboard would send two.
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        payload.extend(encode_text(&encoding, &text));
         if bracket {
             payload.extend_from_slice(b"\x1b[201~");
         }

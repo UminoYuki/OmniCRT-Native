@@ -34,13 +34,74 @@ impl AiMode {
 
 const PLACEHOLDER_RULE: &str = "文本中形如 <IP_1>、<IP6_1>、<MAC_1>、<SN_1>、<EMAIL_1>、<ID_1>、<SECRET_1> 的占位符代表已在本地脱敏的真实值，回答中需要用到时请原样保留占位符，不要猜测、展开或替换。绝不要求用户提供密码、密钥或未脱敏的原始数据。";
 
+const FORMAT_RULE: &str = "输出会显示在纯文本框里：除命令放在 ``` 代码块外，不要使用 **加粗**、# 标题、表格等 Markdown 标记；分点用“• ”开头，段落之间空一行。";
+
+/// Turn a Markdown-ish answer into tidy plain text for a Win32 EDIT box.
+/// Code fences become a 4-space indented block; everything else loses its
+/// emphasis/heading markers. Placeholders like `<IP_1>` are left untouched.
+pub fn render_plain(md: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut in_code = false;
+    for raw in md.lines() {
+        let line = raw.trim_end();
+        let t = line.trim_start();
+        if t.starts_with("```") {
+            in_code = !in_code;
+            if in_code {
+                if out.last().is_some_and(|l| !l.is_empty()) {
+                    out.push(String::new());
+                }
+            } else {
+                out.push(String::new());
+            }
+            continue;
+        }
+        if in_code {
+            out.push(format!("    {line}"));
+            continue;
+        }
+        if t.is_empty() {
+            if out.last().is_some_and(|l| !l.is_empty()) {
+                out.push(String::new());
+            }
+            continue;
+        }
+        if t.chars().all(|c| c == '-' || c == '*' || c == '_' || c == ' ') && t.chars().filter(|c| !c.is_whitespace()).count() >= 3 {
+            out.push("────────────".into());
+            continue;
+        }
+        let indent = &line[..line.len() - t.len()];
+        let level = indent.chars().map(|c| if c == '\t' { 4 } else { 1 }).sum::<usize>() / 2;
+        let pad = "  ".repeat(level);
+        let hashes = t.chars().take_while(|c| *c == '#').count();
+        let body = if hashes > 0 && t[hashes..].starts_with(' ') {
+            format!("【{}】", strip_inline(t[hashes..].trim()).trim_end_matches(['：', ':']))
+        } else if let Some(rest) = t.strip_prefix("- ").or_else(|| t.strip_prefix("* ")).or_else(|| t.strip_prefix("+ ")) {
+            format!("{pad}• {}", strip_inline(rest))
+        } else if t.starts_with('>') {
+            format!("{pad}│ {}", strip_inline(t.trim_start_matches('>').trim_start()))
+        } else {
+            format!("{pad}{}", strip_inline(t))
+        };
+        out.push(body);
+    }
+    while out.last().is_some_and(|l| l.is_empty()) {
+        out.pop();
+    }
+    out.join("\n")
+}
+
+fn strip_inline(s: &str) -> String {
+    s.replace("**", "").replace("__", "").replace('`', "")
+}
+
 pub fn system_prompt(mode: AiMode) -> String {
     let role = match mode {
         AiMode::Search => "你是资深网络与光接入设备工程师助手（OLT/ONT/交换机/路由器/Linux/BusyBox）。根据用户的中文描述给出可直接使用的命令：命令统一放在 ``` 代码块里，每行一条；代码块后用简短中文说明关键参数、适用厂商与注意事项。不确定厂商时分别给出华为/中兴/烽火等常见写法。",
         AiMode::Parse => "你是资深网络与光接入设备排障工程师。解析用户提供的命令输出或报错：先一句话结论，再列出关键字段含义与异常点，最后把建议的下一步排查命令放在 ``` 代码块里。",
         AiMode::Ask => "你是资深网络与嵌入式设备工程师助手，回答简洁准确，涉及命令时放在 ``` 代码块里。",
     };
-    format!("{role}\n{PLACEHOLDER_RULE}")
+    format!("{role}\n{FORMAT_RULE}\n{PLACEHOLDER_RULE}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -931,6 +992,21 @@ mod tests {
         let long = "x ".repeat(1500);
         assert!(matches!(check_input(&long, 2000), Err(Blocked::TooLong { .. })));
         assert!(check_input("display version", 2000).is_ok());
+    }
+
+    #[test]
+    fn markdown_rendered_as_plain_text() {
+        let md = "**结论：** 正常\n\n### 关键字段\n- `User>`：用户视图\n  - 子项 **粗**\n\n```\ndisplay version\n```\n---\n保留 <IP_1>";
+        let p = render_plain(md);
+        assert!(!p.contains("**") && !p.contains('`') && !p.contains("###"));
+        assert!(p.contains("结论： 正常"));
+        assert!(p.contains("【关键字段】"));
+        assert!(p.contains("• User>：用户视图"));
+        assert!(p.contains("  • 子项 粗"));
+        assert!(p.contains("    display version"));
+        assert!(p.contains("<IP_1>"));
+        assert!(p.contains("────"));
+        assert!(!p.contains("\n\n\n"));
     }
 
     #[test]

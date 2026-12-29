@@ -105,6 +105,8 @@ const D_AI_DOCK: i32 = 78;
 const D_AI_PRESET: i32 = 79;
 const D_AI_GETKEY: i32 = 80;
 const D_AI_TEST: i32 = 81;
+const D_AI_CFG: i32 = 82;
+static AI_CFG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
 const NOTES_FONT_MAX: i32 = 32;
@@ -1146,6 +1148,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         return;
     }
     if id == D_AI_INPUT && code == EN_CHANGE {
+        ai_normalize_input_newlines(dlg);
         ai_update_counter(dlg);
         return;
     }
@@ -1154,6 +1157,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
             D_AI_SAVE_CFG => ai_save_config(dlg),
             D_AI_GETKEY => ai_open_key_page(dlg),
             D_AI_TEST => ai_test_connection(dlg),
+            D_AI_CFG => ai_set_cfg_open(dlg, !AI_CFG_OPEN.load(Ordering::Relaxed)),
             D_AI_SEND => ai_send(dlg),
             D_AI_PASTE => {
                 if let (Kind::Ai { input, .. }, Some(clip)) = (&dlg.kind, clipboard_get()) {
@@ -5034,7 +5038,9 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     set_text(model, &ai_cfg_str(owner, "aiModel"));
     let lbl_key = st("Key");
     let key = ed(D_AI_KEY, ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32);
-    place_button(hwnd, D_AI_TEST, "测试", 0, 0, 56);
+    place_button(hwnd, D_AI_TEST, "测试连接", 0, 0, 84);
+    place_button(hwnd, D_AI_CFG, "设置", 0, 0, 72);
+    let summary = st("");
     place_button(hwnd, D_AI_SAVE_CFG, "保存配置", 0, 0, 84);
 
     let lbl_mode = st("模式");
@@ -5076,7 +5082,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
 
     apply_font(owner, hwnd);
     dlg.kind = Kind::Ai {
-        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out, lbl_preset, preset],
+        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out, lbl_preset, preset, summary],
         base,
         model,
         key,
@@ -5092,7 +5098,19 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     };
     ai_update_counter(dlg);
     ai_sync_preset(dlg);
+    let b = get_text(base);
+    let local = omnicrt_native::ai::parse_endpoint(&b).map(|e| e.is_local()).unwrap_or(false);
+    let ready = !b.trim().is_empty() && (local || ai_has_saved_key(owner, &b));
+    AI_CFG_OPEN.store(!ready, Ordering::Relaxed);
     ai_refresh_key_cue(dlg);
+}
+
+fn ai_set_cfg_open(dlg: &Dialog, open: bool) {
+    AI_CFG_OPEN.store(open, Ordering::Relaxed);
+    unsafe {
+        set_text(GetDlgItem(dlg.hwnd, D_AI_CFG), if open { "收起" } else { "设置" });
+        layout_ai(dlg);
+    }
 }
 
 fn ai_preset_combo(dlg: &Dialog) -> HWND {
@@ -5121,8 +5139,29 @@ fn ai_refresh_key_cue(dlg: &Dialog) {
     } else {
         "API Key（按服务商分别 DPAPI 加密保存）".to_string()
     };
+    let model_s = match &dlg.kind {
+        Kind::Ai { model, .. } => get_text(*model).trim().to_string(),
+        _ => String::new(),
+    };
+    let summary = if b.trim().is_empty() {
+        "未配置接口，点「设置」".to_string()
+    } else if local {
+        format!("{model_s} · 本机模型")
+    } else if !saved.is_empty() {
+        format!("{model_s} · Key 已保存 {}", omnicrt_native::ai::mask_key(&saved))
+    } else {
+        format!("{model_s} · 未配置 Key")
+    };
     drop(saved);
-    unsafe { set_cue_banner(*key, &cue) };
+    unsafe {
+        set_cue_banner(*key, &cue);
+        if let Kind::Ai { ctrls, .. } = &dlg.kind {
+            if let Some(h) = ctrls.get(8) {
+                set_text(*h, &summary);
+            }
+        }
+        set_text(GetDlgItem(dlg.hwnd, D_AI_CFG), if AI_CFG_OPEN.load(Ordering::Relaxed) { "收起" } else { "设置" });
+    }
 }
 
 fn ai_on_preset_change(dlg: &mut Dialog) {
@@ -5141,6 +5180,9 @@ fn ai_on_preset_change(dlg: &mut Dialog) {
     let has = ai_has_saved_key(dlg.owner, p.base);
     let local = omnicrt_native::ai::parse_endpoint(p.base).map(|e| e.is_local()).unwrap_or(false);
     let tail = if has || local { "" } else { " · 点「申请 Key」获取后填入并保存" };
+    if !has && !local {
+        ai_set_cfg_open(dlg, true);
+    }
     ai_set_status(dlg, &format!("{}{}", p.note, tail));
 }
 
@@ -5180,7 +5222,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     else {
         return;
     };
-    if ctrls.len() < 8 {
+    if ctrls.len() < 9 {
         return;
     }
     let hwnd = dlg.hwnd;
@@ -5207,37 +5249,53 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let test_w = d(56);
 
     let mut y = pad;
-    let getkey_w = d(84);
+    let cfg_open = AI_CFG_OPEN.load(Ordering::Relaxed);
+    let cfg_w = d(72);
     mv(ctrls[6], pad, y + d(4), lbl_w, d(20));
-    let preset_w = if narrow { field_w - getkey_w - gap } else { d(240) };
+    let preset_w = if narrow { field_w - cfg_w - gap } else { d(220) };
     mv(ctrls[7], field_x, y, preset_w, d(260));
-    btn(D_AI_GETKEY, field_x + preset_w + gap, y - d(2), getkey_w);
-    y += row_h + gap;
-    mv(ctrls[0], pad, y + d(4), lbl_w, d(20));
-    mv(*base, field_x, y, field_w, row_h);
+    btn(D_AI_CFG, pad + inner_w - cfg_w, y - d(2), cfg_w);
+    if narrow {
+        ShowWindow(ctrls[8], SW_HIDE);
+    } else {
+        let sx = field_x + preset_w + gap * 2;
+        mv(ctrls[8], sx, y + d(4), pad + inner_w - cfg_w - gap - sx, d(20));
+        ShowWindow(ctrls[8], SW_SHOW);
+    }
     y += row_h + gap;
 
-    if narrow {
+    let cfg_ctrls = [
+        ctrls[0],
+        *base,
+        ctrls[1],
+        *model,
+        ctrls[2],
+        *key,
+        GetDlgItem(hwnd, D_AI_GETKEY),
+        GetDlgItem(hwnd, D_AI_TEST),
+        GetDlgItem(hwnd, D_AI_SAVE_CFG),
+    ];
+    for h in cfg_ctrls {
+        ShowWindow(h, if cfg_open { SW_SHOW } else { SW_HIDE });
+    }
+    if cfg_open {
+        let getkey_w = d(84);
+        mv(ctrls[0], pad, y + d(4), lbl_w, d(20));
+        mv(*base, field_x, y, field_w, row_h);
+        y += row_h + gap;
         mv(ctrls[1], pad, y + d(4), lbl_w, d(20));
         mv(*model, field_x, y, field_w, row_h);
         y += row_h + gap;
         mv(ctrls[2], pad, y + d(4), lbl_w, d(20));
-        mv(*key, field_x, y, field_w - save_w - test_w - gap * 2, row_h);
-        btn(D_AI_TEST, pad + inner_w - save_w - gap - test_w, y - d(2), test_w);
-        btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y - d(2), save_w);
+        mv(*key, field_x, y, field_w - getkey_w - gap, row_h);
+        btn(D_AI_GETKEY, pad + inner_w - getkey_w, y - d(2), getkey_w);
         y += row_h + gap;
-    } else {
-        let model_w = d(170);
-        mv(ctrls[1], pad, y + d(4), lbl_w, d(20));
-        mv(*model, field_x, y, model_w, row_h);
-        let kx = field_x + model_w + gap;
-        mv(ctrls[2], kx, y + d(4), d(28), d(20));
-        let key_x = kx + d(28) + gap;
-        mv(*key, key_x, y, pad + inner_w - save_w - test_w - gap * 2 - key_x, row_h);
-        btn(D_AI_TEST, pad + inner_w - save_w - gap - test_w, y - d(2), test_w);
-        btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y - d(2), save_w);
-        y += row_h + gap;
+        let test_w2 = d(84);
+        btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y, save_w);
+        btn(D_AI_TEST, pad + inner_w - save_w - gap - test_w2, y, test_w2);
+        y += btn_h + gap;
     }
+    let _ = test_w;
 
     let mode_w = d(120);
     mv(ctrls[3], pad, y + d(4), lbl_w, d(20));
@@ -5366,6 +5424,9 @@ fn ai_save_config(dlg: &mut Dialog) {
         set_text(key_h, "");
     }
     ai_refresh_key_cue(dlg);
+    if key_saved || omnicrt_native::ai::parse_endpoint(&base_s).map(|e| e.is_local()).unwrap_or(false) {
+        ai_set_cfg_open(dlg, false);
+    }
     ai_set_status(
         dlg,
         if key_saved {
@@ -5632,7 +5693,7 @@ fn ai_on_done(dlg: &mut Dialog, result: AiResult) {
     match result.outcome {
         Ok(answer) => {
             let restored = omnicrt_native::ai::restore(&answer, &map);
-            set_text(*output, &crlf(&restored));
+            set_text(*output, &crlf(&omnicrt_native::ai::render_plain(&restored)));
             *last_answer = restored;
             let n = map.len();
             ai_set_status(
@@ -5673,6 +5734,33 @@ fn ai_selected_or_all(edit_h: HWND) -> String {
         }
     }
     full
+}
+
+/// Ctrl+V of LF-only text (e.g. copied from the terminal) shows as one line
+/// in a Win32 EDIT; convert it to CRLF in place, keeping the caret position.
+fn ai_normalize_input_newlines(dlg: &Dialog) {
+    let Kind::Ai { input, .. } = &dlg.kind else { return };
+    let text = get_text(*input);
+    let b = text.as_bytes();
+    let lone = b.iter().enumerate().any(|(i, &c)| (c == b'\n' && (i == 0 || b[i - 1] != b'\r')) || (c == b'\r' && b.get(i + 1) != Some(&b'\n')));
+    if !lone {
+        return;
+    }
+    let fixed = text.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+    unsafe {
+        let mut caret: u32 = 0;
+        SendMessageW(*input, EM_GETSEL, 0, &mut caret as *mut u32 as isize);
+        let before: String = String::from_utf16_lossy(&text.encode_utf16().take(caret as usize).collect::<Vec<u16>>());
+        let new_caret = before
+            .replace("\r\n", "\n")
+            .replace('\r', "\n")
+            .replace('\n', "\r\n")
+            .encode_utf16()
+            .count();
+        set_text(*input, &fixed);
+        SendMessageW(*input, EM_SETSEL, new_caret, new_caret as isize);
+        SendMessageW(*input, EM_SCROLLCARET, 0, 0);
+    }
 }
 
 fn ai_copy(dlg: &Dialog) {
