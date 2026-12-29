@@ -106,6 +106,7 @@ const D_AI_PRESET: i32 = 79;
 const D_AI_GETKEY: i32 = 80;
 const D_AI_TEST: i32 = 81;
 const D_AI_CFG: i32 = 82;
+const D_AI_DEVICE: i32 = 83;
 static AI_CFG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
@@ -1117,6 +1118,10 @@ unsafe extern "system" fn dialog_proc(
 }
 
 fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
+    if id == D_AI_DEVICE && (code == CBN_SELCHANGE || code == CBN_KILLFOCUS) {
+        ai_save_device(dlg, code == CBN_SELCHANGE);
+        return;
+    }
     if id == D_AI_PRESET && code == CBN_SELCHANGE {
         ai_on_preset_change(dlg);
         return;
@@ -5048,6 +5053,24 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     }
     SendMessageW(mode, CB_SETCURSEL, 0, 0);
     let tip = st(AI_DEFAULT_TIP);
+    let lbl_device = st("设备");
+    let device = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32,
+        D_AI_DEVICE,
+    );
+    for dname in omnicrt_native::ai::AI_DEVICES {
+        combo_add(device, dname);
+    }
+    let saved_dev = ai_cfg_str(owner, "aiDevice");
+    if saved_dev.trim().is_empty() {
+        SendMessageW(device, CB_SETCURSEL, 0, 0);
+    } else {
+        set_text(device, &saved_dev);
+    }
 
     let input = ed(
         D_AI_INPUT,
@@ -5073,7 +5096,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
 
     apply_font(owner, hwnd);
     dlg.kind = Kind::Ai {
-        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out, lbl_preset, preset, summary],
+        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out, lbl_preset, preset, summary, lbl_device, device],
         base,
         model,
         key,
@@ -5213,7 +5236,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     else {
         return;
     };
-    if ctrls.len() < 9 {
+    if ctrls.len() < 11 {
         return;
     }
     let hwnd = dlg.hwnd;
@@ -5291,13 +5314,12 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let mode_w = d(120);
     mv(ctrls[3], pad, y + d(4), lbl_w, d(20));
     mv(*mode, field_x, y, mode_w, d(200));
-    let tip_x = field_x + mode_w + gap;
-    if narrow {
-        ShowWindow(ctrls[4], SW_HIDE);
-    } else {
-        ShowWindow(ctrls[4], SW_SHOW);
-        mv(ctrls[4], tip_x, y + d(4), pad + inner_w - tip_x, d(20));
-    }
+    ShowWindow(ctrls[4], SW_HIDE);
+    let dev_lbl_x = field_x + mode_w + gap * 2;
+    let dev_lbl_w = d(32);
+    mv(ctrls[9], dev_lbl_x, y + d(4), dev_lbl_w, d(20));
+    let dev_x = dev_lbl_x + dev_lbl_w + gap;
+    mv(ctrls[10], dev_x, y, pad + inner_w - dev_x, d(320));
     y += row_h + gap + d(2);
 
     // Bottom area: status line (own row when narrow) + action buttons.
@@ -5442,6 +5464,7 @@ struct AiResult {
 }
 
 fn ai_send(dlg: &mut Dialog) {
+    let device_s = omnicrt_native::ai::clean_device(&get_text(unsafe { GetDlgItem(dlg.hwnd, D_AI_DEVICE) }));
     let (base_s, model_s, key_typed, mode_idx, input_s, busy) = match &dlg.kind {
         Kind::Ai { base, model, key, mode, input, pending, .. } => (
             get_text(*base).trim().to_string(),
@@ -5518,9 +5541,10 @@ fn ai_send(dlg: &mut Dialog) {
         endpoint.path
     );
     let preview = format!(
-        "将发送到：{where_}{}\n模型：{model_s}　模式：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
+        "将发送到：{where_}{}\n模型：{model_s}　模式：{}\n设备：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
         if endpoint.is_local() { "（本机模型，不出网）" } else { "" },
         mode.label(),
+        if device_s.is_empty() { "不限".to_string() } else { device_s.clone() },
         red.text
     );
     let body_w = wide_z(&preview);
@@ -5534,7 +5558,7 @@ fn ai_send(dlg: &mut Dialog) {
         .map(|a| a.store.data_dir.join("ai-audit.log"))
         .unwrap_or_else(|| std::path::PathBuf::from("ai-audit.log"));
     let job = AiJob {
-        body: omnicrt_native::ai::build_request_body(&model_s, mode, &red.text),
+        body: omnicrt_native::ai::build_request_body(&model_s, mode, &device_s, &red.text),
         audit_head: format!(
             "[{}] {where_} model={model_s} mode={} redactions={}\n>>> {}\n",
             chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
@@ -5754,6 +5778,28 @@ fn ai_normalize_input_newlines(dlg: &Dialog) {
     }
 }
 
+fn ai_save_device(dlg: &Dialog, from_list: bool) {
+    let combo = unsafe { GetDlgItem(dlg.hwnd, D_AI_DEVICE) };
+    let raw = if from_list {
+        let idx = combo_index(combo);
+        omnicrt_native::ai::AI_DEVICES.get(idx).map(|s| s.to_string()).unwrap_or_else(|| get_text(combo))
+    } else {
+        get_text(combo)
+    };
+    let dev = omnicrt_native::ai::clean_device(&raw);
+    if let Some(app) = with_app(dlg.owner) {
+        let prev = app.config.extra.get("aiDevice").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        if prev != dev {
+            app.config.extra.insert("aiDevice".into(), dev.clone().into());
+            let _ = app.config.save(&app.config_path);
+            ai_set_status(
+                dlg,
+                &if dev.is_empty() { "设备：不限，AI 会给出多家厂商写法".to_string() } else { format!("设备已设为：{dev}") },
+            );
+        }
+    }
+}
+
 fn ai_copy(dlg: &Dialog) {
     let Kind::Ai { output, .. } = &dlg.kind else {
         return;
@@ -5874,6 +5920,7 @@ unsafe fn ai_apply_control_theme(dlg: &Dialog) {
         let scroll_theme = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
         let _ = SetWindowTheme(*mode, combo_theme.as_ptr(), null());
         let _ = SetWindowTheme(GetDlgItem(dlg.hwnd, D_AI_PRESET), combo_theme.as_ptr(), null());
+        let _ = SetWindowTheme(GetDlgItem(dlg.hwnd, D_AI_DEVICE), combo_theme.as_ptr(), null());
         let _ = SetWindowTheme(*input, scroll_theme.as_ptr(), null());
         let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
     }

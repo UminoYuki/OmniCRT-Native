@@ -95,13 +95,58 @@ fn strip_inline(s: &str) -> String {
     s.replace("**", "").replace("__", "").replace('`', "")
 }
 
-pub fn system_prompt(mode: AiMode) -> String {
+/// Common device families offered in the device picker. Index 0 = no constraint.
+pub const AI_DEVICES: &[&str] = &[
+    "不限（自动判断）",
+    "华为 OLT（MA5600T/MA5800）",
+    "华为交换机（S 系列 VRP）",
+    "华为路由器（AR/NE VRP）",
+    "中兴 OLT（C300/C600 ZXAN）",
+    "烽火 OLT（AN5516/AN6000）",
+    "华为 ONT/光猫（Telnet）",
+    "中兴 ONT/光猫（Telnet）",
+    "H3C 交换机/路由器（Comware）",
+    "锐捷（RGOS）",
+    "Cisco IOS/IOS-XE",
+    "Linux / BusyBox",
+];
+
+/// Normalise the device text: drop the "any" entry, newlines and excess length.
+pub fn clean_device(device: &str) -> String {
+    let d: String = device
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if d.is_empty() || d == AI_DEVICES[0] {
+        return String::new();
+    }
+    d.chars().take(60).collect()
+}
+
+fn device_rule(device: &str) -> String {
+    let d = clean_device(device);
+    if d.is_empty() {
+        return String::new();
+    }
+    format!("\n目标设备：{d}。只给出该设备/系统版本实际支持的命令语法与视图（如用户视图、系统视图、enable/config 模式），不要混入其他厂商或其他系列的写法；该型号不支持或不确定时直接说明，并给出最接近的替代命令。")
+}
+
+pub fn system_prompt(mode: AiMode, device: &str) -> String {
+    let device_set = !clean_device(device).is_empty();
     let role = match mode {
-        AiMode::Search => "你是资深网络与光接入设备工程师助手（OLT/ONT/交换机/路由器/Linux/BusyBox）。根据用户的中文描述给出可直接使用的命令：命令统一放在 ``` 代码块里，每行一条；代码块后用简短中文说明关键参数、适用厂商与注意事项。不确定厂商时分别给出华为/中兴/烽火等常见写法。",
+        AiMode::Search => "你是资深网络与光接入设备工程师助手（OLT/ONT/交换机/路由器/Linux/BusyBox）。根据用户的中文描述给出可直接使用的命令：命令统一放在 ``` 代码块里，每行一条；代码块后用简短中文说明关键参数、适用厂商与注意事项。",
         AiMode::Parse => "你是资深网络与光接入设备排障工程师。解析用户提供的命令输出或报错：先一句话结论，再列出关键字段含义与异常点，最后把建议的下一步排查命令放在 ``` 代码块里。",
         AiMode::Ask => "你是资深网络与嵌入式设备工程师助手，回答简洁准确，涉及命令时放在 ``` 代码块里。",
     };
-    format!("{role}\n{FORMAT_RULE}\n{PLACEHOLDER_RULE}")
+    let fallback = if device_set || mode != AiMode::Search {
+        ""
+    } else {
+        "\n未指定设备时分别给出华为/中兴/烽火等常见写法，并标明各自适用的厂商。"
+    };
+    format!("{role}{}{fallback}\n{FORMAT_RULE}\n{PLACEHOLDER_RULE}", device_rule(device))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -793,13 +838,13 @@ pub fn parse_endpoint(base: &str) -> Result<Endpoint, String> {
     })
 }
 
-pub fn build_request_body(model: &str, mode: AiMode, redacted_user: &str) -> String {
+pub fn build_request_body(model: &str, mode: AiMode, device: &str, redacted_user: &str) -> String {
     json!({
         "model": model,
         "stream": false,
         "temperature": 0.2,
         "messages": [
-            {"role": "system", "content": system_prompt(mode)},
+            {"role": "system", "content": system_prompt(mode, device)},
             {"role": "user", "content": redacted_user},
         ]
     })
@@ -1063,11 +1108,24 @@ mod tests {
 
     #[test]
     fn request_body_has_system_rule() {
-        let b = build_request_body("m", AiMode::Search, "<IP_1>");
+        let b = build_request_body("m", AiMode::Search, "", "<IP_1>");
         let v: Value = serde_json::from_str(&b).unwrap();
         assert_eq!(v["model"], "m");
         assert!(v["messages"][0]["content"].as_str().unwrap().contains("占位符"));
         assert_eq!(v["messages"][1]["content"], "<IP_1>");
+    }
+
+    #[test]
+    fn device_constrains_prompt() {
+        let any = system_prompt(AiMode::Search, AI_DEVICES[0]);
+        assert!(any.contains("华为/中兴/烽火") && !any.contains("目标设备"));
+        let s = system_prompt(AiMode::Search, "华为 S7700\nV200R010");
+        assert!(s.contains("目标设备：华为 S7700 V200R010"));
+        assert!(!s.contains("华为/中兴/烽火"));
+        assert_eq!(clean_device("   "), "");
+        assert_eq!(clean_device(&"x".repeat(100)).chars().count(), 60);
+        let b: Value = serde_json::from_str(&build_request_body("m", AiMode::Parse, "Cisco IOS/IOS-XE", "hi")).unwrap();
+        assert!(b["messages"][0]["content"].as_str().unwrap().contains("Cisco IOS"));
     }
 
     #[test]
