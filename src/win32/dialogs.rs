@@ -102,6 +102,8 @@ const D_AI_COPY: i32 = 75;
 const D_AI_FILL: i32 = 76;
 const D_AI_NOTE: i32 = 77;
 const D_AI_DOCK: i32 = 78;
+const D_AI_PRESET: i32 = 79;
+const D_AI_GETKEY: i32 = 80;
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
 const NOTES_FONT_MAX: i32 = 32;
@@ -1112,6 +1114,15 @@ unsafe extern "system" fn dialog_proc(
 }
 
 fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
+    if id == D_AI_PRESET && code == CBN_SELCHANGE {
+        ai_on_preset_change(dlg);
+        return;
+    }
+    if id == D_AI_BASE && code == EN_KILLFOCUS {
+        ai_sync_preset(dlg);
+        ai_refresh_key_cue(dlg);
+        return;
+    }
     if id == D_PROTO && code == CBN_SELCHANGE {
         if let Kind::Session { fields, .. } = &dlg.kind {
             apply_protocol_visibility(fields);
@@ -1140,6 +1151,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
     if matches!(dlg.kind, Kind::Ai { .. }) && (code == BN_CLICKED as u32 || code == 0) {
         match id {
             D_AI_SAVE_CFG => ai_save_config(dlg),
+            D_AI_GETKEY => ai_open_key_page(dlg),
             D_AI_SEND => ai_send(dlg),
             D_AI_PASTE => {
                 if let (Kind::Ai { input, .. }, Some(clip)) = (&dlg.kind, clipboard_get()) {
@@ -4671,12 +4683,69 @@ fn ai_max_chars(owner: HWND) -> usize {
         .unwrap_or(omnicrt_native::ai::DEFAULT_MAX_CHARS)
 }
 
-fn ai_has_saved_key(owner: HWND) -> bool {
-    !ai_cfg_str(owner, "aiKeyEnc").is_empty()
+/// Encrypted key (hex) for the provider at `base`. Keys are stored per
+/// host so a key is never sent to a different provider. The legacy single
+/// `aiKeyEnc` is honoured only for the host it was saved with.
+fn ai_saved_key_hex(owner: HWND, base: &str) -> String {
+    let Some(slot) = omnicrt_native::ai::key_slot(base) else {
+        return String::new();
+    };
+    let Some(app) = with_app(owner) else {
+        return String::new();
+    };
+    if let Some(h) = app
+        .config
+        .extra
+        .get("aiKeys")
+        .and_then(|m| m.get(&slot))
+        .and_then(|v| v.as_str())
+    {
+        return h.to_string();
+    }
+    let legacy_base = app.config.extra.get("aiBaseUrl").and_then(|v| v.as_str()).unwrap_or("");
+    if omnicrt_native::ai::key_slot(legacy_base).as_deref() == Some(slot.as_str()) {
+        if let Some(h) = app.config.extra.get("aiKeyEnc").and_then(|v| v.as_str()) {
+            return h.to_string();
+        }
+    }
+    String::new()
 }
 
-fn ai_saved_key(owner: HWND) -> String {
-    let hex = ai_cfg_str(owner, "aiKeyEnc");
+/// Move the pre-0.4.2 single `aiKeyEnc` into the per-provider `aiKeys` map.
+fn ai_migrate_legacy_key(owner: HWND) {
+    let Some(app) = with_app(owner) else { return };
+    let Some(hex) = app.config.extra.get("aiKeyEnc").and_then(|v| v.as_str()).map(str::to_string) else {
+        return;
+    };
+    let base = app.config.extra.get("aiBaseUrl").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if let Some(slot) = omnicrt_native::ai::key_slot(&base) {
+        let keys = app
+            .config
+            .extra
+            .entry("aiKeys".to_string())
+            .or_insert_with(|| serde_json::Value::Object(Default::default()));
+        if let Some(m) = keys.as_object_mut() {
+            m.entry(slot).or_insert(hex.into());
+        }
+    }
+    app.config.extra.remove("aiKeyEnc");
+    let _ = app.config.save(&app.config_path);
+}
+
+fn ai_persist_endpoint(owner: HWND, base: &str, model: &str) {
+    if let Some(app) = with_app(owner) {
+        app.config.extra.insert("aiBaseUrl".into(), base.into());
+        app.config.extra.insert("aiModel".into(), model.into());
+        let _ = app.config.save(&app.config_path);
+    }
+}
+
+fn ai_has_saved_key(owner: HWND, base: &str) -> bool {
+    !ai_saved_key_hex(owner, base).is_empty()
+}
+
+fn ai_saved_key(owner: HWND, base: &str) -> String {
+    let hex = ai_saved_key_hex(owner, base);
     omnicrt_native::ai::from_hex(&hex)
         .and_then(|c| super::ai_net::unprotect(&c))
         .and_then(|p| String::from_utf8(p).ok())
@@ -4702,6 +4771,7 @@ pub fn ai(owner: HWND) {
             return;
         }
     }
+    ai_migrate_legacy_key(owner);
     let docked = with_app(owner)
         .and_then(|a| a.config.extra.get("aiDocked").and_then(|v| v.as_bool()))
         .unwrap_or(false);
@@ -4864,6 +4934,7 @@ fn open_ai_window(owner: HWND, docked: bool, snap: Option<AiSnapshot>) {
                 let combo_theme = wide_z(if colors.dark { "DarkMode_CFD" } else { "Explorer" });
                 let scroll_theme = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
                 let _ = SetWindowTheme(*mode, combo_theme.as_ptr(), null());
+                let _ = SetWindowTheme(GetDlgItem(hwnd, D_AI_PRESET), combo_theme.as_ptr(), null());
                 let _ = SetWindowTheme(*input, scroll_theme.as_ptr(), null());
                 let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
             }
@@ -4891,6 +4962,8 @@ fn open_ai_window(owner: HWND, docked: bool, snap: Option<AiSnapshot>) {
                 *last_answer = s.last_answer;
             }
             ai_update_counter(&boxed);
+            ai_sync_preset(&boxed);
+            ai_refresh_key_cue(&boxed);
             ai_set_status(
                 &boxed,
                 if docked { "已靠右停靠（拖左侧边线调宽）" } else { "已恢复为独立浮动窗口" },
@@ -4934,6 +5007,20 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
             id,
         )
     };
+    let lbl_preset = st("服务商");
+    let preset = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | combo_style(),
+        D_AI_PRESET,
+    );
+    for p in omnicrt_native::ai::AI_PRESETS {
+        combo_add(preset, p.label);
+    }
+    combo_add(preset, "自定义");
+    place_button(hwnd, D_AI_GETKEY, "申请 Key", 0, 0, 84);
     let lbl_base = st("接口");
     let base = ed(D_AI_BASE, ES_AUTOHSCROLL as u32);
     set_cue_banner(base, "https://api.deepseek.com/v1  或本机 http://127.0.0.1:11434/v1");
@@ -4945,14 +5032,6 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     set_text(model, &ai_cfg_str(owner, "aiModel"));
     let lbl_key = st("Key");
     let key = ed(D_AI_KEY, ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32);
-    set_cue_banner(
-        key,
-        if ai_has_saved_key(owner) {
-            "已加密保存（留空则沿用）"
-        } else {
-            "API Key（DPAPI 加密保存，本机模型可留空）"
-        },
-    );
     place_button(hwnd, D_AI_SAVE_CFG, "保存配置", 0, 0, 84);
 
     let lbl_mode = st("模式");
@@ -4994,7 +5073,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
 
     apply_font(owner, hwnd);
     dlg.kind = Kind::Ai {
-        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out],
+        ctrls: vec![lbl_base, lbl_model, lbl_key, lbl_mode, tip, lbl_out, lbl_preset, preset],
         base,
         model,
         key,
@@ -5009,6 +5088,73 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
         docked,
     };
     ai_update_counter(dlg);
+    ai_sync_preset(dlg);
+    ai_refresh_key_cue(dlg);
+}
+
+fn ai_preset_combo(dlg: &Dialog) -> HWND {
+    unsafe { GetDlgItem(dlg.hwnd, D_AI_PRESET) }
+}
+
+/// Select the preset matching the current base URL (or 自定义).
+fn ai_sync_preset(dlg: &Dialog) {
+    let Kind::Ai { base, .. } = &dlg.kind else { return };
+    let idx = omnicrt_native::ai::preset_for_base(&get_text(*base))
+        .unwrap_or(omnicrt_native::ai::AI_PRESETS.len());
+    unsafe { SendMessageW(ai_preset_combo(dlg), CB_SETCURSEL, idx, 0) };
+}
+
+fn ai_refresh_key_cue(dlg: &Dialog) {
+    let Kind::Ai { base, key, .. } = &dlg.kind else { return };
+    let b = get_text(*base);
+    let local = omnicrt_native::ai::parse_endpoint(&b).map(|e| e.is_local()).unwrap_or(false);
+    let cue = if ai_has_saved_key(dlg.owner, &b) {
+        "此服务商的 Key 已加密保存（留空则沿用）"
+    } else if local {
+        "本机模型无需 Key"
+    } else {
+        "API Key（按服务商分别 DPAPI 加密保存）"
+    };
+    unsafe { set_cue_banner(*key, cue) };
+}
+
+fn ai_on_preset_change(dlg: &mut Dialog) {
+    let idx = combo_index(ai_preset_combo(dlg));
+    let Some(p) = omnicrt_native::ai::AI_PRESETS.get(idx).copied() else {
+        ai_set_status(dlg, "自定义：手动填写任意 OpenAI 兼容接口");
+        return;
+    };
+    if let Kind::Ai { base, model, key, .. } = &dlg.kind {
+        set_text(*base, p.base);
+        set_text(*model, p.model);
+        set_text(*key, "");
+    }
+    ai_persist_endpoint(dlg.owner, p.base, p.model);
+    ai_refresh_key_cue(dlg);
+    let has = ai_has_saved_key(dlg.owner, p.base);
+    let local = omnicrt_native::ai::parse_endpoint(p.base).map(|e| e.is_local()).unwrap_or(false);
+    let tail = if has || local { "" } else { " · 点「申请 Key」获取后填入并保存" };
+    ai_set_status(dlg, &format!("{}{}", p.note, tail));
+}
+
+fn ai_open_key_page(dlg: &Dialog) {
+    let idx = combo_index(ai_preset_combo(dlg));
+    let Some(p) = omnicrt_native::ai::AI_PRESETS.get(idx) else {
+        ai_set_status(dlg, "自定义接口请到对应服务商官网申请 Key");
+        return;
+    };
+    let url = wide_z(p.key_url);
+    let verb = wide_z("open");
+    unsafe {
+        windows_sys::Win32::UI::Shell::ShellExecuteW(
+            dlg.hwnd,
+            verb.as_ptr(),
+            url.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 unsafe fn layout_ai(dlg: &Dialog) {
@@ -5027,7 +5173,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     else {
         return;
     };
-    if ctrls.len() < 6 {
+    if ctrls.len() < 8 {
         return;
     }
     let hwnd = dlg.hwnd;
@@ -5038,7 +5184,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let narrow = cw < d(560);
     let pad = if narrow { d(8) } else { d(12) };
     let gap = if narrow { d(6) } else { d(8) };
-    let lbl_w = d(36);
+    let lbl_w = d(44);
     let row_h = d(24);
     let btn_h = d(28);
     let inner_w = cw - pad * 2;
@@ -5053,6 +5199,12 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let save_w = d(84);
 
     let mut y = pad;
+    let getkey_w = d(84);
+    mv(ctrls[6], pad, y + d(4), lbl_w, d(20));
+    let preset_w = if narrow { field_w - getkey_w - gap } else { d(240) };
+    mv(ctrls[7], field_x, y, preset_w, d(260));
+    btn(D_AI_GETKEY, field_x + preset_w + gap, y - d(2), getkey_w);
+    y += row_h + gap;
     mv(ctrls[0], pad, y + d(4), lbl_w, d(20));
     mv(*base, field_x, y, field_w, row_h);
     y += row_h + gap;
@@ -5169,15 +5321,27 @@ fn ai_save_config(dlg: &mut Dialog) {
     }
     let mut key_saved = false;
     if let Some(app) = with_app(dlg.owner) {
-        app.config.extra.insert("aiBaseUrl".into(), base_s.into());
+        app.config.extra.insert("aiBaseUrl".into(), base_s.clone().into());
         app.config.extra.insert("aiModel".into(), model_s.into());
         let k = key_s.trim();
         if !k.is_empty() {
+            let Some(slot) = omnicrt_native::ai::key_slot(&base_s) else {
+                ai_set_status(dlg, "请先填写正确的接口地址，再保存 Key");
+                return;
+            };
             match super::ai_net::protect(k.as_bytes()) {
                 Some(c) => {
-                    app.config
+                    let keys = app
+                        .config
                         .extra
-                        .insert("aiKeyEnc".into(), omnicrt_native::ai::to_hex(&c).into());
+                        .entry("aiKeys".to_string())
+                        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+                    if !keys.is_object() {
+                        *keys = serde_json::Value::Object(Default::default());
+                    }
+                    if let Some(m) = keys.as_object_mut() {
+                        m.insert(slot, omnicrt_native::ai::to_hex(&c).into());
+                    }
                     key_saved = true;
                 }
                 None => {
@@ -5190,8 +5354,8 @@ fn ai_save_config(dlg: &mut Dialog) {
     }
     if key_saved {
         set_text(key_h, "");
-        unsafe { set_cue_banner(key_h, "已加密保存（留空则沿用）") };
     }
+    ai_refresh_key_cue(dlg);
     ai_set_status(
         dlg,
         if key_saved {
@@ -5241,7 +5405,7 @@ fn ai_send(dlg: &mut Dialog) {
         ai_set_status(dlg, "请先填写模型名称");
         return;
     }
-    let key = if key_typed.is_empty() { ai_saved_key(dlg.owner) } else { key_typed };
+    let key = if key_typed.is_empty() { ai_saved_key(dlg.owner, &base_s) } else { key_typed };
     if key.is_empty() && !endpoint.is_local() {
         ai_set_status(dlg, "远程接口需要 API Key，填好后点「保存配置」");
         return;

@@ -613,6 +613,84 @@ fn is_local_host(h: &str) -> bool {
 
 /// Parse an OpenAI-compatible base URL (e.g. `https://api.deepseek.com/v1`).
 /// Plain `http://` is only allowed for local models (Ollama / LM Studio).
+/// Built-in provider presets. All speak the OpenAI chat-completions format.
+#[derive(Debug, Clone, Copy)]
+pub struct AiPreset {
+    pub label: &'static str,
+    pub base: &'static str,
+    pub model: &'static str,
+    pub key_url: &'static str,
+    pub note: &'static str,
+}
+
+pub const AI_PRESETS: &[AiPreset] = &[
+    AiPreset {
+        label: "智谱 GLM（免费）",
+        base: "https://open.bigmodel.cn/api/paas/v4",
+        model: "glm-4.7-flash",
+        key_url: "https://open.bigmodel.cn/usercenter/apikeys",
+        note: "GLM-4.7-Flash 免费，中文和网络设备命令表现好",
+    },
+    AiPreset {
+        label: "Groq（免费额度）",
+        base: "https://api.groq.com/openai/v1",
+        model: "openai/gpt-oss-120b",
+        key_url: "https://console.groq.com/keys",
+        note: "免费档约每模型 10 次/分、100 次/天，速度很快",
+    },
+    AiPreset {
+        label: "Google Gemini（免费额度）",
+        base: "https://generativelanguage.googleapis.com/v1beta/openai/",
+        model: "gemini-3.5-flash-lite",
+        key_url: "https://aistudio.google.com/apikey",
+        note: "免费档数据可能被用于训练，别贴敏感配置",
+    },
+    AiPreset {
+        label: "OpenRouter（:free 模型）",
+        base: "https://openrouter.ai/api/v1",
+        model: "openrouter/free",
+        key_url: "https://openrouter.ai/keys",
+        note: "openrouter/free 自动挑免费模型；未充值每天约 50 次",
+    },
+    AiPreset {
+        label: "硅基流动（免费小模型）",
+        base: "https://api.siliconflow.cn/v1",
+        model: "Qwen/Qwen3-8B",
+        key_url: "https://cloud.siliconflow.cn/account/ak",
+        note: "免费模型需实名；带 Pro/ 前缀的模型收费",
+    },
+    AiPreset {
+        label: "Ollama 本机（离线）",
+        base: "http://127.0.0.1:11434/v1",
+        model: "qwen2.5:7b",
+        key_url: "https://ollama.com/download",
+        note: "数据不出本机，Key 留空；先 ollama pull qwen2.5:7b",
+    },
+    AiPreset {
+        label: "DeepSeek（付费）",
+        base: "https://api.deepseek.com/v1",
+        model: "deepseek-chat",
+        key_url: "https://platform.deepseek.com/api_keys",
+        note: "按量付费，价格便宜",
+    },
+];
+
+/// Index into [`AI_PRESETS`] whose host and port match `base`, if any.
+pub fn preset_for_base(base: &str) -> Option<usize> {
+    let e = parse_endpoint(base).ok()?;
+    AI_PRESETS.iter().position(|p| {
+        parse_endpoint(p.base)
+            .map(|pe| pe.host.eq_ignore_ascii_case(&e.host) && pe.port == e.port)
+            .unwrap_or(false)
+    })
+}
+
+/// Config key under which a provider's encrypted API key is stored.
+pub fn key_slot(base: &str) -> Option<String> {
+    let e = parse_endpoint(base).ok()?;
+    Some(format!("{}:{}", e.host.to_ascii_lowercase(), e.port))
+}
+
 pub fn parse_endpoint(base: &str) -> Result<Endpoint, String> {
     let base = base.trim();
     let (https, rest) = if let Some(r) = base.strip_prefix("https://") {
@@ -827,6 +905,23 @@ mod tests {
         let long = "x ".repeat(1500);
         assert!(matches!(check_input(&long, 2000), Err(Blocked::TooLong { .. })));
         assert!(check_input("display version", 2000).is_ok());
+    }
+
+    #[test]
+    fn presets_are_valid_and_matchable() {
+        for (i, p) in AI_PRESETS.iter().enumerate() {
+            let e = parse_endpoint(p.base).unwrap();
+            assert!(e.path.ends_with("/chat/completions"), "{}", p.label);
+            assert_eq!(preset_for_base(p.base), Some(i));
+            assert!(p.key_url.starts_with("https://"));
+        }
+        assert_eq!(
+            parse_endpoint(AI_PRESETS[2].base).unwrap().path,
+            "/v1beta/openai/chat/completions"
+        );
+        assert_eq!(preset_for_base("https://example.com/v1"), None);
+        assert_eq!(key_slot("https://API.groq.com/openai/v1").as_deref(), Some("api.groq.com:443"));
+        assert_ne!(key_slot(AI_PRESETS[0].base), key_slot(AI_PRESETS[1].base));
     }
 
     #[test]
