@@ -119,6 +119,34 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
             .get((id - ID_BTN_BASE) as usize)
             .and_then(|(_, button_id)| app.selected_button_id.as_ref().map(|sel| sel == button_id))
             .unwrap_or(false);
+    if is_cmd_icon_button(id) {
+        // SecureCRT-style flat toolbar: no border, no resting fill; a soft
+        // highlight only while hovered or pressed.
+        let disabled = IsWindowEnabled(dis.hwndItem) == 0;
+        let pressed = !disabled && (dis.itemState & ODS_SELECTED != 0);
+        let hover = !disabled && button_hovered(dis.hwndItem);
+        let mut fill = theme.panel;
+        if pressed {
+            fill = mix(theme.accent, theme.panel);
+        } else if hover {
+            fill = mix(theme.fg, theme.panel);
+        }
+        let bg_br = CreateSolidBrush(theme.panel.to_colorref());
+        FillRect(dis.hDC, &dis.rcItem, bg_br);
+        DeleteObject(bg_br as HGDIOBJ);
+        if pressed || hover {
+            let hl = CreateSolidBrush(fill.to_colorref());
+            FillRect(dis.hDC, &dis.rcItem, hl);
+            DeleteObject(hl as HGDIOBJ);
+        }
+        let icon_color = if disabled {
+            mix(theme.fg, theme.panel)
+        } else {
+            theme.fg
+        };
+        paint_cmd_icon(dis.hDC, &dis.rcItem, id, icon_color, fill, app.dpi);
+        return;
+    }
     let disabled = IsWindowEnabled(dis.hwndItem) == 0;
     let pressed = !disabled && (dis.itemState & ODS_SELECTED != 0);
     let hover = !disabled && button_hovered(dis.hwndItem);
@@ -138,16 +166,6 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
         mix(theme.fg, theme.panel)
     };
     fill_round(dis.hDC, &dis.rcItem, fill, border);
-
-    if is_cmd_icon_button(id) {
-        let icon_color = if disabled {
-            mix(theme.fg, theme.panel)
-        } else {
-            theme.fg
-        };
-        paint_cmd_icon(dis.hDC, &dis.rcItem, id, icon_color, fill, app.dpi);
-        return;
-    }
 
     let mut accent = None;
     if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {

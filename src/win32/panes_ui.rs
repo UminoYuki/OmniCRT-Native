@@ -1,9 +1,9 @@
-//! SecureCRT-style pane containers, slim title bars with pushpin & position menu,
-//! vertical auto-hide edge strips, and pane splitters.
+//! SecureCRT-style pane containers, slim title bars with a pushpin, and the
+//! vertical auto-hide edge strip on the left.
 
 use super::chrome::mix;
 use super::*;
-use omnicrt_native::panes::{CmdPanePos, PaneId};
+use omnicrt_native::panes::PaneId;
 use omnicrt_native::theme::{theme_by_id, Rgb};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -15,27 +15,21 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 pub(super) const PANE_CLASS: windows_sys::core::PCWSTR = w!("OmniCRTPane");
 pub(super) const STRIP_CLASS: windows_sys::core::PCWSTR = w!("OmniCRTStrip");
-pub(super) const CMD_SPLIT_V_CLASS: windows_sys::core::PCWSTR = w!("OmniCRTCmdSplitV");
-pub(super) const STACK_SPLIT_H_CLASS: windows_sys::core::PCWSTR = w!("OmniCRTStackSplitH");
 
 pub(super) const ID_PANE_SESS: i32 = 1240;
 pub(super) const ID_PANE_CMD: i32 = 1241;
 pub(super) const ID_STRIP_LEFT: i32 = 1242;
-pub(super) const ID_STRIP_RIGHT: i32 = 1243;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TitleHit {
     None,
     Pin,
-    PosMenu,
 }
 
 pub(super) unsafe fn register(instance: HINSTANCE) {
     let classes: &[(windows_sys::core::PCWSTR, WNDPROC)] = &[
         (PANE_CLASS, Some(pane_proc)),
         (STRIP_CLASS, Some(strip_proc)),
-        (CMD_SPLIT_V_CLASS, Some(cmd_split_v_proc)),
-        (STACK_SPLIT_H_CLASS, Some(stack_split_h_proc)),
     ];
     for (name, proc) in classes {
         let wc = WNDCLASSW {
@@ -67,30 +61,18 @@ fn pane_id_for(hwnd: HWND) -> PaneId {
     }
 }
 
-fn title_button_rects(w: i32, dpi: u32, is_cmd: bool) -> (RECT, Option<RECT>) {
+fn pin_button_rect(w: i32, dpi: u32) -> RECT {
     let th = title_bar_height(dpi);
     let bw = dp(dpi, 20);
     let bh = dp(dpi, 18);
     let pad = dp(dpi, 3);
     let top = (th - bh) / 2;
-    let pin = RECT {
+    RECT {
         left: (w - pad - bw).max(0),
         top,
         right: (w - pad).max(0),
         bottom: top + bh,
-    };
-    let menu = if is_cmd {
-        let gap = dp(dpi, 2);
-        Some(RECT {
-            left: (pin.left - gap - bw).max(0),
-            top,
-            right: (pin.left - gap).max(0),
-            bottom: top + bh,
-        })
-    } else {
-        None
-    };
-    (pin, menu)
+    }
 }
 
 fn hit_test_title(hwnd: HWND, dpi: u32, x: i32, y: i32) -> TitleHit {
@@ -100,17 +82,12 @@ fn hit_test_title(hwnd: HWND, dpi: u32, x: i32, y: i32) -> TitleHit {
     if y < 0 || y >= th {
         return TitleHit::None;
     }
-    let is_cmd = pane_id_for(hwnd) == PaneId::Commands;
-    let (pin, menu) = title_button_rects(rc.right - rc.left, dpi, is_cmd);
+    let pin = pin_button_rect(rc.right - rc.left, dpi);
     if pt_in_rect(&pin, x, y) {
-        return TitleHit::Pin;
+        TitleHit::Pin
+    } else {
+        TitleHit::None
     }
-    if let Some(m) = menu {
-        if pt_in_rect(&m, x, y) {
-            return TitleHit::PosMenu;
-        }
-    }
-    TitleHit::None
 }
 
 fn pt_in_rect(rc: &RECT, x: i32, y: i32) -> bool {
@@ -203,19 +180,6 @@ unsafe fn draw_pushpin(hdc: HDC, rc: &RECT, pinned: bool, color: Rgb, dpi: u32) 
     DeleteObject(brush as HGDIOBJ);
 }
 
-unsafe fn draw_chevron_down(hdc: HDC, rc: &RECT, color: Rgb, dpi: u32) {
-    let cx = (rc.left + rc.right) / 2;
-    let cy = (rc.top + rc.bottom) / 2;
-    let u = |v: i32| dp(dpi, v);
-    let pen = CreatePen(PS_SOLID, u(1).max(1), color.to_colorref());
-    let old = SelectObject(hdc, pen as HGDIOBJ);
-    MoveToEx(hdc, cx - u(3), cy - u(1), null_mut());
-    LineTo(hdc, cx, cy + u(2));
-    LineTo(hdc, cx + u(3) + 1, cy - u(1) - 1);
-    SelectObject(hdc, old);
-    DeleteObject(pen as HGDIOBJ);
-}
-
 unsafe fn fill_hover_box(hdc: HDC, rc: &RECT, fill: Rgb, border: Rgb) {
     let brush = CreateSolidBrush(fill.to_colorref());
     let pen = CreatePen(PS_SOLID, 1, border.to_colorref());
@@ -300,18 +264,6 @@ unsafe extern "system" fn pane_proc(
                                 },
                             );
                         }
-                        TitleHit::PosMenu => {
-                            let mut wrc: RECT = zeroed();
-                            GetWindowRect(hwnd, &mut wrc);
-                            cmdtree::schedule_tip(
-                                app,
-                                "调整命令管理位置".into(),
-                                POINT {
-                                    x: wrc.right - dp(app.dpi, 110),
-                                    y: wrc.top + title_bar_height(app.dpi) + 4,
-                                },
-                            );
-                        }
                         TitleHit::None => cmdtree::hide_tip(app),
                     }
                 }
@@ -346,34 +298,7 @@ unsafe extern "system" fn pane_proc(
                         };
                         PostMessageW(owner, WM_COMMAND, cmd as usize, 0);
                     }
-                    TitleHit::PosMenu if pane == PaneId::Commands => {
-                        let mut rc: RECT = zeroed();
-                        GetClientRect(hwnd, &mut rc);
-                        let (_, menu_rc) = title_button_rects(rc.right - rc.left, app.dpi, true);
-                        let m = menu_rc.unwrap_or(rc);
-                        let mut pt = POINT {
-                            x: m.left,
-                            y: m.bottom + 2,
-                        };
-                        ClientToScreen(hwnd, &mut pt);
-                        app.popup_cmd_pos_menu(pt);
-                    }
                     _ => {}
-                }
-            }
-            0
-        }
-        WM_RBUTTONUP => {
-            if let Some(app) = with_app(owner) {
-                let pane = pane_id_for(hwnd);
-                if pane == PaneId::Commands && yl(lparam) < title_bar_height(app.dpi) {
-                    let mut pt = POINT {
-                        x: xl(lparam),
-                        y: yl(lparam),
-                    };
-                    ClientToScreen(hwnd, &mut pt);
-                    app.popup_cmd_pos_menu(pt);
-                    return 0;
                 }
             }
             0
@@ -385,7 +310,6 @@ unsafe extern "system" fn pane_proc(
 unsafe fn paint_pane(app: &App, hwnd: HWND, hdc: HDC) {
     let theme = theme_by_id(app.active_theme_id());
     let pane = pane_id_for(hwnd);
-    let is_cmd = pane == PaneId::Commands;
     let pinned = app.is_pane_pinned(pane);
     let is_flyout = app.flyout_pane == Some(pane);
     let hover = app.pane_title_hover(pane);
@@ -427,11 +351,15 @@ unsafe fn paint_pane(app: &App, hwnd: HWND, hdc: HDC) {
     DeleteObject(div_br as HGDIOBJ);
 
     // Buttons on right of title bar.
-    let (pin_rc, menu_rc) = title_button_rects(w, app.dpi, is_cmd);
-    let text_right = menu_rc.map(|r| r.left).unwrap_or(pin_rc.left) - dp(app.dpi, 4);
+    let pin_rc = pin_button_rect(w, app.dpi);
+    let text_right = pin_rc.left - dp(app.dpi, 4);
 
     // Title text on left.
-    let title = if is_cmd { "命令管理" } else { "会话管理" };
+    let title = if pane == PaneId::Commands {
+        "命令管理"
+    } else {
+        "会话管理"
+    };
     let wide = utf16(title);
     SetBkMode(hdc, TRANSPARENT as i32);
     SetTextColor(hdc, theme.fg.to_colorref());
@@ -450,14 +378,6 @@ unsafe fn paint_pane(app: &App, hwnd: HWND, hdc: HDC) {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
     );
 
-    // Position menu chevron button (Command Manager only).
-    if let Some(m_rc) = menu_rc {
-        if hover == TitleHit::PosMenu {
-            fill_hover_box(hdc, &m_rc, mix(theme.fg, header_fill), theme.accent);
-        }
-        draw_chevron_down(hdc, &m_rc, theme.fg, app.dpi);
-    }
-
     // Pushpin button.
     if hover == TitleHit::Pin {
         fill_hover_box(hdc, &pin_rc, mix(theme.fg, header_fill), theme.accent);
@@ -468,6 +388,12 @@ unsafe fn paint_pane(app: &App, hwnd: HWND, hdc: HDC) {
         theme.fg
     };
     draw_pushpin(hdc, &pin_rc, pinned, pin_color, app.dpi);
+
+    // SecureCRT-style group separators between command toolbar icons:
+    // send | new | cut copy paste | delete props.
+    if pane == PaneId::Commands {
+        paint_cmd_toolbar_separators(app, hdc);
+    }
 
     // Crisp outer border when shown as a floating overlay above the terminal.
     if is_flyout {
@@ -545,18 +471,14 @@ unsafe extern "system" fn strip_proc(
     }
 }
 
-fn strip_tabs_for(app: &App, hwnd: HWND) -> &[PaneId] {
-    if unsafe { GetDlgCtrlID(hwnd) } == ID_STRIP_RIGHT {
-        &app.right_strip_tabs
-    } else {
-        &app.left_strip_tabs
-    }
+fn strip_tabs_for(app: &App) -> &[PaneId] {
+    &app.left_strip_tabs
 }
 
 fn strip_hit_test(app: &App, hwnd: HWND, x: i32, y: i32) -> Option<PaneId> {
     let mut rc: RECT = unsafe { zeroed() };
     unsafe { GetClientRect(hwnd, &mut rc) };
-    let tabs = strip_tabs_for(app, hwnd);
+    let tabs = strip_tabs_for(app);
     for (pane, trc) in strip_tab_rects(tabs, rc.right - rc.left, app.dpi) {
         if pt_in_rect(&trc, x, y) {
             return Some(pane);
@@ -567,7 +489,6 @@ fn strip_hit_test(app: &App, hwnd: HWND, x: i32, y: i32) -> Option<PaneId> {
 
 unsafe fn paint_strip(app: &App, hwnd: HWND, hdc: HDC) {
     let theme = theme_by_id(app.active_theme_id());
-    let is_right = GetDlgCtrlID(hwnd) == ID_STRIP_RIGHT;
     let mut rc: RECT = zeroed();
     GetClientRect(hwnd, &mut rc);
     let w = rc.right - rc.left;
@@ -577,7 +498,7 @@ unsafe fn paint_strip(app: &App, hwnd: HWND, hdc: HDC) {
     DeleteObject(bg as HGDIOBJ);
 
     // Subtle divider on the inner edge of the strip.
-    let line_x = if is_right { 0 } else { (w - 1).max(0) };
+    let line_x = (w - 1).max(0);
     let line_rc = RECT {
         left: line_x,
         top: 0,
@@ -588,7 +509,7 @@ unsafe fn paint_strip(app: &App, hwnd: HWND, hdc: HDC) {
     FillRect(hdc, &line_rc, line_br);
     DeleteObject(line_br as HGDIOBJ);
 
-    let tabs = strip_tabs_for(app, hwnd);
+    let tabs = strip_tabs_for(app);
     let rects = strip_tab_rects(tabs, w, app.dpi);
     SetBkMode(hdc, TRANSPARENT as i32);
 
@@ -610,11 +531,7 @@ unsafe fn paint_strip(app: &App, hwnd: HWND, hdc: HDC) {
         fill_hover_box(hdc, &trc, fill, border);
 
         if active {
-            let bar_x = if is_right {
-                (trc.right - dp(app.dpi, 2)).max(trc.left)
-            } else {
-                trc.left
-            };
+            let bar_x = trc.left;
             let bar = RECT {
                 left: bar_x,
                 top: trc.top + dp(app.dpi, 3),
@@ -630,173 +547,60 @@ unsafe fn paint_strip(app: &App, hwnd: HWND, hdc: HDC) {
             PaneId::Sessions => "会话管理",
             PaneId::Commands => "命令管理",
         };
-        let wide = utf16(label);
-        // Measure unrotated extent with ui_font, then draw rotated 90° CW with ui_font_vert.
-        let mut sz: SIZE = zeroed();
+        // Stack the characters upright (top to bottom) with the normal UI font:
+        // rotated CJK glyphs are hard to read on a narrow strip.
+        let chars: Vec<Vec<u16>> = label.chars().map(|c| utf16(&c.to_string())).collect();
         SelectObject(hdc, app.ui_font as HGDIOBJ);
-        GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+        SetTextColor(hdc, theme.fg.to_colorref());
+        let mut line_h = 0;
+        for ch in &chars {
+            let mut sz: SIZE = zeroed();
+            GetTextExtentPoint32W(hdc, ch.as_ptr(), ch.len() as i32, &mut sz);
+            line_h = line_h.max(sz.cy);
+        }
+        let step = line_h + dp(app.dpi, 1);
+        let total = step * chars.len() as i32;
         let tab_w = trc.right - trc.left;
         let tab_h = trc.bottom - trc.top;
-        // For cEscapement = 2700 (90° CW), (tx, ty) is the top-right corner of the rotated box.
-        let tx = trc.left + (tab_w + sz.cy) / 2;
-        let ty = trc.top + (tab_h - sz.cx) / 2;
-        SetTextColor(hdc, theme.fg.to_colorref());
-        let font = if !app.ui_font_vert.is_null() {
-            app.ui_font_vert
-        } else {
-            app.ui_font
+        let mut cy = trc.top + (tab_h - total) / 2;
+        for ch in &chars {
+            let mut sz: SIZE = zeroed();
+            GetTextExtentPoint32W(hdc, ch.as_ptr(), ch.len() as i32, &mut sz);
+            let cx = trc.left + (tab_w - sz.cx) / 2 + dp(app.dpi, 1);
+            TextOutW(hdc, cx, cy, ch.as_ptr(), ch.len() as i32);
+            cy += step;
+        }
+    }
+}
+
+
+unsafe fn paint_cmd_toolbar_separators(app: &App, hdc: HDC) {
+    let theme = theme_by_id(app.active_theme_id());
+    let btns = app.cmd_toolbar_buttons();
+    if btns.len() < 7 {
+        return;
+    }
+    let brush = CreateSolidBrush(mix(theme.fg, theme.panel).to_colorref());
+    // Separator sits in the gap after these button indices.
+    for (left_idx, right_idx) in [(0usize, 1usize), (1, 2), (4, 5)] {
+        let mut a: RECT = zeroed();
+        let mut b: RECT = zeroed();
+        if GetWindowRect(btns[left_idx], &mut a) == 0 || GetWindowRect(btns[right_idx], &mut b) == 0 {
+            continue;
+        }
+        let mut pt = POINT { x: a.right, y: a.top };
+        ScreenToClient(app.cmd_pane_hwnd(), &mut pt);
+        let mut pt2 = POINT { x: b.left, y: a.bottom };
+        ScreenToClient(app.cmd_pane_hwnd(), &mut pt2);
+        let x = (pt.x + pt2.x) / 2;
+        let inset = dp(app.dpi, 4);
+        let line = RECT {
+            left: x,
+            top: pt.y + inset,
+            right: x + 1,
+            bottom: (pt2.y - inset).max(pt.y + inset + 1),
         };
-        SelectObject(hdc, font as HGDIOBJ);
-        TextOutW(hdc, tx, ty, wide.as_ptr(), wide.len() as i32);
+        FillRect(hdc, &line, brush);
     }
-}
-
-// ───────────────────────── Pane Splitters ─────────────────────────
-
-unsafe extern "system" fn cmd_split_v_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-    if owner.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    match msg {
-        WM_SETCURSOR => {
-            SetCursor(LoadCursorW(null_mut(), IDC_SIZEWE));
-            1
-        }
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some(app) = with_app(owner) {
-                let theme = theme_by_id(app.active_theme_id());
-                let mut rc: RECT = zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let brush = CreateSolidBrush(mix(theme.fg, theme.panel).to_colorref());
-                FillRect(hdc, &rc, brush);
-                DeleteObject(brush as HGDIOBJ);
-            }
-            EndPaint(hwnd, &mut ps);
-            0
-        }
-        WM_LBUTTONDOWN => {
-            SetCapture(hwnd);
-            0
-        }
-        WM_MOUSEMOVE => {
-            if (wparam & 0x0001) != 0 {
-                if let Some(app) = with_app(owner) {
-                    let mut pt = POINT {
-                        x: xl(lparam),
-                        y: yl(lparam),
-                    };
-                    ClientToScreen(hwnd, &mut pt);
-                    ScreenToClient(owner, &mut pt);
-                    app.drag_cmd_pane_splitter_v(pt.x);
-                }
-            }
-            0
-        }
-        WM_LBUTTONUP => {
-            ReleaseCapture();
-            if let Some(app) = with_app(owner) {
-                app.save_pane_config();
-                schedule_focus_terminal(owner);
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-unsafe extern "system" fn stack_split_h_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_NCCREATE {
-        let cs = &*(lparam as *const CREATESTRUCTW);
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let owner = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as HWND;
-    if owner.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    match msg {
-        WM_SETCURSOR => {
-            SetCursor(LoadCursorW(null_mut(), IDC_SIZENS));
-            1
-        }
-        WM_ERASEBKGND => 1,
-        WM_PAINT => {
-            let mut ps: PAINTSTRUCT = zeroed();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if let Some(app) = with_app(owner) {
-                let theme = theme_by_id(app.active_theme_id());
-                let mut rc: RECT = zeroed();
-                GetClientRect(hwnd, &mut rc);
-                let bg = CreateSolidBrush(theme.panel.to_colorref());
-                FillRect(hdc, &rc, bg);
-                DeleteObject(bg as HGDIOBJ);
-                let mid = (rc.top + rc.bottom) / 2;
-                let line = RECT {
-                    left: rc.left,
-                    top: mid,
-                    right: rc.right,
-                    bottom: (mid + 1).min(rc.bottom),
-                };
-                let lbr = CreateSolidBrush(mix(theme.fg, theme.panel).to_colorref());
-                FillRect(hdc, &line, lbr);
-                DeleteObject(lbr as HGDIOBJ);
-            }
-            EndPaint(hwnd, &mut ps);
-            0
-        }
-        WM_LBUTTONDOWN => {
-            SetCapture(hwnd);
-            0
-        }
-        WM_MOUSEMOVE => {
-            if (wparam & 0x0001) != 0 {
-                if let Some(app) = with_app(owner) {
-                    let mut pt = POINT {
-                        x: xl(lparam),
-                        y: yl(lparam),
-                    };
-                    ClientToScreen(hwnd, &mut pt);
-                    ScreenToClient(owner, &mut pt);
-                    app.drag_stack_splitter_h(pt.y);
-                }
-            }
-            0
-        }
-        WM_LBUTTONUP => {
-            ReleaseCapture();
-            if let Some(app) = with_app(owner) {
-                app.save_pane_config();
-                schedule_focus_terminal(owner);
-            }
-            0
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
-}
-
-pub(super) fn cmd_pos_label(pos: CmdPanePos) -> &'static str {
-    match pos {
-        CmdPanePos::BesideSessions => "并排在会话右侧",
-        CmdPanePos::BelowSessions => "在会话下方",
-        CmdPanePos::RightEdge => "停靠到右侧",
-    }
+    DeleteObject(brush as HGDIOBJ);
 }
