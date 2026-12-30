@@ -867,3 +867,165 @@ unsafe fn fill_round(hdc: HDC, rc: &RECT, fill: Rgb, border: Rgb) {
     DeleteObject(brush as HGDIOBJ);
     DeleteObject(pen as HGDIOBJ);
 }
+
+// Dark rendering for the two native dropdown-list controls in the main window.
+// Light mode delegates all painting to the original Windows control.
+const COMBO_PREV: PCWSTR = w!("OmniComboPrev");
+
+pub(super) unsafe fn subclass_combo(hwnd: HWND) {
+    if hwnd.is_null() || !GetPropW(hwnd, COMBO_PREV).is_null() {
+        return;
+    }
+    let prev = GetWindowLongPtrW(hwnd, GWLP_WNDPROC);
+    if prev != 0 && SetPropW(hwnd, COMBO_PREV, prev as HANDLE) != 0 {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, combo_proc as *const () as isize);
+    }
+}
+
+unsafe fn dark_combo_theme(hwnd: HWND) -> Option<(&'static omnicrt_native::theme::Theme, HFONT, u32)> {
+    let app = with_app(GetParent(hwnd))?;
+    let theme = theme_by_id(app.active_theme_id());
+    if theme.id == "light" {
+        None
+    } else {
+        Some((theme, app.ui_font, app.dpi))
+    }
+}
+
+unsafe fn paint_combo(hwnd: HWND, hdc: HDC) {
+    let Some((theme, font, dpi)) = dark_combo_theme(hwnd) else {
+        return;
+    };
+    let colors = omnicrt_native::theme::dialog_colors(theme);
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    SetDCBrushColor(hdc, theme.bg.to_colorref());
+    let brush = GetStockObject(DC_BRUSH) as HBRUSH;
+    FillRect(hdc, &rc, brush);
+    let border = if GetFocus() == hwnd { theme.accent } else { colors.border };
+    SetDCBrushColor(hdc, border.to_colorref());
+    FrameRect(hdc, &rc, brush);
+
+    let arrow_w = dp(dpi, 20).min(rc.right);
+    let cx = rc.right - arrow_w / 2 - 1;
+    let cy = (rc.top + rc.bottom) / 2;
+    let a = dp(dpi, 4).max(3);
+    let fg = if IsWindowEnabled(hwnd) != 0 {
+        theme.fg
+    } else {
+        chrome::mix(theme.fg, theme.bg)
+    };
+    let old_pen = SelectObject(hdc, GetStockObject(NULL_PEN));
+    let old_brush = SelectObject(hdc, brush as HGDIOBJ);
+    SetDCBrushColor(hdc, fg.to_colorref());
+    let points = [
+        POINT { x: cx - a, y: cy - a / 2 },
+        POINT { x: cx + a, y: cy - a / 2 },
+        POINT { x: cx, y: cy + (a + 1) / 2 },
+    ];
+    Polygon(hdc, points.as_ptr(), points.len() as i32);
+    SelectObject(hdc, old_brush);
+    SelectObject(hdc, old_pen);
+
+    let mut text = [0u16; 256];
+    let n = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32).max(0);
+    let old_font = SelectObject(hdc, font as HGDIOBJ);
+    SetBkMode(hdc, TRANSPARENT as i32);
+    SetTextColor(hdc, fg.to_colorref());
+    let mut tr = rc;
+    tr.left += dp(dpi, 5);
+    tr.right -= arrow_w;
+    DrawTextW(
+        hdc,
+        text.as_ptr(),
+        n,
+        &mut tr,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+    );
+    SelectObject(hdc, old_font);
+}
+
+unsafe fn repaint_combo(hwnd: HWND) {
+    if IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && dark_combo_theme(hwnd).is_some() {
+        let hdc = GetDC(hwnd);
+        if !hdc.is_null() {
+            paint_combo(hwnd, hdc);
+            ReleaseDC(hwnd, hdc);
+        }
+        ValidateRect(hwnd, null());
+    }
+}
+
+unsafe extern "system" fn combo_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let prev = GetPropW(hwnd, COMBO_PREV) as isize;
+    let call = |msg, wparam, lparam| -> LRESULT {
+        if prev == 0 {
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        } else {
+            let proc: WNDPROC = std::mem::transmute(prev);
+            CallWindowProcW(proc, hwnd, msg, wparam, lparam)
+        }
+    };
+    match msg {
+        WM_NCDESTROY => {
+            let result = call(msg, wparam, lparam);
+            RemovePropW(hwnd, COMBO_PREV);
+            return result;
+        }
+        WM_ERASEBKGND if dark_combo_theme(hwnd).is_some() => return 1,
+        WM_PAINT if dark_combo_theme(hwnd).is_some() => {
+            let mut ps: PAINTSTRUCT = zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            paint_combo(hwnd, hdc);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        WM_PRINT | WM_PRINTCLIENT if wparam != 0 && dark_combo_theme(hwnd).is_some() => {
+            paint_combo(hwnd, wparam as HDC);
+            return 0;
+        }
+        WM_CTLCOLORLISTBOX if dark_combo_theme(hwnd).is_some() => {
+            if let Some(app) = with_app(GetParent(hwnd)) {
+                return app.color_control(wparam as HDC, msg);
+            }
+        }
+        _ => {}
+    }
+    let result = call(msg, wparam, lparam);
+    // Native combo boxes also draw directly in response to input and selection.
+    if matches!(
+        msg,
+        WM_MOUSEMOVE
+            | WM_MOUSELEAVE
+            | WM_MOUSEHOVER
+            | WM_LBUTTONDOWN
+            | WM_LBUTTONUP
+            | WM_LBUTTONDBLCLK
+            | WM_SETFOCUS
+            | WM_KILLFOCUS
+            | WM_ENABLE
+            | WM_SETTEXT
+            | WM_SETFONT
+            | WM_KEYDOWN
+            | WM_KEYUP
+            | WM_CHAR
+            | WM_SYSKEYDOWN
+            | WM_SYSKEYUP
+            | WM_MOUSEWHEEL
+            | WM_CAPTURECHANGED
+            | WM_TIMER
+            | CB_SETCURSEL
+            | CB_RESETCONTENT
+            | CB_SHOWDROPDOWN
+            | CB_SELECTSTRING
+    ) {
+        // Cover any synchronous native repaint before returning to the screen.
+        repaint_combo(hwnd);
+    }
+    result
+}

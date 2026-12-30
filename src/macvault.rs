@@ -180,6 +180,8 @@ pub struct Record {
     pub note: Option<String>,
     /// Unix timestamp in seconds.
     pub updated: i64,
+    pub auto_login: bool,
+    pub auto_enable: bool,
 }
 
 impl Record {
@@ -197,6 +199,8 @@ impl Record {
             enable_password: None,
             note: None,
             updated: now(),
+            auto_login: true,
+            auto_enable: true,
         };
         r.validate()?;
         Ok(r)
@@ -290,6 +294,10 @@ fn hex_decode(s: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+fn default_auto() -> bool {
+    true
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct DiskRecord {
@@ -302,6 +310,10 @@ struct DiskRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     note: Option<String>,
     updated: i64,
+    #[serde(default = "default_auto")]
+    auto_login: bool,
+    #[serde(default = "default_auto")]
+    auto_enable: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -522,6 +534,8 @@ impl Vault {
                 },
                 note: r.note.clone(),
                 updated: r.updated,
+                auto_login: r.auto_login,
+                auto_enable: r.auto_enable,
             });
         }
         serde_json::to_string_pretty(&DiskVault {
@@ -552,6 +566,8 @@ impl Vault {
                 enable_password,
                 note: d.note,
                 updated: d.updated,
+                auto_login: d.auto_login,
+                auto_enable: d.auto_enable,
             };
             r.validate()?;
             if vault.records.contains_key(&r.key()) {
@@ -820,6 +836,9 @@ pub struct LoginSession {
     login_auto_blocked: bool,
     enable_auto_blocked: bool,
     suppress_auto: bool,
+    auto_enable_sent: bool,
+    auto_enable_waiting: bool,
+    auto_enable_redrawn: bool,
     proposed_login: Option<(String, Secret)>,
     proposed_enable: Option<Secret>,
     verified_login: Option<(String, Secret)>,
@@ -875,6 +894,9 @@ impl LoginSession {
             login_auto_blocked: false,
             enable_auto_blocked: false,
             suppress_auto: false,
+            auto_enable_sent: false,
+            auto_enable_waiting: false,
+            auto_enable_redrawn: false,
             proposed_login: None,
             proposed_enable: None,
             verified_login: None,
@@ -932,6 +954,7 @@ impl LoginSession {
             State::VerifyLogin => "等待登录结果",
             State::LoginFailed => "登录失败，等待重新登录",
             State::Shell | State::CommandResult => "已登录",
+            State::EnableWait if self.auto_enable_waiting => "已自动发送 enable，等待二级密码提示",
             State::EnableWait | State::EnablePassword => "等待输入二级密码",
             State::VerifyEnable => "等待二级密码结果",
             State::EnableFailed => "二级密码错误",
@@ -1149,7 +1172,13 @@ impl LoginSession {
                     return;
                 }
                 self.queue.push_back(line);
-                self.pump();
+                if self.state == State::EnableWait && self.auto_enable_redrawn {
+                    // The device returned to (or redrew) the shell and the user
+                    // submitted a command there. Treat it as a manual command.
+                    self.enter_shell();
+                } else {
+                    self.pump();
+                }
             }
             '\x08' | '\x7f' => {
                 self.input.text.0.pop();
@@ -1282,7 +1311,29 @@ impl LoginSession {
                 }
             }
             '\t' | ' ' => {
-                if !self.out_line.is_empty() || c == ' ' {
+                // BusyBox-style bare prompts: wait for the trailing space so a
+                // separator such as "#####" cannot confirm a login.
+                if c == ' '
+                    && !self.out_consumed
+                    && !self.out_overflow
+                    && matches!(self.out_line.as_str(), "#" | "$")
+                    && matches!(
+                        self.state,
+                        State::VerifyLogin
+                            | State::Shell
+                            | State::CommandResult
+                            | State::EnableWait
+                            | State::EnablePassword
+                            | State::VerifyEnable
+                            | State::EnableFailed
+                            | State::IgnoredInput
+                    )
+                {
+                    let privileged = self.out_line == "#";
+                    self.push_out(' ');
+                    self.out_consumed = true;
+                    self.on_prompt(Prompt::Shell { privileged }, out);
+                } else if !self.out_line.is_empty() || c == ' ' {
                     self.push_out(' ');
                 }
             }
@@ -1393,7 +1444,7 @@ impl LoginSession {
                     && !self.login_auto_blocked
                     && !self.suppress_auto
                 {
-                    if let Some(user) = self.base.as_ref().map(|r| r.username.clone()) {
+                    if let Some(user) = self.base.as_ref().filter(|r| r.auto_login).map(|r| r.username.clone()) {
                         self.login_auto_blocked = true;
                         self.auto_login = true;
                         self.username = Some(InputLine {
@@ -1416,7 +1467,7 @@ impl LoginSession {
                         && self.auto_login
                         && !self.suppress_auto
                     {
-                        if let Some(pw) = self.base.as_ref().map(|r| r.password.clone()) {
+                        if let Some(pw) = self.base.as_ref().filter(|r| r.auto_login).map(|r| r.password.clone()) {
                             self.send_auto(pw.expose(), out);
                             self.attempt = Some(Attempt {
                                 password: pw,
@@ -1446,6 +1497,8 @@ impl LoginSession {
                     self.pump();
                 }
                 State::EnableWait => {
+                    self.auto_enable_waiting = false;
+                    self.auto_enable_redrawn = false;
                     self.state = State::EnablePassword;
                     self.pump();
                     if self.state == State::EnablePassword
@@ -1456,6 +1509,7 @@ impl LoginSession {
                         if let Some(pw) = self
                             .base
                             .as_ref()
+                            .filter(|r| r.auto_enable)
                             .and_then(|r| r.enable_password.clone())
                         {
                             self.send_auto(pw.expose(), out);
@@ -1502,9 +1556,30 @@ impl LoginSession {
             }
             Prompt::Shell { privileged } => match self.state {
                 State::VerifyLogin => {
+                    let automatic = self.auto_login
+                        && self.attempt.as_ref().is_some_and(|a| a.automatic && a.valid);
+                    let unprivileged = !privileged && self.out_line.trim_end().ends_with('>');
                     self.login_success(out);
                     if self.is_active() {
+                        let auto_enable = automatic
+                            && unprivileged
+                            && !self.auto_enable_sent
+                            && !self.suppress_auto
+                            && !self.enable_auto_blocked
+                            && self.input_empty()
+                            && self.in_esc == InEsc::None
+                            && self.base.as_ref().is_some_and(|r| {
+                                r.auto_login
+                                    && r.auto_enable
+                                    && r.enable_password.as_ref().is_some_and(|p| !p.is_empty())
+                            });
                         self.enter_shell();
+                        if auto_enable {
+                            self.auto_enable_sent = true;
+                            self.auto_enable_waiting = true;
+                            self.state = State::EnableWait;
+                            self.send_auto("enable", out);
+                        }
                     }
                 }
                 State::VerifyEnable => {
@@ -1526,6 +1601,16 @@ impl LoginSession {
                 State::Shell => {
                     // Duplicate prompt redraw.
                 }
+                State::EnableWait
+                    if self.auto_enable_waiting
+                        && !privileged
+                        && self.out_line.trim_end().ends_with('>')
+                        && self.input_empty()
+                        && self.in_esc == InEsc::None =>
+                {
+                    // A redraw without a new enable command; never send enable twice.
+                    self.auto_enable_redrawn = true;
+                }
                 State::CommandResult
                 | State::EnableWait
                 | State::EnablePassword
@@ -1538,6 +1623,8 @@ impl LoginSession {
 
     fn enter_shell(&mut self) {
         self.attempt = None;
+        self.auto_enable_waiting = false;
+        self.auto_enable_redrawn = false;
         self.state = State::Shell;
         self.pump();
     }
@@ -1658,6 +1745,8 @@ impl LoginSession {
                         self.proposed_login = Some(pair);
                         candidate.enable_password = old.enable_password.clone();
                         candidate.note = old.note.clone();
+                        candidate.auto_login = old.auto_login;
+                        candidate.auto_enable = old.auto_enable;
                         out.push(Action::AskUpdate {
                             old: old.clone(),
                             new: candidate,
@@ -1707,6 +1796,8 @@ fn normalize_candidate(mac: &str, port: u16, username: &str, password: &Secret) 
         enable_password: None,
         note: None,
         updated: now(),
+        auto_login: true,
+        auto_enable: true,
     };
     r.validate().ok().map(|_| r)
 }

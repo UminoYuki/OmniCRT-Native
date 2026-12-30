@@ -174,6 +174,8 @@ pub struct App {
     tab_hits: Vec<(i32, i32, i32)>,
     panel_brush: HBRUSH,
     edit_brush: HBRUSH,
+    applied_theme: Option<&'static str>,
+    theme_closed: bool,
     backend: Backend,
     config: AppConfig,
     config_path: std::path::PathBuf,
@@ -254,6 +256,34 @@ pub(super) fn schedule_focus_terminal(hwnd: HWND) {
     }
     unsafe {
         PostMessageW(hwnd, WM_APP_FOCUS_TERM, 0, 0);
+    }
+}
+
+/// Move focus to the terminal after an explicit session action, even if the
+/// action originated in the sidebar tree or its search box.
+pub(super) fn schedule_session_focus(hwnd: HWND) {
+    if !hwnd.is_null() {
+        unsafe {
+            PostMessageW(hwnd, WM_APP_FOCUS_TERM, 1, 0);
+        }
+    }
+}
+
+fn focus_session_terminal(app: &App) {
+    if app.term.is_null() || app.tabs.is_empty() || app.theme_closed {
+        return;
+    }
+    unsafe {
+        if IsWindowEnabled(app.hwnd) == 0 || IsIconic(app.hwnd) != 0 {
+            return;
+        }
+        // Judge by this thread's own focus: GetForegroundWindow is unreliable
+        // mid-activation. Only yield to another visible window of ours.
+        let focus = GetFocus();
+        if !focus.is_null() && focus != app.hwnd && IsChild(app.hwnd, focus) == 0 && IsWindowVisible(focus) != 0 {
+            return;
+        }
+        SetFocus(app.term);
     }
 }
 
@@ -357,6 +387,8 @@ pub fn run() {
         tab_hits: Vec::new(),
         panel_brush: null_mut(),
         edit_brush: null_mut(),
+        applied_theme: None,
+        theme_closed: false,
         backend,
         sidebar_collapsed: config.sidebar_collapsed,
         sidebar_width: 260,
@@ -500,6 +532,28 @@ unsafe extern "system" fn frame_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    // Reconcile before painting, and after any event that could change the
+    // active tab or its theme. Unchanged themes do no drawing work.
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+    if !ptr.is_null() && matches!(msg, WM_PAINT | WM_ERASEBKGND | WM_PRINTCLIENT) {
+        (*ptr).reconcile_theme();
+    }
+    let result = frame_proc_dispatch(hwnd, msg, wparam, lparam);
+    if msg != WM_NCCREATE && msg != WM_DESTROY && msg != WM_NCDESTROY {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
+        if !ptr.is_null() {
+            (*ptr).reconcile_theme();
+        }
+    }
+    result
+}
+
+unsafe extern "system" fn frame_proc_dispatch(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
     if msg == WM_NCCREATE {
         let cs = &*(lparam as *const CREATESTRUCTW);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
@@ -571,7 +625,11 @@ unsafe extern "system" fn frame_proc(
             0
         }
         WM_APP_FOCUS_TERM => {
-            focus_term_unless_search(&*ptr);
+            if wparam == 1 {
+                focus_session_terminal(&*ptr);
+            } else {
+                focus_term_unless_search(&*ptr);
+            }
             0
         }
         WM_APP_MACVAULT_ARP => {
@@ -586,7 +644,20 @@ unsafe extern "system" fn frame_proc(
             let active = (wparam & 0xffff) as u32 != WA_INACTIVE;
             let result = DefWindowProcW(hwnd, msg, wparam, lparam);
             if active {
-                focus_term_unless_search(&*ptr);
+                let previous = lparam as HWND;
+                let from_tool = !previous.is_null() && dialogs::is_floating_tool(previous);
+                let focus = GetFocus();
+                // Returning from a tool window restores terminal input. Keep
+                // deliberate editing or sidebar navigation when restoring the
+                // main window itself.
+                if from_tool
+                    && focus != (*ptr).cmd_edit
+                    && focus != (*ptr).search
+                {
+                    focus_session_terminal(&*ptr);
+                } else {
+                    focus_term_unless_search(&*ptr);
+                }
             }
             result
         }
@@ -638,7 +709,15 @@ unsafe extern "system" fn frame_proc(
                     | ID_CM_CTX_COPY_CONTENT
                     | ID_CM_CTX_FILL_CMD
             );
-            if id != ID_SEARCH && !combo_open && !keep_cmd_focus {
+            let toolbar_action = (*ptr)
+                .toolbar
+                .iter()
+                .any(|&h| GetDlgCtrlID(h) == id);
+            if toolbar_action && code == BN_CLICKED {
+                schedule_session_focus(hwnd);
+            } else if (id == ID_THEME || id == ID_GROUP) && code == CBN_SELCHANGE {
+                schedule_session_focus(hwnd);
+            } else if id != ID_SEARCH && !combo_open && !keep_cmd_focus {
                 schedule_focus_terminal(hwnd);
             }
             0
@@ -651,6 +730,7 @@ unsafe extern "system" fn frame_proc(
             0
         }
         WM_DESTROY => {
+            (*ptr).theme_closed = true;
             if !(*ptr).cmd_tree_state.tip_hwnd.is_null() {
                 DestroyWindow((*ptr).cmd_tree_state.tip_hwnd);
                 (*ptr).cmd_tree_state.tip_hwnd = null_mut();
@@ -699,6 +779,8 @@ impl App {
                 self.notes_dock_width = (width as i32).clamp(240, 900);
             }
             self.create_children();
+            chrome::subclass_combo(self.theme_combo);
+            chrome::subclass_combo(self.group_combo);
             self.recreate_fonts();
             self.apply_theme();
             self.fill_theme_combo();
@@ -928,6 +1010,7 @@ impl App {
         if self.hwnd.is_null() {
             return;
         }
+        self.reconcile_theme();
         let mut rc: RECT = unsafe { zeroed() };
         unsafe { GetClientRect(self.hwnd, &mut rc) };
         let w = rc.right - rc.left;
@@ -1527,6 +1610,7 @@ impl App {
             ID_QUICK => Deferred::Quick,
             ID_RECONNECT => {
                 self.reconnect();
+                schedule_session_focus(self.hwnd);
                 Deferred::None
             }
             ID_DISCONNECT => {
@@ -1550,7 +1634,7 @@ impl App {
             }
             ID_NOTES => Deferred::Notes,
             ID_TOOLS => {
-                if self.store.tools.is_empty() {
+                if self.store.tools.is_empty() || dialogs::is_tool_hidden(ID_TOOLS) {
                     Deferred::ToolsManage
                 } else {
                     self.popup_tools_menu();
@@ -1881,7 +1965,7 @@ impl App {
         }
         self.rebuild_tabs();
         self.sync_theme_combo();
-        schedule_focus_terminal(self.hwnd);
+        schedule_session_focus(self.hwnd);
     }
 
     pub(super) fn connect_session(&mut self, id: &str) {
@@ -2147,7 +2231,7 @@ impl App {
         }
         self.rebuild_tabs();
         self.sync_theme_combo();
-        schedule_focus_terminal(self.hwnd);
+        schedule_session_focus(self.hwnd);
     }
 
     pub(super) fn close_active_tab(&mut self) {
@@ -2167,7 +2251,7 @@ impl App {
         }
         self.rebuild_tabs();
         invalidate(self.term);
-        schedule_focus_terminal(self.hwnd);
+        schedule_session_focus(self.hwnd);
     }
 
     pub(super) fn zoom(&mut self, delta: i32) {
@@ -3393,11 +3477,23 @@ impl App {
         }
     }
 
+    fn reconcile_theme(&mut self) {
+        if self.applied_theme.is_some() && !self.theme_closed {
+            self.apply_theme();
+        }
+    }
+
     fn apply_theme(&mut self) {
-        if self.hwnd.is_null() {
+        if self.hwnd.is_null() || self.theme_closed {
             return;
         }
         let theme = theme_by_id(self.active_theme());
+        let previous = self.applied_theme;
+        if previous == Some(theme.id) {
+            return;
+        }
+        self.applied_theme = Some(theme.id);
+        self.sync_theme_combo();
         self.drop_brushes();
         dialogs::retheme_open_dialogs();
         unsafe {
@@ -3417,44 +3513,36 @@ impl App {
                 &dark as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
             );
-            InvalidateRect(self.hwnd, null(), 1);
-            if !self.term.is_null() {
-                InvalidateRect(self.term, null(), 0);
+            let was_dark = previous.map(|p| p != "light");
+            if was_dark.unwrap_or(false) != (dark != 0) {
+                dialogs::apply_control_theme(
+                    &[self.theme_combo, self.group_combo],
+                    &[self.cmd_edit, self.search],
+                    dark != 0,
+                );
             }
-            if !self.tabbar.is_null() {
-                InvalidateRect(self.tabbar, null(), 0);
+            // DWM can cache the caption until the non-client area is refreshed.
+            if IsWindowVisible(self.hwnd) != 0 {
+                SetWindowPos(
+                    self.hwnd,
+                    null_mut(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+                        | SWP_NOOWNERZORDER | SWP_FRAMECHANGED,
+                );
+                let active = GetActiveWindow() == self.hwnd;
+                DefWindowProcW(self.hwnd, WM_NCACTIVATE, usize::from(!active), 0);
+                DefWindowProcW(self.hwnd, WM_NCACTIVATE, usize::from(active), 0);
             }
-            if !self.splitter.is_null() {
-                InvalidateRect(self.splitter, null(), 0);
-            }
-            if !self.cmd_splitter.is_null() {
-                InvalidateRect(self.cmd_splitter, null(), 0);
-            }
-            if !self.notes_splitter.is_null() {
-                InvalidateRect(self.notes_splitter, null(), 0);
-            }
-            for h in [
-                self.search,
-                self.cmd_edit,
-                self.cmd_send,
-                self.cmd_clear,
-                self.cmd_tree,
-                self.cmd_tree_state.tip_hwnd,
-            ] {
-                if !h.is_null() {
-                    InvalidateRect(h, null(), 1);
-                }
-            }
-            for btn in self
-                .toolbar
-                .iter()
-                .chain(self.side_btns.iter())
-                .chain(self.cmd_toolbar.iter())
-                .chain(self.qbar_btns.iter())
-                .chain(self.quick_btns.iter().map(|(h, _)| h))
-            {
-                InvalidateRect(*btn, null(), 0);
-            }
+            RedrawWindow(
+                self.hwnd,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN,
+            );
         }
     }
 
@@ -3590,7 +3678,7 @@ impl App {
             self.sync_term_grid(true);
             self.layout();
         }
-        schedule_focus_terminal(self.hwnd);
+        schedule_session_focus(self.hwnd);
     }
 
     pub(super) fn drag_splitter(&mut self, x: i32) {

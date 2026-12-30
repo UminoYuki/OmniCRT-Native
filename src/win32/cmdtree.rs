@@ -392,7 +392,7 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                         match &row.kind {
                             UnifiedRowKind::Session { id } => {
                                 app.connect_session(id);
-                                schedule_focus_terminal(app.hwnd);
+                                schedule_session_focus(app.hwnd);
                             }
                             UnifiedRowKind::CmdItem { id, .. } => {
                                 app.fire_command_node(id, false);
@@ -615,7 +615,7 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                                 match &row.kind {
                                     UnifiedRowKind::Session { id } => {
                                         app.connect_session(id);
-                                        schedule_focus_terminal(app.hwnd);
+                                        schedule_session_focus(app.hwnd);
                                     }
                                     UnifiedRowKind::CmdItem { id, .. } => {
                                         app.fire_command_node(id, false);
@@ -1196,7 +1196,7 @@ unsafe extern "system" fn cmd_filter_proc(
                         match &row.kind {
                             UnifiedRowKind::Session { id } => {
                                 app.connect_session(id);
-                                schedule_focus_terminal(app.hwnd);
+                                schedule_session_focus(app.hwnd);
                             }
                             UnifiedRowKind::CmdItem { id, .. } => {
                                 app.fire_command_node(id, false);

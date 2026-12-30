@@ -44,11 +44,23 @@ fn saved(actions: &[Action]) -> Record {
     }
 }
 fn auto_login(s: &mut LoginSession) {
-    assert_eq!(s.feed_output("Login: "), vec![send("gpon")]);
-    assert_eq!(s.feed_output("\r
-Password: "), vec![send("level-one")]);
-    assert!(s.feed_output("\r
-User> ").is_empty());
+    start_auto_login(s);
+    let has_enable = s
+        .base
+        .as_ref()
+        .is_some_and(|r| r.enable_password.is_some());
+    let a = s.feed_output("\r\nUser> ");
+    if has_enable {
+        assert_eq!(a, vec![send("enable")]);
+        assert_eq!(
+            s.feed_output("enable\r\nPassword: "),
+            vec![send("level-two")]
+        );
+        assert!(s.feed_output("\r\nConfig# ").is_empty());
+        assert!(s.feed_output("\r\nUser> ").is_empty());
+    } else {
+        assert!(a.is_empty());
+    }
 }
 
 #[test]
@@ -404,7 +416,11 @@ User> \r
         let mut s = known();
         let mut a = s.feed_output(&output[..split]);
         a.extend(s.feed_output(&output[split..]));
-        assert_eq!(a, vec![send("gpon"), send("level-one")], "split {split}");
+        assert_eq!(
+            a,
+            vec![send("gpon"), send("level-one"), send("enable")],
+            "split {split}"
+        );
     }
 }
 
@@ -419,7 +435,7 @@ fn ansi_split_inside_prompt() {
 }
 
 #[test]
-fn automatic_login_and_enable() {
+fn manual_enable_after_automatic_login_still_works() {
     let mut s = known();
     auto_login(&mut s);
     assert!(s.feed_input("en\r").is_empty());
@@ -957,13 +973,11 @@ fn enable_failure_with_error_lines_reprompts_and_asks_update() {
     assert_eq!(a, vec![Action::Send("admin\r".into())]);
     let a = s.feed_output("admin\r\nPassword: ");
     assert_eq!(a, vec![Action::Send("p1\r".into())]);
-    assert!(s.feed_output("\r\nUser> ").is_empty());
+    assert_eq!(s.feed_output("\r\nUser> "), vec![send("enable")]);
 
-    // User types "en", device prompts Password, auto-fill sends old-en
-    assert!(s.feed_input("en\r").is_empty());
-    let a = s.feed_output("en\r\nPassword: ");
+    // Automatic enable, device prompts Password, auto-fill sends old-en
+    let a = s.feed_output("enable\r\nPassword: ");
     assert_eq!(a, vec![Action::Send("old-en\r".into())]);
-
     // Real ONU failure sequence: error lines then direct Password re-prompt without another en
     let a = s.feed_output("\r\nBad Password...\r\nPlease retry\r\nPassword: ");
     assert_eq!(a.len(), 1);
@@ -1293,8 +1307,8 @@ fn csv_export_has_bom_crlf_and_quotes_special_fields() {
         (MAC2, 26, "root", " lead", None, None),
     ]);
     let csv = v.export_csv();
-    assert!(csv.starts_with("\u{feff}mac,port,username,password,enablePassword,note\r\n"));
-    assert!(csv.contains("A2:00:00:00:00:01,23,gpon,\"p,w\"\"1\",en2,\"站点, 示例\"\r\n"), "{csv}");
+    assert!(csv.starts_with("\u{feff}mac,port,username,password,enablePassword,note,autoLogin,autoEnable\r\n"));
+    assert!(csv.contains("A2:00:00:00:00:01,23,gpon,\"p,w\"\"1\",en2,\"站点, 示例\",true,true\r\n"), "{csv}");
     assert!(csv.contains("\" lead\""), "{csv}");
     let mut back = Vault::new();
     let rep = back.import_csv(&csv).unwrap();
@@ -1395,4 +1409,468 @@ fn import_bytes_utf8_gbk_and_utf16()
     }
     assert_eq!(decode_import_bytes(&u16le).unwrap(), csv);
     assert!(decode_import_bytes(&[0x81]).is_err());
+}
+
+
+fn start_auto_login(s: &mut LoginSession) {
+    assert_eq!(s.feed_output("Login: "), vec![send("gpon")]);
+    assert_eq!(s.feed_output("\r\nPassword: "), vec![send("level-one")]);
+}
+
+#[test]
+fn automatic_login_sends_enable_and_fills_enable_password() {
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert_eq!(s.feed_output("****\r\n\r\nUser> "), vec![send("enable")]);
+    assert_eq!(s.state, State::EnableWait);
+    assert!(s.feed_output("enable\r\n").is_empty());
+    assert_eq!(s.state, State::EnableWait);
+    assert_eq!(s.feed_output("Password: "), vec![send("level-two")]);
+    assert!(s.feed_output("****\r\n\r\nConfig# ").is_empty());
+    assert_eq!(s.state, State::Shell);
+}
+
+#[test]
+fn automatic_enable_handles_every_byte_including_duplicate_prompts() {
+    let output = b"------acl IP:192.168.1.2 --------\r\nLogin: ";
+    let rest = b"****\r\n\r\nUser> \r\nUser> enable\r\nUser> \r\nPassword: ****\r\n\r\nConfig# ";
+    let mut s = known();
+    let mut actions = Vec::new();
+    for b in output {
+        actions.extend(s.feed_output(std::str::from_utf8(std::slice::from_ref(b)).unwrap()));
+    }
+    assert_eq!(actions, vec![send("gpon")]);
+    actions = Vec::new();
+    for b in b"gpon\r\nPassword: " {
+        actions.extend(s.feed_output(std::str::from_utf8(std::slice::from_ref(b)).unwrap()));
+    }
+    assert_eq!(actions, vec![send("level-one")]);
+    actions.clear();
+    for b in rest {
+        actions.extend(s.feed_output(std::str::from_utf8(std::slice::from_ref(b)).unwrap()));
+    }
+    assert_eq!(actions, vec![send("enable"), send("level-two")]);
+    assert_eq!(s.state, State::Shell);
+}
+
+#[test]
+fn duplicate_shell_prompt_never_repeats_automatic_enable() {
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert_eq!(s.feed_output("\r\nUser>"), vec![send("enable")]);
+    for chunk in ["\r", "\nUser", ">", " ", "\rUser> ", "\r\n"] {
+        assert!(s.feed_output(chunk).is_empty());
+    }
+    assert_eq!(s.feed_output("Password: "), vec![send("level-two")]);
+    assert!(s.feed_output("\r\nConfig# ").is_empty());
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+
+    s.reconnect(Some(MAC), 23, Some(rec()));
+    start_auto_login(&mut s);
+    assert_eq!(s.feed_output("\r\nUser> "), vec![send("enable")]);
+}
+
+#[test]
+fn automatic_enable_is_skipped_without_saved_password_or_on_privileged_prompt() {
+    let mut r = rec();
+    r.enable_password = None;
+    let mut s = LoginSession::new(Some(MAC), 23, Some(r));
+    start_auto_login(&mut s);
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+    assert_eq!(s.state, State::Shell);
+
+    for prompt in ["Config# ", "operator@onu:~$ "] {
+        let mut s = known();
+        start_auto_login(&mut s);
+        assert!(s.feed_output(&format!("\r\n{prompt}")).is_empty(), "{prompt}");
+        assert_eq!(s.state, State::Shell);
+        assert!(s.feed_output("\r\nUser> ").is_empty());
+    }
+}
+
+#[test]
+fn automatic_enable_does_not_interfere_with_manual_or_pending_input() {
+    let mut s = known();
+    s.feed_input("gpon\rlevel-one\r");
+    assert!(s.feed_output("Login: \r\nPassword: \r\nUser> ").is_empty());
+    assert_eq!(s.state, State::Shell);
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert!(s.feed_input("sh").is_empty());
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+    assert_eq!(s.state, State::Shell);
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert!(s.feed_input("\x1b").is_empty());
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert!(s.feed_input("enable\rlevel-two\r").is_empty());
+    assert!(s
+        .feed_output("\r\nUser> enable\r\nPassword: ****\r\nConfig# ")
+        .is_empty());
+    assert_eq!(s.state, State::Shell);
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert!(s.feed_input("show run\r").is_empty());
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+    assert_eq!(s.state, State::CommandResult);
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    s.suppress_auto = true;
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+    assert_eq!(s.state, State::Shell);
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    s.sync_record({
+        let mut r = rec();
+        r.enable_password = None;
+        Some(r)
+    });
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+}
+
+#[test]
+fn failed_automatic_login_does_not_enable_after_manual_retry() {
+    let mut s = known();
+    start_auto_login(&mut s);
+    let a = s.feed_output("\r\nLogin incorrect\r\nLogin: ");
+    assert!(!a.iter().any(|x| matches!(x, Action::Send(_))));
+    s.feed_input("gpon\r");
+    s.feed_output("gpon\r\nPassword: ");
+    s.feed_input("level-one\r");
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+    assert!(s.feed_input("en\r").is_empty());
+    assert_eq!(s.feed_output("en\r\nPassword: "), vec![send("level-two")]);
+}
+
+#[test]
+fn failed_automatic_enable_does_not_retry_and_captures_manual_update() {
+    for failure in [
+        "\r\nBad Password...\r\nUser> ",
+        "\r\nUser> ",
+        "\r\nPassword: ",
+    ] {
+        let mut s = known();
+        start_auto_login(&mut s);
+        assert_eq!(s.feed_output("\r\nUser> "), vec![send("enable")]);
+        assert_eq!(
+            s.feed_output("enable\r\nPassword: "),
+            vec![send("level-two")]
+        );
+        let a = s.feed_output(failure);
+        assert!(!a.iter().any(|x| matches!(x, Action::Send(_))), "{a:?}");
+
+        if s.state != State::EnablePassword {
+            s.feed_input("en\r");
+            assert!(s.feed_output("en\r\nPassword: ").is_empty());
+        }
+        s.feed_input("new-two\r");
+        let a = s.feed_output("\r\nConfig# ");
+        match a.as_slice() {
+            [Action::AskUpdate { new, .. }] => {
+                assert_eq!(new.enable_password.as_ref().unwrap().expose(), "new-two");
+            }
+            other => panic!("expected update request, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn user_command_after_automatic_enable_returned_to_shell_is_manual() {
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert_eq!(s.feed_output("\r\nUser> "), vec![send("enable")]);
+    assert!(s.feed_output("enable\r\nUser> ").is_empty());
+    assert!(s.feed_input("passwd\r").is_empty());
+    assert!(s.feed_output("passwd\r\nPassword: ").is_empty());
+}
+
+
+fn port26_record() -> Record {
+    let mut r = Record::new(MAC, 26, "root", "root-test-pw").unwrap();
+    r.enable_password = Some("unused-enable".into());
+    r
+}
+
+fn feed_ascii_bytes(s: &mut LoginSession, text: &str, split: bool) -> Vec<Action> {
+    if !split {
+        return s.feed_output(text);
+    }
+    let mut out = Vec::new();
+    for b in text.as_bytes() {
+        out.extend(s.feed_output(std::str::from_utf8(std::slice::from_ref(b)).unwrap()));
+    }
+    out
+}
+
+#[test]
+fn port_26_bare_root_prompt_saves_manual_login() {
+    for split in [false, true] {
+        let mut s = LoginSession::new(Some(MAC), 26, None);
+        assert!(feed_ascii_bytes(&mut s, "Login:", split).is_empty());
+        assert!(s.feed_input("root\r").is_empty());
+        assert!(feed_ascii_bytes(&mut s, "root\r\nPassword:", split).is_empty());
+        assert!(s.feed_input("root-test-pw\r").is_empty());
+        let a = feed_ascii_bytes(&mut s, "\r\nnat ssh\r\n# \r\n# ", split);
+        let r = saved(&a);
+        assert_eq!(r.port, 26);
+        assert_eq!(r.username, "root");
+        assert_eq!(r.password, Secret::new("root-test-pw"));
+        assert_eq!(s.state, State::Shell);
+    }
+}
+
+#[test]
+fn port_26_bare_prompts_support_automatic_login_without_enable() {
+    for split in [false, true] {
+        for prompt in ["# \r\n# ", "$ "] {
+            let mut s = LoginSession::new(Some(MAC), 26, Some(port26_record()));
+            assert_eq!(feed_ascii_bytes(&mut s, "Login:", split), vec![send("root")]);
+            assert_eq!(
+                feed_ascii_bytes(&mut s, "root\r\nPassword:", split),
+                vec![send("root-test-pw")]
+            );
+            let a = feed_ascii_bytes(&mut s, &format!("\r\nnat ssh\r\n{prompt}"), split);
+            assert!(a.is_empty(), "{a:?}");
+            assert_eq!(s.state, State::Shell);
+        }
+    }
+}
+
+#[test]
+fn port_26_failed_login_and_banner_separators_do_not_save() {
+    for split in [false, true] {
+        let mut s = LoginSession::new(Some(MAC), 26, None);
+        feed_ascii_bytes(&mut s, "Login:", split);
+        s.feed_input("root\r");
+        feed_ascii_bytes(&mut s, "root\r\nPassword:", split);
+        s.feed_input("wrong\r");
+        for banner in ["\r\n#####\r\n", "$$$ $$", "\r\n#\r\n", "$\r\n"] {
+            assert!(feed_ascii_bytes(&mut s, banner, split).is_empty());
+            assert_eq!(s.state, State::VerifyLogin);
+        }
+        assert!(feed_ascii_bytes(&mut s, "Login incorrect\r\nLogin:", split).is_empty());
+        assert_eq!(s.state, State::Username);
+
+        let mut s = LoginSession::new(Some(MAC), 26, Some(port26_record()));
+        feed_ascii_bytes(&mut s, "Login:\r\nPassword:", split);
+        let a = feed_ascii_bytes(&mut s, "\r\nLogin incorrect\r\nLogin:", split);
+        assert!(matches!(a.as_slice(), [Action::Notify(_)]), "{a:?}");
+        assert_eq!(s.state, State::Username);
+    }
+}
+
+#[test]
+fn record_auto_input_toggles_are_independent() {
+    for auto_login in [false, true] {
+        for auto_enable in [false, true] {
+            let mut r = rec();
+            r.auto_login = auto_login;
+            r.auto_enable = auto_enable;
+            let mut s = LoginSession::new(Some(MAC), 23, Some(r));
+            if auto_login {
+                start_auto_login(&mut s);
+            } else {
+                assert!(s.feed_output("Login: ").is_empty());
+                s.feed_input("gpon\r");
+                assert!(s.feed_output("gpon\r\nPassword: ").is_empty());
+                s.feed_input("level-one\r");
+            }
+            let a = s.feed_output("\r\nUser> ");
+            if auto_login && auto_enable {
+                assert_eq!(a, vec![send("enable")]);
+                assert_eq!(
+                    s.feed_output("enable\r\nPassword: "),
+                    vec![send("level-two")]
+                );
+            } else {
+                assert!(a.is_empty());
+                s.feed_input("en\r");
+                let a = s.feed_output("en\r\nPassword: ");
+                if auto_enable {
+                    assert_eq!(a, vec![send("level-two")]);
+                } else {
+                    assert!(a.is_empty());
+                    s.feed_input("level-two\r");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn disabled_auto_input_still_requests_updates_and_preserves_flags() {
+    let mut r = rec();
+    r.auto_login = false;
+    r.auto_enable = false;
+    let mut v = Vault::new();
+    v.upsert(r.clone()).unwrap();
+    let mut s = LoginSession::new(Some(MAC), 23, Some(r.clone()));
+    s.feed_output("Login: ");
+    s.feed_input("gpon\r");
+    s.feed_output("gpon\r\nPassword: ");
+    s.feed_input("changed-one\r");
+    let a = s.feed_output("\r\nUser> ");
+    let [Action::AskUpdate { old, new }] = a.as_slice() else {
+        panic!("expected login update, got {a:?}");
+    };
+    assert!(!new.auto_login && !new.auto_enable);
+    v.apply_update(old, new).unwrap();
+
+    // Stale captured/proposed records must not overwrite current preferences.
+    let mut stale_old = rec();
+    stale_old.password = Secret::new("changed-one");
+    let mut stale_new = stale_old.clone();
+    stale_new.password = Secret::new("another-one");
+    let updated = v.apply_update(&stale_old, &stale_new).unwrap();
+    assert!(!updated.auto_login && !updated.auto_enable);
+
+    let mut r = rec();
+    r.enable_password = None;
+    r.auto_login = false;
+    r.auto_enable = false;
+    let mut v = Vault::new();
+    v.upsert(r.clone()).unwrap();
+    let mut s = LoginSession::new(Some(MAC), 23, Some(r));
+    s.feed_output("Login: ");
+    s.feed_input("gpon\r");
+    s.feed_output("gpon\r\nPassword: ");
+    s.feed_input("level-one\r");
+    s.feed_output("\r\nUser> ");
+    s.feed_input("en\r");
+    assert!(s.feed_output("en\r\nPassword: ").is_empty());
+    s.feed_input("captured-two\r");
+    let captured = saved(&s.feed_output("\r\nConfig# "));
+    s.commit_save(&mut v, captured).unwrap();
+    let stored = v.get(MAC, 23).unwrap();
+    assert!(!stored.auto_login && !stored.auto_enable);
+    assert_eq!(stored.enable_password, Some(Secret::new("captured-two")));
+
+    let mut s = LoginSession::new(Some(MAC), 23, Some(stored.clone()));
+    s.feed_output("Login: ");
+    s.feed_input("gpon\r");
+    s.feed_output("gpon\r\nPassword: ");
+    s.feed_input("level-one\r");
+    s.feed_output("\r\nUser> ");
+    s.feed_input("en\r");
+    assert!(s.feed_output("en\r\nPassword: ").is_empty());
+    s.feed_input("changed-two\r");
+    let a = s.feed_output("\r\nConfig# ");
+    assert!(matches!(a.as_slice(), [Action::AskUpdate { new, .. }]
+        if !new.auto_login && !new.auto_enable));
+}
+
+#[test]
+fn live_record_toggle_changes_affect_subsequent_steps() {
+    let mut s = known();
+    assert_eq!(s.feed_output("Login: "), vec![send("gpon")]);
+    let mut r = rec();
+    r.auto_login = false;
+    r.auto_enable = false;
+    s.sync_record(Some(r.clone()));
+    assert!(s.feed_output("\r\nPassword: ").is_empty());
+    s.feed_input("level-one\r");
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert_eq!(s.feed_output("\r\nUser> "), vec![send("enable")]);
+    r.auto_login = true;
+    s.sync_record(Some(r.clone()));
+    assert!(s.feed_output("enable\r\nPassword: ").is_empty());
+
+    let mut s = LoginSession::new(Some(MAC), 23, Some(r.clone()));
+    start_auto_login(&mut s);
+    assert!(s.feed_output("\r\nUser> ").is_empty());
+    r.auto_enable = true;
+    s.sync_record(Some(r));
+    s.feed_input("en\r");
+    assert_eq!(s.feed_output("en\r\nPassword: "), vec![send("level-two")]);
+}
+
+#[test]
+fn auto_input_flags_persist_and_legacy_records_default_on() {
+    let mut v = Vault::new();
+    let mut r = rec();
+    r.auto_login = false;
+    r.auto_enable = false;
+    v.upsert(r).unwrap();
+    let json = v.to_json(&cipher()).unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["records"][0]["autoLogin"], false);
+    assert_eq!(doc["records"][0]["autoEnable"], false);
+    assert_eq!(Vault::from_json(&json, &cipher()).unwrap().get(MAC, 23), v.get(MAC, 23));
+
+    doc["records"][0].as_object_mut().unwrap().remove("autoLogin");
+    doc["records"][0].as_object_mut().unwrap().remove("autoEnable");
+    let legacy = Vault::from_json(&doc.to_string(), &cipher()).unwrap();
+    let r = legacy.get(MAC, 23).unwrap();
+    assert!(r.auto_login && r.auto_enable);
+}
+
+#[test]
+fn auto_input_flags_round_trip_through_exports_and_legacy_imports() {
+    let mut v = Vault::new();
+    let mut r = rec();
+    r.auto_login = false;
+    r.auto_enable = true;
+    v.upsert(r.clone()).unwrap();
+    r.mac = MAC2.to_string();
+    r.auto_login = true;
+    r.auto_enable = false;
+    v.upsert(r).unwrap();
+
+    for text in [v.export_csv(), v.export_json()] {
+        let mut imported = Vault::new();
+        assert_eq!(imported.import_auto(&text).unwrap().added, 2);
+        for mac in [MAC, MAC2] {
+            assert_eq!(
+                imported.get(mac, 23).map(|r| (r.auto_login, r.auto_enable)),
+                v.get(mac, 23).map(|r| (r.auto_login, r.auto_enable))
+            );
+        }
+        assert_eq!(imported.import_auto(&text).unwrap().unchanged, 2);
+    }
+
+    let mut changed = Vault::new();
+    changed.upsert(rec()).unwrap();
+    let report = changed.import_csv(&v.export_csv()).unwrap();
+    assert_eq!(report.updated, 1);
+    assert!(!changed.get(MAC, 23).unwrap().auto_login);
+
+    let csv = format!(
+        "mac,port,username,password\n{MAC},23,gpon,level-one\n{MAC2},26,root,root-test-pw\n"
+    );
+    let json = serde_json::json!([
+        {"mac": MAC, "port": 23, "username": "gpon", "password": "level-one"},
+        {"mac": MAC2, "port": 26, "username": "root", "password": "root-test-pw"}
+    ])
+    .to_string();
+    for text in [csv, json] {
+        let mut imported = v.clone();
+        imported.import_auto(&text).unwrap();
+        let existing = imported.get(MAC, 23).unwrap();
+        assert!(!existing.auto_login && existing.auto_enable);
+        let new = imported.get(MAC2, 26).unwrap();
+        assert!(new.auto_login && new.auto_enable);
+    }
+
+    let mut imported = Vault::new();
+    let report = imported
+        .import_csv(&format!(
+            "mac,port,username,password,autoLogin\n{MAC},23,gpon,level-one,maybe\n"
+        ))
+        .unwrap();
+    assert_eq!(report.skipped, 1);
+    let json = serde_json::json!([
+        {"mac": MAC, "port": 23, "username": "gpon", "password": "level-one", "autoEnable": []}
+    ]);
+    assert_eq!(imported.import_json(&json.to_string()).unwrap().skipped, 1);
 }

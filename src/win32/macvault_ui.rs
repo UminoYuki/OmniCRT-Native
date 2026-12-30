@@ -172,12 +172,17 @@ pub(super) fn format_record_row(r: &Record) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     let ts = format_unix_time(r.updated);
+    let on_off = |on: bool| if on { "开" } else { "关" };
+    let auto = format!("自动:{} / 提权:{}", on_off(r.auto_login), on_off(r.auto_enable));
     if note.is_empty() {
-        format!("{}  |  :{}  |  {}  |  {}  |  {}", r.mac, r.port, r.username, en, ts)
-    } else {
         format!(
             "{}  |  :{}  |  {}  |  {}  |  {}  |  {}",
-            r.mac, r.port, r.username, en, note, ts
+            r.mac, r.port, r.username, en, auto, ts
+        )
+    } else {
+        format!(
+            "{}  |  :{}  |  {}  |  {}  |  {}  |  {}  |  {}",
+            r.mac, r.port, r.username, en, auto, note, ts
         )
     }
 }
@@ -195,7 +200,11 @@ impl TabVault {
         let mut lines = Vec::new();
         lines.push(format!(
             "自动保存并填充：{}",
-            if enabled { "已开启" } else { "已关闭" }
+            if enabled {
+                "已开启（按各记录的自动登录、自动提权设置执行）"
+            } else {
+                "已关闭"
+            }
         ));
         if !connected {
             lines.push("当前标签未连接".to_string());

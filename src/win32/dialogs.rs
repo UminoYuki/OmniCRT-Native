@@ -128,6 +128,8 @@ const D_MV_SAVE: i32 = 214;
 const D_MV_IMPORT: i32 = 215;
 const D_MV_EXPORT: i32 = 216;
 const D_MV_CONN: i32 = 217;
+const D_MV_AUTO_LOGIN: i32 = 218;
+const D_MV_AUTO_ENABLE: i32 = 219;
 static AI_CFG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
@@ -172,6 +174,11 @@ pub fn is_notes_hwnd_or_child(hwnd: HWND) -> bool {
     }
     let ah = AI_HWND.load(Ordering::Relaxed) as HWND;
     !ah.is_null() && (hwnd == ah || unsafe { IsChild(ah, hwnd) != 0 })
+}
+
+pub(super) fn is_floating_tool(hwnd: HWND) -> bool {
+    tool_button(hwnd).is_some()
+        && unsafe { (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD) == 0 }
 }
 
 fn refresh_toolbar_btn(owner: HWND, id: i32) {
@@ -460,7 +467,7 @@ pub fn cmd_rename(owner: HWND, node_id: &str) {
 }
 
 pub fn mac_vault(owner: HWND) {
-    let mut dlg = open_dialog(owner, "ONU 密码管理", 760, 580);
+    let mut dlg = open_dialog(owner, "ONU 密码管理", 760, 610);
     unsafe {
         build_mac_vault(dlg.hwnd, &mut dlg);
     }
@@ -475,9 +482,11 @@ pub fn creds(owner: HWND) {
     unsafe {
         let existing = CREDS_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
-            ShowWindow(existing, SW_RESTORE);
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
+            if !restore_minimized_tool(existing) {
+                ShowWindow(existing, SW_RESTORE);
+                ShowWindow(existing, SW_SHOW);
+                SetForegroundWindow(existing);
+            }
             return;
         }
         let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
@@ -700,9 +709,11 @@ pub fn ext_tools(owner: HWND) {
     unsafe {
         let existing = TOOLS_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
-            ShowWindow(existing, SW_RESTORE);
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
+            if !restore_minimized_tool(existing) {
+                ShowWindow(existing, SW_RESTORE);
+                ShowWindow(existing, SW_SHOW);
+                SetForegroundWindow(existing);
+            }
             return;
         }
         let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
@@ -769,12 +780,14 @@ pub fn notes(owner: HWND) {
                 DestroyWindow(existing);
                 return;
             }
-            if IsIconic(existing) != 0 {
-                ShowWindow(existing, SW_RESTORE);
-            } else {
-                ShowWindow(existing, SW_SHOW);
+            if !restore_minimized_tool(existing) {
+                if IsIconic(existing) != 0 {
+                    ShowWindow(existing, SW_RESTORE);
+                } else {
+                    ShowWindow(existing, SW_SHOW);
+                }
+                SetForegroundWindow(existing);
             }
-            SetForegroundWindow(existing);
             return;
         }
         open_notes_window(owner, false, None);
@@ -819,9 +832,11 @@ pub fn tftp(owner: HWND) {
     unsafe {
         let existing = TFTP_HWND.load(Ordering::Relaxed) as HWND;
         if !existing.is_null() && IsWindow(existing) != 0 {
-            ShowWindow(existing, SW_RESTORE);
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
+            if !restore_minimized_tool(existing) {
+                ShowWindow(existing, SW_RESTORE);
+                ShowWindow(existing, SW_SHOW);
+                SetForegroundWindow(existing);
+            }
             return;
         }
         let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
@@ -1026,12 +1041,184 @@ fn pump(owner: HWND, dlg: &mut Dialog) {
             DestroyWindow(dlg.hwnd);
         }
         drop_dialog_brushes(dlg);
-        schedule_focus_terminal(owner);
+        if matches!(dlg.kind, Kind::Session { .. }) {
+            schedule_session_focus(owner);
+        } else {
+            schedule_focus_terminal(owner);
+        }
         trim_working_set();
     }
 }
 
+const TOOL_HIDDEN: PCWSTR = w!("OmniToolMinimizedHidden");
+const WM_APP_TOOL_HIDDEN: u32 = WM_APP + 44;
+
+fn tool_button(hwnd: HWND) -> Option<i32> {
+    for (slot, id) in [
+        (&TFTP_HWND, ID_TFTP),
+        (&CREDS_HWND, ID_CREDS),
+        (&NOTES_HWND, ID_NOTES),
+        (&TOOLS_HWND, ID_TOOLS),
+        (&AI_HWND, ID_AI),
+    ] {
+        if slot.load(Ordering::Relaxed) == hwnd as isize {
+            return Some(id);
+        }
+    }
+    None
+}
+
+pub(super) fn is_tool_hidden(id: i32) -> bool {
+    let h = match id {
+        ID_TOOLS => TOOLS_HWND.load(Ordering::Relaxed) as HWND,
+        _ => null_mut(),
+    };
+    unsafe { !h.is_null() && IsWindow(h) != 0 && !GetPropW(h, TOOL_HIDDEN).is_null() }
+}
+
+unsafe fn mark_tool_hidden(hwnd: HWND, owner: HWND) {
+    if GetPropW(hwnd, TOOL_HIDDEN).is_null() {
+        let mut maximized = IsZoomed(hwnd) != 0;
+        if IsIconic(hwnd) != 0 {
+            let mut wp: WINDOWPLACEMENT = zeroed();
+            wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+            if GetWindowPlacement(hwnd, &mut wp) != 0 {
+                maximized |= wp.flags & WPF_RESTORETOMAXIMIZED != 0;
+            }
+        }
+        SetPropW(hwnd, TOOL_HIDDEN, (if maximized { 2usize } else { 1usize }) as HANDLE);
+    }
+    if let Some(id) = tool_button(hwnd) {
+        refresh_toolbar_btn(owner, id);
+    }
+}
+
+unsafe fn hide_minimized_tool(hwnd: HWND, owner: HWND) {
+    mark_tool_hidden(hwnd, owner);
+    let owner_ready = !owner.is_null()
+        && IsWindow(owner) != 0
+        && IsWindowVisible(owner) != 0
+        && IsIconic(owner) == 0
+        && IsWindowEnabled(owner) != 0;
+    if owner_ready {
+        // Hand activation back before hiding so focus never stays in a hidden child.
+        SetActiveWindow(owner);
+    }
+    ShowWindow(hwnd, SW_HIDE);
+    if owner_ready {
+        SetForegroundWindow(owner);
+        schedule_session_focus(owner);
+    }
+}
+
+/// Restore only a window hidden by minimizing. Visible windows retain their
+/// previous toolbar behavior.
+unsafe fn restore_minimized_tool(hwnd: HWND) -> bool {
+    let saved = RemovePropW(hwnd, TOOL_HIDDEN) as usize;
+    if saved == 0 {
+        return false;
+    }
+    if IsIconic(hwnd) != 0 {
+        ShowWindow(hwnd, if saved == 2 { SW_SHOWMAXIMIZED } else { SW_RESTORE });
+    } else {
+        // SW_SHOW preserves the current normal or maximized state and geometry.
+        ShowWindow(hwnd, SW_SHOW);
+    }
+    SetForegroundWindow(hwnd);
+    RedrawWindow(
+        hwnd,
+        null(),
+        null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | windows_sys::Win32::Graphics::Gdi::RDW_FRAME | RDW_ALLCHILDREN,
+    );
+    true
+}
+
 unsafe extern "system" fn dialog_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Dialog;
+    let owner = if ptr.is_null() { null_mut() } else { (*ptr).owner };
+    if !ptr.is_null() {
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let minimizable = (*ptr).modeless && style & WS_CHILD == 0;
+        let has_way_back = tool_button(hwnd).is_some();
+
+        if msg == WM_NCDESTROY {
+            RemovePropW(hwnd, TOOL_HIDDEN);
+        } else if minimizable {
+            let hidden = !GetPropW(hwnd, TOOL_HIDDEN).is_null();
+            match msg {
+                WM_SYSCOMMAND if (wparam as u32 & 0xfff0) == SC_MINIMIZE => {
+                    if has_way_back {
+                        hide_minimized_tool(hwnd, owner);
+                        return 0;
+                    }
+                    // A tool without a toolbar entry must remain reachable.
+                    give_tool_taskbar_button(hwnd);
+                }
+                WM_SYSCOMMAND if hidden && (wparam as u32 & 0xfff0) == SC_RESTORE => {
+                    restore_minimized_tool(hwnd);
+                    return 0;
+                }
+                WM_WINDOWPOSCHANGING if has_way_back && lparam != 0 => {
+                    if IsIconic(hwnd) != 0 {
+                        mark_tool_hidden(hwnd, owner);
+                    }
+                    if !GetPropW(hwnd, TOOL_HIDDEN).is_null() {
+                        let pos = &mut *(lparam as *mut WINDOWPOS);
+                        pos.flags = (pos.flags & !SWP_SHOWWINDOW) | SWP_HIDEWINDOW;
+                    }
+                }
+                WM_SIZE if wparam as u32 == SIZE_MINIMIZED => {
+                    if has_way_back {
+                        mark_tool_hidden(hwnd, owner);
+                        ShowWindow(hwnd, SW_HIDE);
+                        PostMessageW(hwnd, WM_APP_TOOL_HIDDEN, 0, 0);
+                        return 0;
+                    }
+                    give_tool_taskbar_button(hwnd);
+                }
+                WM_APP_TOOL_HIDDEN => {
+                    if hidden {
+                        hide_minimized_tool(hwnd, owner);
+                    }
+                    return 0;
+                }
+                _ => {}
+            }
+        }
+    }
+    let result = dialog_proc_dispatch(hwnd, msg, wparam, lparam);
+    if !owner.is_null()
+        && msg != WM_NCDESTROY
+        && msg != WM_PAINT
+        && msg != WM_ERASEBKGND
+        && IsWindow(owner) != 0
+    {
+        if let Some(app) = with_app(owner) {
+            app.reconcile_theme();
+        }
+    }
+    result
+}
+
+unsafe fn give_tool_taskbar_button(hwnd: HWND) {
+    let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    if ex & WS_EX_APPWINDOW as isize == 0 || GetWindow(hwnd, GW_OWNER) != null_mut() {
+        SetWindowLongPtrW(
+            hwnd,
+            GWL_EXSTYLE,
+            (ex | WS_EX_APPWINDOW as isize) & !(WS_EX_TOOLWINDOW as isize),
+        );
+        SetWindowLongPtrW(hwnd, GWLP_HWNDPARENT, 0);
+    }
+}
+
+unsafe extern "system" fn dialog_proc_dispatch(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -1074,6 +1261,24 @@ unsafe extern "system" fn dialog_proc(
         }
         WM_NCDESTROY => {
             if dlg.modeless {
+                let owner = dlg.owner;
+                let foreground = GetForegroundWindow();
+                let focus = GetFocus();
+                let was_active = foreground == hwnd
+                    || foreground == owner
+                    || (!focus.is_null() && (focus == hwnd || IsChild(hwnd, focus) != 0));
+                if was_active
+                    && !owner.is_null()
+                    && IsWindow(owner) != 0
+                    && IsWindowEnabled(owner) != 0
+                    && IsIconic(owner) == 0
+                    && (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_CHILD) == 0
+                {
+                    if foreground == hwnd {
+                        SetForegroundWindow(owner);
+                    }
+                    schedule_session_focus(owner);
+                }
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if TFTP_HWND.load(Ordering::Relaxed) == hwnd as isize {
                     TFTP_HWND.store(0, Ordering::Relaxed);
@@ -4999,6 +5204,28 @@ extern "system" {
     ) -> i32;
 }
 
+pub(super) unsafe fn apply_control_theme(combos: &[HWND], scrolls: &[HWND], dark: bool) {
+    let combo_theme = wide_z(if dark { "DarkMode_CFD" } else { "Explorer" });
+    let scroll_theme = wide_z(if dark { "DarkMode_Explorer" } else { "Explorer" });
+    for &h in combos {
+        if !h.is_null() {
+            let _ = SetWindowTheme(h, combo_theme.as_ptr(), null());
+            let mut info: windows_sys::Win32::UI::Controls::COMBOBOXINFO = zeroed();
+            info.cbSize = std::mem::size_of_val(&info) as u32;
+            if windows_sys::Win32::UI::Controls::GetComboBoxInfo(h, &mut info) != 0
+                && !info.hwndList.is_null()
+            {
+                let _ = SetWindowTheme(info.hwndList, scroll_theme.as_ptr(), null());
+            }
+        }
+    }
+    for &h in scrolls {
+        if !h.is_null() {
+            let _ = SetWindowTheme(h, scroll_theme.as_ptr(), null());
+        }
+    }
+}
+
 unsafe fn apply_notes_control_theme(dlg: &Dialog, dark: bool) {
     let Kind::Notes {
         filter_combo,
@@ -5011,14 +5238,11 @@ unsafe fn apply_notes_control_theme(dlg: &Dialog, dark: bool) {
     else {
         return;
     };
-    let combo_theme = wide_z(if dark { "DarkMode_CFD" } else { "Explorer" });
-    let scroll_theme = wide_z(if dark { "DarkMode_Explorer" } else { "Explorer" });
-    for h in [*filter_combo, *tag_filter_combo, *cat_combo] {
-        let _ = SetWindowTheme(h, combo_theme.as_ptr(), null());
-    }
-    for h in [*list, *content] {
-        let _ = SetWindowTheme(h, scroll_theme.as_ptr(), null());
-    }
+    apply_control_theme(
+        &[*filter_combo, *tag_filter_combo, *cat_combo],
+        &[*list, *content],
+        dark,
+    );
 }
 
 unsafe fn prepare_dialog(dlg: &mut Dialog) {
@@ -5091,7 +5315,7 @@ unsafe fn color_dialog(dlg: &Dialog, hdc: HDC, label: bool) -> LRESULT {
 }
 
 fn is_checkbox_id(id: i32) -> bool {
-    matches!(id, 70 | 71 | 72 | 73 | 74 | 117 | 121 | 122 | 125 | 128 | D_MV_AUTO | D_MV_SHOW_PW)
+    matches!(id, 70 | 71 | 72 | 73 | 74 | 117 | 121 | 122 | 125 | 128 | D_MV_AUTO | D_MV_SHOW_PW | D_MV_AUTO_LOGIN | D_MV_AUTO_ENABLE)
 }
 
 fn is_primary_id(id: i32) -> bool {
@@ -5114,7 +5338,7 @@ fn checkbox_hwnd(dlg: &Dialog, id: i32) -> Option<HWND> {
         Kind::Button { send_enter, .. } if id == 70 => Some(*send_enter),
         Kind::Tftp { .. } if matches!(id, 71 | 72 | 73) => checkbox_by_id(dlg.hwnd, id),
         Kind::SessionLog { .. } if id == 74 => checkbox_by_id(dlg.hwnd, id),
-        Kind::MacVault { .. } if matches!(id, D_MV_AUTO | D_MV_SHOW_PW) => checkbox_by_id(dlg.hwnd, id),
+        Kind::MacVault { .. } if matches!(id, D_MV_AUTO | D_MV_SHOW_PW | D_MV_AUTO_LOGIN | D_MV_AUTO_ENABLE) => checkbox_by_id(dlg.hwnd, id),
         _ => None,
     }
 }
@@ -5274,9 +5498,11 @@ pub fn ai(owner: HWND) {
                 DestroyWindow(existing);
                 return;
             }
-            ShowWindow(existing, SW_RESTORE);
-            ShowWindow(existing, SW_SHOW);
-            SetForegroundWindow(existing);
+            if !restore_minimized_tool(existing) {
+                ShowWindow(existing, SW_RESTORE);
+                ShowWindow(existing, SW_SHOW);
+                SetForegroundWindow(existing);
+            }
             return;
         }
     }
@@ -6423,16 +6649,13 @@ pub fn retheme_open_dialogs() {
 unsafe fn ai_apply_control_theme(dlg: &Dialog) {
     let Some(colors) = dialog_palette(dlg) else { return };
     if let Kind::Ai { mode, input, output, .. } = &dlg.kind {
-        let combo_theme = wide_z(if colors.dark { "DarkMode_CFD" } else { "Explorer" });
-        let scroll_theme = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
-        let _ = SetWindowTheme(*mode, combo_theme.as_ptr(), null());
-        let _ = SetWindowTheme(GetDlgItem(dlg.hwnd, D_AI_PRESET), combo_theme.as_ptr(), null());
-        let _ = SetWindowTheme(GetDlgItem(dlg.hwnd, D_AI_DEVICE), combo_theme.as_ptr(), null());
-        let _ = SetWindowTheme(*input, scroll_theme.as_ptr(), null());
-        let _ = SetWindowTheme(*output, scroll_theme.as_ptr(), null());
+        apply_control_theme(
+            &[*mode, GetDlgItem(dlg.hwnd, D_AI_PRESET), GetDlgItem(dlg.hwnd, D_AI_DEVICE)],
+            &[*input, *output],
+            colors.dark,
+        );
     }
 }
-
 
 /// Open (or focus) the AI panel with `text` in the input box, optionally
 /// switching mode and going straight to the send preview.
@@ -6446,9 +6669,11 @@ pub fn ai_with_text(owner: HWND, text: &str, mode: Option<usize>, send: bool) {
                 return;
             }
         } else if (GetWindowLongPtrW(h, GWL_STYLE) as u32 & WS_CHILD) == 0 {
-            ShowWindow(h, SW_RESTORE);
-            ShowWindow(h, SW_SHOW);
-            SetForegroundWindow(h);
+            if !restore_minimized_tool(h) {
+                ShowWindow(h, SW_RESTORE);
+                ShowWindow(h, SW_SHOW);
+                SetForegroundWindow(h);
+            }
         }
         let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *mut Dialog;
         if p.is_null() {
@@ -6763,8 +6988,29 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
     MoveWindow(lbl_pw2, rx, y2 + d(4), lbl_w, d(18), 1);
     MoveWindow(pw2, rx + lbl_w + d(6), y2, (pad + inner_w - (rx + lbl_w + d(6))).max(d(100)), row_h, 1);
 
+    // Per-record automatic input, saved together with the record.
+    let auto_y = y2 + row_h + gap;
+    for (id, label, x) in [
+        (D_MV_AUTO_LOGIN, "自动登录", pad + lbl_w + d(6)),
+        (D_MV_AUTO_ENABLE, "自动提权", rx + lbl_w + d(6)),
+    ] {
+        let chk = child(
+            hwnd,
+            inst(),
+            w!("BUTTON"),
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+            id,
+        );
+        super::chrome::subclass_button(chk);
+        let lbl = child(hwnd, inst(), w!("STATIC"), label, WS_CHILD | WS_VISIBLE, 0);
+        MoveWindow(chk, x, auto_y, cb_px, cb_px, 1);
+        MoveWindow(lbl, x + cb_px + d(6), auto_y + d(3), d(100), d(18), 1);
+        put_check(dlg, id, true);
+    }
+
     // Row 6: Note
-    let y3 = y2 + row_h + gap;
+    let y3 = auto_y + cb_px + gap;
     let lbl_note = child(hwnd, inst(), w!("STATIC"), "备注", WS_CHILD | WS_VISIBLE, 0);
     let note = child(
         hwnd,
@@ -6895,6 +7141,7 @@ fn mac_vault_show_tab_status(dlg: &mut Dialog, conn: HWND, preselect: bool) {
             *status,
             &format!("当前连接设备 {}（端口 {}）还没有记录，可手动填写后保存", mac, port),
         );
+        set_mac_vault_auto(dlg, true, true);
     }
 }
 
@@ -7022,6 +7269,19 @@ fn load_selected_mac_vault(dlg: &mut Dialog) {
         );
         set_text(*note, r.note.as_deref().unwrap_or(""));
         *selected_key = Some(key);
+        set_mac_vault_auto(dlg, r.auto_login, r.auto_enable);
+    }
+}
+
+fn set_mac_vault_auto(dlg: &mut Dialog, auto_login: bool, auto_enable: bool) {
+    for (id, on) in [(D_MV_AUTO_LOGIN, auto_login), (D_MV_AUTO_ENABLE, auto_enable)] {
+        put_check(dlg, id, on);
+        unsafe {
+            let h = GetDlgItem(dlg.hwnd, id);
+            if !h.is_null() {
+                InvalidateRect(h, null(), 1);
+            }
+        }
     }
 }
 
@@ -7055,9 +7315,12 @@ fn mac_vault_new(dlg: &mut Dialog) {
     unsafe {
         SetFocus(*mac);
     }
+    set_mac_vault_auto(dlg, true, true);
 }
 
 fn mac_vault_save(dlg: &mut Dialog) {
+    let auto_login = check_on(dlg, D_MV_AUTO_LOGIN);
+    let auto_enable = check_on(dlg, D_MV_AUTO_ENABLE);
     let Kind::MacVault {
         mac,
         port,
@@ -7103,6 +7366,8 @@ fn mac_vault_save(dlg: &mut Dialog) {
     if !pw2_raw.is_empty() {
         rec.enable_password = Some(omnicrt_native::macvault::Secret::new(pw2_raw));
     }
+    rec.auto_login = auto_login;
+    rec.auto_enable = auto_enable;
     let note_trim = note_raw.trim();
     if !note_trim.is_empty() {
         rec.note = Some(note_trim.to_string());

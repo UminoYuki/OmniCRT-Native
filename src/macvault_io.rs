@@ -3,7 +3,7 @@
 
 use super::*;
 
-const CSV_HEADER: [&str; 6] = ["mac", "port", "username", "password", "enablePassword", "note"];
+const CSV_HEADER: [&str; 8] = ["mac", "port", "username", "password", "enablePassword", "note", "autoLogin", "autoEnable"];
 const BOM: &str = "\u{feff}";
 pub const JSON_FORMAT: &str = "omnicrt-onu-passwords";
 
@@ -45,6 +45,8 @@ struct Row {
     password: Secret,
     enable: Secret,
     note: String,
+    auto_login: Option<bool>,
+    auto_enable: Option<bool>,
 }
 
 fn csv_field(s: &str) -> String {
@@ -69,6 +71,8 @@ impl Vault {
                 r.password.expose().to_string(),
                 r.enable_password.as_ref().map(|p| p.expose().to_string()).unwrap_or_default(),
                 r.note.clone().unwrap_or_default(),
+                r.auto_login.to_string(),
+                r.auto_enable.to_string(),
             ];
             out.push_str(&fields.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
             out.push_str("\r\n");
@@ -89,6 +93,8 @@ impl Vault {
                     "password": r.password.expose(),
                     "enablePassword": r.enable_password.as_ref().map(|p| p.expose()),
                     "note": r.note,
+                    "autoLogin": r.auto_login,
+                    "autoEnable": r.auto_enable,
                 })
             })
             .collect();
@@ -113,7 +119,7 @@ impl Vault {
         let Some((_, header)) = rows.next() else {
             return Err("文件为空".into());
         };
-        let mut cols: [Option<usize>; 6] = [None; 6];
+        let mut cols: [Option<usize>; 8] = [None; 8];
         for (i, h) in header.iter().enumerate() {
             if let Some(k) = header_kind(h) {
                 if cols[k].is_none() {
@@ -128,7 +134,15 @@ impl Vault {
         let mut report = ImportReport::default();
         for (line, fields) in rows {
             let get = |k: usize| cols[k].and_then(|i| fields.get(i)).map(String::as_str).unwrap_or("");
+            let (Some(auto_login), Some(auto_enable)) =
+                (parse_auto(get(6)), parse_auto(get(7)))
+            else {
+                report.skip(line, "自动登录或自动提权必须为 true 或 false");
+                continue;
+            };
             let row = Row {
+                auto_login,
+                auto_enable,
                 mac: get(0).to_string(),
                 port: get(1).to_string(),
                 username: get(2).to_string(),
@@ -191,7 +205,37 @@ impl Vault {
                 report.skip(line, "字段类型错误");
                 continue;
             };
-            let row = Row { mac, port, username, password: Secret::new(password), enable: Secret::new(enable), note };
+            let flag = |keys: &[&str]| -> Option<Option<bool>> {
+                for (k, val) in o {
+                    if keys.iter().any(|want| header_eq(k, want)) {
+                        return match val {
+                            serde_json::Value::Bool(b) => Some(Some(*b)),
+                            serde_json::Value::Null => Some(None),
+                            serde_json::Value::String(s) => parse_auto(s),
+                            serde_json::Value::Number(n) => parse_auto(&n.to_string()),
+                            _ => None,
+                        };
+                    }
+                }
+                Some(None)
+            };
+            let (Some(auto_login), Some(auto_enable)) = (
+                flag(&["autoLogin", "auto_login"]),
+                flag(&["autoEnable", "auto_enable"]),
+            ) else {
+                report.skip(line, "自动登录或自动提权必须为 true 或 false");
+                continue;
+            };
+            let row = Row {
+                mac,
+                port,
+                username,
+                password: Secret::new(password),
+                enable: Secret::new(enable),
+                note,
+                auto_login,
+                auto_enable,
+            };
             self.merge_row(line, row, &mut report);
         }
         Ok(report)
@@ -222,6 +266,8 @@ impl Vault {
             enable_password: if enable.is_empty() { None } else { Some(Secret::new(enable)) },
             note: if note.is_empty() { None } else { Some(note.to_string()) },
             updated: now(),
+            auto_login: row.auto_login.unwrap_or(true),
+            auto_enable: row.auto_enable.unwrap_or(true),
         };
         if rec.validate().is_err() {
             let why = if rec.username.is_empty() {
@@ -239,7 +285,11 @@ impl Vault {
                 report.added += 1;
             }
             Some(old) => {
+                rec.auto_login = row.auto_login.unwrap_or(old.auto_login);
+                rec.auto_enable = row.auto_enable.unwrap_or(old.auto_enable);
                 let same = old.username == rec.username
+                    && old.auto_login == rec.auto_login
+                    && old.auto_enable == rec.auto_enable
                     && old.password == rec.password
                     && old.enable_password == rec.enable_password
                     && old.note.as_deref().unwrap_or("") == rec.note.as_deref().unwrap_or("");
@@ -262,16 +312,27 @@ fn header_eq(a: &str, b: &str) -> bool {
     norm(a) == norm(b)
 }
 
+fn parse_auto(s: &str) -> Option<Option<bool>> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "" => Some(None),
+        "true" | "1" | "yes" | "on" | "是" | "开" => Some(Some(true)),
+        "false" | "0" | "no" | "off" | "否" | "关" => Some(Some(false)),
+        _ => None,
+    }
+}
+
 fn header_kind(h: &str) -> Option<usize> {
-    const ALIASES: [&[&str]; 6] = [
+    const ALIASES: [&[&str]; 8] = [
         &["mac", "macaddress", "macaddr", "设备mac", "mac地址"],
         &["port", "端口"],
         &["username", "user", "login", "用户名", "账号", "帐号"],
         &["password", "pass", "pwd", "密码", "一级密码", "登录密码"],
         &["enablepassword", "enable", "enablepwd", "二级密码", "enable密码"],
         &["note", "notes", "comment", "备注", "说明"],
+        &["autoLogin", "自动登录"],
+        &["autoEnable", "自动提权"],
     ];
-    (0..6).find(|&k| ALIASES[k].iter().any(|a| header_eq(h, a)))
+    (0..8).find(|&k| ALIASES[k].iter().any(|a| header_eq(h, a)))
 }
 
 /// RFC 4180-style parser. Returns (starting line, fields) per record.
