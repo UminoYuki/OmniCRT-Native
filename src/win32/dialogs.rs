@@ -393,13 +393,14 @@ pub fn creds(owner: HWND) {
         let width = dp(dpi, 520);
         let height = dp(dpi, 500);
         let text = wide_z("提取 Telnet 密码 / Telnet Credentials");
+        let (x, y) = center_on_owner(owner, width, height);
         let hwnd = CreateWindowExW(
             0,
             w!("OmniCRTDialog"),
             text.as_ptr(),
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             width,
             height,
             owner,
@@ -832,6 +833,29 @@ fn seed_session(owner: HWND, editing_id: Option<&str>, quick: bool) -> SessionCo
     session
 }
 
+/// Top-left for a `w`×`h` window centred on `owner`, kept inside the owner's
+/// monitor work area (popups given CW_USEDEFAULT land at the screen corner).
+fn center_on_owner(owner: HWND, w: i32, h: i32) -> (i32, i32) {
+    unsafe {
+        let mut or: RECT = zeroed();
+        if owner.is_null() || GetWindowRect(owner, &mut or) == 0 {
+            return (100, 100);
+        }
+        let mut x = or.left + ((or.right - or.left) - w) / 2;
+        let mut y = or.top + ((or.bottom - or.top) - h) / 2;
+        use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+        let mon = MonitorFromWindow(owner, MONITOR_DEFAULTTONEAREST);
+        let mut mi: MONITORINFO = zeroed();
+        mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if !mon.is_null() && GetMonitorInfoW(mon, &mut mi) != 0 {
+            let wa = mi.rcWork;
+            x = x.min(wa.right - w).max(wa.left);
+            y = y.min(wa.bottom - h).max(wa.top);
+        }
+        (x, y)
+    }
+}
+
 fn open_dialog(owner: HWND, title: &str, width: i32, height: i32) -> Dialog {
     let dpi = with_app(owner).map(|a| a.dpi).unwrap_or(96);
     DLG_DPI.store(dpi, Ordering::Relaxed);
@@ -839,14 +863,15 @@ fn open_dialog(owner: HWND, title: &str, width: i32, height: i32) -> Dialog {
     let height = dp(dpi, height);
     let text = wide_z(title);
     unsafe {
+        let (x, y) = center_on_owner(owner, width, height);
         EnableWindow(owner, 0);
         let hwnd = CreateWindowExW(
             WS_EX_DLGMODALFRAME | WS_EX_TOOLWINDOW,
             w!("OmniCRTDialog"),
             text.as_ptr(),
             WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
+            x,
+            y,
             width,
             height,
             owner,
@@ -6026,8 +6051,9 @@ fn ai_edit_words(dlg: &mut Dialog) {
     let mut modal = open_dialog(dlg.owner, "自定义脱敏词 / Redaction Words", 420, 400);
     unsafe {
         let hwnd = modal.hwnd;
-        wide_label(hwnd, "一行一个（也可用逗号分隔），不区分大小写，发送前替换为 <KW_n>：", 12, 12, 390);
-        wide_label(hwnd, "适合填客户名、站点名、项目代号；英文至少 3 字符，中文至少 2 字。", 12, 34, 390);
+        wide_label(hwnd, "一行一个，也可用逗号分隔，不区分大小写。", 12, 10, 390);
+        wide_label(hwnd, "发送前替换为 <KW_n>，回答回来后在本机还原。", 12, 30, 390);
+        wide_label(hwnd, "适合客户名、站点名；英文至少 3 字符，中文至少 2 字。", 12, 50, 390);
         let edit = child(
             hwnd,
             inst(),
@@ -6043,7 +6069,7 @@ fn ai_edit_words(dlg: &mut Dialog) {
                 | ES_WANTRETURN as u32,
             0,
         );
-        MoveWindow(edit, d(12), d(60), d(380), d(250), 1);
+        MoveWindow(edit, d(12), d(76), d(380), d(234), 1);
         set_text(edit, &current.join("\r\n"));
         place_button(hwnd, D_OK, "保存", 240, 322, 72);
         place_button(hwnd, D_CANCEL, "取消", 320, 322, 72);
