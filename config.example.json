@@ -14,5 +14,6 @@
   "logMode": "clean",
   "logTimestamps": false,
   "scrollbackLines": 1500,
-  "onuPasswordVault": true
+  "onuPasswordVault": true,
+  "aiRedactWords": []
 }

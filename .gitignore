@@ -4,6 +4,8 @@
 config.json
 ssh_host_keys.json
 ssh_host_keys.lock
+onu-credentials*
+onu-passwords*
 *.log
 *.bak*
 *.exe
