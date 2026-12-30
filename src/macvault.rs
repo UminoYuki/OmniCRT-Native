@@ -804,6 +804,30 @@ fn is_failure(line: &str) -> bool {
     .any(|p| s.contains(p))
 }
 
+/// Whether the rest of the current output line contains anything besides
+/// whitespace and control sequences.
+fn has_line_content(rest: &str) -> bool {
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' | '\n' => return false,
+            '\x1b' => {
+                if chars.peek() == Some(&'[') {
+                    chars.next();
+                    for x in chars.by_ref() {
+                        if ('@'..='~').contains(&x) {
+                            break;
+                        }
+                    }
+                }
+            }
+            c if c == ' ' || c.is_control() => {}
+            _ => return true,
+        }
+    }
+    false
+}
+
 fn is_enable(s: &str) -> bool {
     matches!(s.trim().to_ascii_lowercase().as_str(), "en" | "enable")
 }
@@ -1075,13 +1099,72 @@ impl LoginSession {
 
     pub fn feed_output(&mut self, text: &str) -> Vec<Action> {
         let mut out = Vec::new();
-        for c in text.chars() {
+        for (i, c) in text.char_indices() {
             if !self.is_active() {
                 break;
             }
+            // Look ahead within the chunk to distinguish bare prompts from
+            // banner separators and comments.
+            if self.bare_prompt_pending() {
+                let echo = self.is_user_echo(c);
+                let accept = match c {
+                    '\r' | '\n' => true,
+                    ' ' | '\t' => {
+                        echo || self.state != State::VerifyLogin
+                            || !has_line_content(&text[i..])
+                    }
+                    '#' | '$' => echo,
+                    c if c.is_control() => false,
+                    _ => echo,
+                };
+                if accept {
+                    self.accept_bare_prompt(&mut out);
+                    if !self.is_active() {
+                        break;
+                    }
+                }
+            }
             self.output_char(c, &mut out);
         }
+        // BusyBox prompts often have no trailing space or newline.
+        if self.is_active() && self.bare_prompt_pending() {
+            self.accept_bare_prompt(&mut out);
+        }
         out
+    }
+
+    fn bare_prompt_pending(&self) -> bool {
+        !self.out_consumed
+            && !self.out_overflow
+            && !self.out_cr
+            && self.out_esc == OutEsc::None
+            && matches!(self.out_line.as_str(), "#" | "$")
+            && matches!(
+                self.state,
+                State::VerifyLogin
+                    | State::Shell
+                    | State::CommandResult
+                    | State::EnableWait
+                    | State::EnablePassword
+                    | State::VerifyEnable
+                    | State::EnableFailed
+                    | State::IgnoredInput
+            )
+    }
+
+    fn is_user_echo(&self, c: char) -> bool {
+        !c.is_control()
+            && (self.input.text.expose().chars().next() == Some(c)
+                || self
+                    .queue
+                    .iter()
+                    .any(|line| line.text.expose().chars().next() == Some(c)))
+    }
+
+    fn accept_bare_prompt(&mut self, out: &mut Vec<Action>) {
+        let privileged = self.out_line == "#";
+        self.out_consumed = true;
+        self.on_prompt(Prompt::Shell { privileged }, out);
     }
 
     fn abort(&mut self, out: &mut Vec<Action>, message: &str) {
@@ -1311,29 +1394,7 @@ impl LoginSession {
                 }
             }
             '\t' | ' ' => {
-                // BusyBox-style bare prompts: wait for the trailing space so a
-                // separator such as "#####" cannot confirm a login.
-                if c == ' '
-                    && !self.out_consumed
-                    && !self.out_overflow
-                    && matches!(self.out_line.as_str(), "#" | "$")
-                    && matches!(
-                        self.state,
-                        State::VerifyLogin
-                            | State::Shell
-                            | State::CommandResult
-                            | State::EnableWait
-                            | State::EnablePassword
-                            | State::VerifyEnable
-                            | State::EnableFailed
-                            | State::IgnoredInput
-                    )
-                {
-                    let privileged = self.out_line == "#";
-                    self.push_out(' ');
-                    self.out_consumed = true;
-                    self.on_prompt(Prompt::Shell { privileged }, out);
-                } else if !self.out_line.is_empty() || c == ' ' {
+                if !self.out_line.is_empty() || c == ' ' {
                     self.push_out(' ');
                 }
             }

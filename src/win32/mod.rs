@@ -18,7 +18,7 @@ use omnicrt_native::cmdmgr::{
 use omnicrt_native::config::{find_config_path, AppConfig};
 use omnicrt_native::data::{SessionConfig, Store};
 use omnicrt_native::sidebar::{
-    build_unified_rows, is_virtual_folder, key_for_cmd_folder, key_for_cmd_item, UnifiedRow,
+    build_unified_rows, is_virtual_folder, SidebarClipboard, key_for_cmd_folder, key_for_cmd_item, UnifiedRow,
     UnifiedRowKind,
 };
 use omnicrt_native::tftp::{TftpServer, TftpSettings};
@@ -113,11 +113,6 @@ const WM_APP_MACVAULT_ARP: u32 = WM_APP + 60;
 const WM_APP_MACVAULT_ASK: u32 = WM_APP + 61;
 
 #[derive(Clone)]
-struct CmdClipboard {
-    node: CommandNode,
-    is_cut: bool,
-}
-#[derive(Clone)]
 enum TreeRef {
     Folder(String),
     Session(String),
@@ -136,7 +131,6 @@ pub(super) struct Tab {
     stamps: omnicrt_native::linestamps::LineStamps,
     scrollback_cap: usize,
     font_size: f32,
-    theme: String,
     cursor_style: String,
     cursor_blink: bool,
     cols: u16,
@@ -191,7 +185,7 @@ pub struct App {
     collapsed_session_folders: std::collections::HashSet<String>,
     cmd_root_expanded: bool,
     selected_cmd: Option<String>,
-    cmd_clipboard: Option<CmdClipboard>,
+    cmd_clipboard: Option<SidebarClipboard>,
     cmd_tree_state: cmdtree::CmdTreeState,
     quick_group: String,
     selected_tree: Option<TreeRef>,
@@ -1521,12 +1515,9 @@ impl App {
         if id == ID_THEME && code == CBN_SELCHANGE {
             let idx = combo_index(self.theme_combo);
             if let Some(theme) = THEMES.get(idx) {
-                let theme_id = theme.id.to_string();
-                if let Some(tab) = self.active_mut() {
-                    tab.theme = theme_id.clone();
-                }
-                self.config.theme = theme_id;
+                self.config.theme = theme.id.to_string();
                 self.apply_theme();
+                self.save_config();
                 invalidate(self.term);
             }
             return Deferred::None;
@@ -1690,6 +1681,11 @@ impl App {
             ID_CM_SEND | ID_CM_CTX_SEND => {
                 if let Some(id) = self.selected_cmd.clone() {
                     self.fire_command_node(&id, false);
+                } else if id == ID_CM_SEND {
+                    if let Some(TreeRef::Session(session)) = self.selected_tree.clone() {
+                        self.connect_session(&session);
+                        schedule_session_focus(self.hwnd);
+                    }
                 }
                 Deferred::None
             }
@@ -1728,6 +1724,8 @@ impl App {
             ID_CM_DEL | ID_CM_CTX_DEL => {
                 if let Some(id) = self.selected_cmd.clone() {
                     Deferred::CmdDel(id)
+                } else if id == ID_CM_DEL && self.tree_item_editable() {
+                    Deferred::Delete
                 } else {
                     Deferred::None
                 }
@@ -1742,6 +1740,8 @@ impl App {
             ID_CM_PROPS | ID_CM_CTX_PROPS => {
                 if let Some(id) = self.selected_cmd.clone() {
                     Deferred::CmdProps(id)
+                } else if id == ID_CM_PROPS && self.tree_item_editable() {
+                    Deferred::Edit
                 } else {
                     Deferred::None
                 }
@@ -1854,9 +1854,8 @@ impl App {
     }
 
     fn active_theme(&self) -> &str {
-        self.active()
-            .map(|t| t.theme.as_str())
-            .unwrap_or(self.config.theme.as_str())
+        // One app-wide theme; legacy per-session values in sessions.json are ignored.
+        self.config.theme.as_str()
     }
 
     pub(super) fn send_input(&mut self, data: Vec<u8>) {
@@ -1905,11 +1904,6 @@ impl App {
         } else {
             self.config.font_size
         };
-        let theme = if session.theme.is_empty() {
-            self.config.theme.clone()
-        } else {
-            session.theme.clone()
-        };
         self.tabs.push(Tab {
             id,
             title,
@@ -1927,7 +1921,6 @@ impl App {
             ),
             scrollback_cap: self.config.clamped_scrollback(),
             font_size,
-            theme,
             cols,
             rows,
             selection: None,
@@ -2379,6 +2372,12 @@ impl App {
         match selected {
             TreeRef::Session(id) => {
                 self.store.sessions.retain(|s| s.id != id);
+                if matches!(
+                    &self.cmd_clipboard,
+                    Some(SidebarClipboard::Session { session, is_cut: true }) if session.id == id
+                ) {
+                    self.cmd_clipboard = None;
+                }
                 let _ = self.store.save_sessions();
             }
             TreeRef::Folder(id) if is_virtual_folder(&id) => {
@@ -2651,22 +2650,18 @@ impl App {
     }
 
     pub(super) fn update_cmd_toolbar_state(&self) {
-        let sel_node = self
-            .selected_cmd
-            .as_deref()
-            .and_then(|id| find_node(&self.store.commands.items, id));
-        let has_sel = sel_node.is_some();
-        let is_cmd = sel_node.map(|n| n.is_command()).unwrap_or(false);
-        let has_clip = self.cmd_clipboard.is_some();
-        let states = [
-            is_cmd,   // ID_CM_SEND
-            true,     // ID_CM_NEW
-            has_sel,  // ID_CM_CUT
-            has_sel,  // ID_CM_COPY
-            has_clip, // ID_CM_PASTE
-            has_sel,  // ID_CM_DEL
-            has_sel,  // ID_CM_PROPS
-        ];
+        let selected = self.selected_row.as_deref().and_then(|key| {
+            self.sidebar_rows
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| &r.kind)
+        });
+        let states = omnicrt_native::sidebar::sidebar_icon_states(
+            &self.store,
+            selected,
+            self.selected_cmd.as_deref(),
+            self.cmd_clipboard.as_ref(),
+        );
         for (btn, enabled) in self.cmd_toolbar.iter().zip(states.iter()) {
             unsafe {
                 EnableWindow(*btn, if *enabled { 1 } else { 0 });
@@ -2705,13 +2700,51 @@ impl App {
         }
     }
 
+    fn tree_item_editable(&self) -> bool {
+        match &self.selected_tree {
+            Some(TreeRef::Session(id)) => self.store.session_by_id(id).is_some(),
+            Some(TreeRef::Folder(id)) => {
+                !is_virtual_folder(id) && self.store.folders.iter().any(|f| &f.id == id)
+            }
+            None => false,
+        }
+    }
+
+    fn selected_sidebar_kind(&self) -> Option<UnifiedRowKind> {
+        let key = self.selected_row.as_deref()?;
+        self.sidebar_rows
+            .iter()
+            .find(|r| r.key == key)
+            .map(|r| r.kind.clone())
+    }
+
     fn cmd_copy_or_cut(&mut self, is_cut: bool) {
+        if let Some(TreeRef::Session(id)) = &self.selected_tree {
+            if let Some(session) = self.store.session_by_id(id).cloned() {
+                let name = if session.name.trim().is_empty() {
+                    session.display_target()
+                } else {
+                    session.name.clone()
+                };
+                self.cmd_clipboard = Some(SidebarClipboard::Session {
+                    session: Box::new(session),
+                    is_cut,
+                });
+                self.update_cmd_toolbar_state();
+                self.set_status(&format!(
+                    "{}：{}",
+                    if is_cut { "已剪切" } else { "已复制" },
+                    name
+                ));
+            }
+            return;
+        }
         let Some(id) = self.selected_cmd.as_deref() else {
             return;
         };
         if let Some(node) = find_node(&self.store.commands.items, id).cloned() {
             let name = node.name().to_string();
-            self.cmd_clipboard = Some(CmdClipboard { node, is_cut });
+            self.cmd_clipboard = Some(SidebarClipboard::Command { node, is_cut });
             self.update_cmd_toolbar_state();
             self.set_status(&format!(
                 "{}：{}",
@@ -2722,7 +2755,62 @@ impl App {
     }
 
     fn cmd_paste(&mut self) {
-        let Some(clip) = self.cmd_clipboard.clone() else {
+        let Some(clipboard) = self.cmd_clipboard.clone() else {
+            return;
+        };
+        let selected = self.selected_sidebar_kind();
+        let compatible = if self.selected_cmd.is_some() {
+            matches!(clipboard, SidebarClipboard::Command { .. })
+        } else {
+            clipboard.can_paste(selected.as_ref())
+        };
+        if !compatible {
+            self.set_status("会话只能粘贴到会话区域，命令只能粘贴到命令区域");
+            return;
+        }
+        if let SidebarClipboard::Session { is_cut, .. } = &clipboard {
+            let Some(target) =
+                omnicrt_native::sidebar::session_paste_target(&self.store, selected.as_ref())
+            else {
+                return;
+            };
+            match omnicrt_native::sidebar::paste_session(&mut self.store, &target, &clipboard) {
+                Ok(id) => {
+                    if *is_cut {
+                        self.cmd_clipboard = None;
+                    }
+                    // Make the pasted session visible, including any parent folders.
+                    let mut folder = target;
+                    for _ in 0..=self.store.folders.len() {
+                        if folder.is_empty() {
+                            break;
+                        }
+                        self.collapsed_session_folders.remove(&folder);
+                        folder = self
+                            .store
+                            .folders
+                            .iter()
+                            .find(|f| f.id == folder)
+                            .map(|f| f.parent_id.clone())
+                            .unwrap_or_default();
+                    }
+                    self.selected_row = Some(omnicrt_native::sidebar::key_for_session(&id));
+                    self.rebuild_sidebar_tree();
+                    cmdtree::ensure_selected_visible(self);
+                    self.set_status(if *is_cut {
+                        "已移动会话"
+                    } else {
+                        "已粘贴会话副本"
+                    });
+                }
+                Err(e) => {
+                    self.update_cmd_toolbar_state();
+                    self.set_status(&e);
+                }
+            }
+            return;
+        }
+        let SidebarClipboard::Command { node, is_cut } = clipboard else {
             return;
         };
         let target_folder = target_folder_for_selection(
@@ -2732,17 +2820,17 @@ impl App {
         if let Some(new_id) = paste_node(
             &mut self.store.commands.items,
             &target_folder,
-            &clip.node,
-            clip.is_cut,
+            &node,
+            is_cut,
         ) {
-            if clip.is_cut {
+            if is_cut {
                 self.cmd_clipboard = None;
             }
             let _ = self.store.save_commands();
             self.select_cmd_node(Some(new_id));
             self.rebuild_sidebar_tree();
             cmdtree::ensure_selected_visible(self);
-        } else if clip.is_cut {
+        } else if is_cut {
             self.set_status("无法将文件夹移动到自身或其子文件夹内");
         }
     }
@@ -2752,8 +2840,7 @@ impl App {
             if self
                 .cmd_clipboard
                 .as_ref()
-                .map(|c| c.node.id() == id)
-                .unwrap_or(false)
+                .is_some_and(|c| matches!(c, SidebarClipboard::Command { node, .. } if node.id() == id))
             {
                 self.cmd_clipboard = None;
             }
@@ -2932,6 +3019,8 @@ impl App {
                     TreeRef::Session(_) => {
                         append_menu(menu, ID_SESS_CTX_CONNECT, "连接会话", &mut self.menu_labels);
                         append_separator(menu);
+                        append_menu(menu, ID_CM_CUT, "剪切\tCtrl+X", &mut self.menu_labels);
+                        append_menu(menu, ID_CM_COPY, "复制\tCtrl+C", &mut self.menu_labels);
                         append_menu(menu, ID_EDIT, "编辑...", &mut self.menu_labels);
                         append_menu(menu, ID_DELETE, "删除", &mut self.menu_labels);
                         append_separator(menu);
@@ -2966,7 +3055,7 @@ impl App {
             .and_then(|id| find_node(&self.store.commands.items, id));
         let is_cmd = sel_node.map(|n| n.is_command()).unwrap_or(false);
         let has_sel = sel_node.is_some();
-        let has_clip = self.cmd_clipboard.is_some();
+        let has_clip = matches!(self.cmd_clipboard, Some(SidebarClipboard::Command { .. }));
         unsafe {
             self.menu_labels.clear();
             let menu = CreatePopupMenu();

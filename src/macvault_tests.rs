@@ -1616,29 +1616,187 @@ fn port_26_bare_root_prompt_saves_manual_login() {
         let mut s = LoginSession::new(Some(MAC), 26, None);
         assert!(feed_ascii_bytes(&mut s, "Login:", split).is_empty());
         assert!(s.feed_input("root\r").is_empty());
-        assert!(feed_ascii_bytes(&mut s, "root\r\nPassword:", split).is_empty());
+        assert!(feed_ascii_bytes(&mut s, "root\r\nPassword: ", split).is_empty());
         assert!(s.feed_input("root-test-pw\r").is_empty());
-        let a = feed_ascii_bytes(&mut s, "\r\nnat ssh\r\n# \r\n# ", split);
+        assert!(feed_ascii_bytes(&mut s, "\r\nnot ssh\r\n", split).is_empty());
+        assert_eq!(s.state, State::VerifyLogin);
+
+        let a = feed_ascii_bytes(&mut s, "#", split);
         let r = saved(&a);
         assert_eq!(r.port, 26);
         assert_eq!(r.username, "root");
         assert_eq!(r.password, Secret::new("root-test-pw"));
         assert_eq!(s.state, State::Shell);
+
+        assert!(feed_ascii_bytes(&mut s, "\r\n#\r\n#", split).is_empty());
+        assert!(s.feed_input("cd /var/\r").is_empty());
+        assert!(feed_ascii_bytes(&mut s, "cd /var/\r\n#", split).is_empty());
+        assert_eq!(s.state, State::Shell);
+        assert!(feed_ascii_bytes(
+            &mut s,
+            "\r#cd /fhc\x1b[Jo\r#cd /fhconf/\x1b[J\r\n#",
+            split
+        )
+        .is_empty());
+        assert_eq!(s.state, State::Shell);
     }
+}
+
+#[test]
+fn port_26_real_sequence_accepts_every_output_split() {
+    let full = "Login:root\r\nPassword: \r\nnot ssh\r\n#\r\n#\r\n#";
+    for split in 0..=full.len() {
+        let mut s = LoginSession::new(Some(MAC), 26, None);
+        s.feed_input("root\rroot-test-pw\r");
+        let mut a = s.feed_output(&full[..split]);
+        a.extend(s.feed_output(&full[split..]));
+        assert_eq!(saved(&a).password.expose(), "root-test-pw", "split {split}");
+        assert_eq!(s.state, State::Shell, "split {split}");
+    }
+
+    // The whole response can contain a terminated prompt and an echoed command.
+    let mut s = LoginSession::new(Some(MAC), 26, Some(port26_record()));
+    assert_eq!(s.feed_output("Login:"), vec![send("root")]);
+    assert_eq!(
+        s.feed_output("root\r\nPassword: "),
+        vec![send("root-test-pw")]
+    );
+    assert!(s.feed_output("\r\nnot ssh\r\n#\r\n#\r\n#").is_empty());
+    assert_eq!(s.state, State::Shell);
 }
 
 #[test]
 fn port_26_bare_prompts_support_automatic_login_without_enable() {
     for split in [false, true] {
-        for prompt in ["# \r\n# ", "$ "] {
+        for login in ["Login:", "(none) login: "] {
+            for prompt in ["#\r\n#\r\n#", "#", "$", "# ", "$ ", "#\r\0"] {
+                let mut s = LoginSession::new(Some(MAC), 26, Some(port26_record()));
+                assert_eq!(feed_ascii_bytes(&mut s, login, split), vec![send("root")]);
+                assert_eq!(
+                    feed_ascii_bytes(&mut s, "root\r\nPassword: ", split),
+                    vec![send("root-test-pw")]
+                );
+                let a = feed_ascii_bytes(
+                    &mut s,
+                    &format!("\r\nnot ssh\r\n{prompt}"),
+                    split,
+                );
+                assert!(a.is_empty(), "{a:?}");
+                assert_eq!(s.state, State::Shell, "{prompt:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn port_26_pasted_credentials_with_extra_enters_are_saved() {
+    for split in [false, true] {
+        for login in ["Login:", "(none) login: "] {
+            for paste in [
+                "root\rroot-test-pw\r",
+                "root\rroot-test-pw\r\r",
+                "root\r\nroot-test-pw\r\n\r\n",
+                "root\rroot-test-pw\rcd /var/\r",
+            ] {
+                for before_prompt in [false, true] {
+                    let mut s = LoginSession::new(Some(MAC), 26, None);
+                    let mut a = Vec::new();
+                    if before_prompt {
+                        a.extend(s.feed_input(paste));
+                        a.extend(feed_ascii_bytes(&mut s, login, split));
+                    } else {
+                        a.extend(feed_ascii_bytes(&mut s, login, split));
+                        a.extend(s.feed_input(paste));
+                    }
+                    let rest = if paste.ends_with("cd /var/\r") {
+                        "root\r\nPassword: \r\nnot ssh\r\n#cd /var/\r\n#"
+                    } else if paste.ends_with("\r\r") || paste.ends_with("\r\n\r\n") {
+                        "root\r\nPassword: \r\nnot ssh\r\n#\r\n#\r\n#"
+                    } else {
+                        "root\r\nPassword: \r\nnot ssh\r\n#"
+                    };
+                    a.extend(feed_ascii_bytes(&mut s, rest, split));
+                    let r = saved(&a);
+                    assert_eq!(r.username, "root");
+                    assert_eq!(r.password.expose(), "root-test-pw");
+                    assert_eq!(r.port, 26);
+                    assert_eq!(s.state, State::Shell, "{paste:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn port_26_echoed_command_confirms_bare_prompt_before_newline() {
+    let mut s = LoginSession::new(Some(MAC), 26, None);
+    s.feed_output("Login:");
+    s.feed_input("root\rroot-test-pw\rcd /var/");
+    let a = s.feed_output("root\r\nPassword: \r\nnot ssh\r\n#cd /var/");
+    assert_eq!(saved(&a).password.expose(), "root-test-pw");
+    assert_eq!(s.state, State::Shell);
+}
+
+#[test]
+fn port_26_startup_buffer_replays_manual_and_automatic_login() {
+    for split in [false, true] {
+        for login in ["Login:", "(none) login: "] {
+            let output = |buf: &mut StartupBuffer, text: &str| {
+                if split {
+                    for c in text.chars() {
+                        buf.feed_output(&c.to_string());
+                    }
+                } else {
+                    buf.feed_output(text);
+                }
+            };
+
+            // Typed login and pasted login, interleaved with device output.
+            for pasted in [false, true] {
+                let mut buf = StartupBuffer::new();
+                output(&mut buf, login);
+                if pasted {
+                    buf.feed_input("root\rroot-test-pw\r\r");
+                    output(&mut buf, "root\r\nPassword: ");
+                } else {
+                    buf.feed_input("root\r");
+                    output(&mut buf, "root\r\nPassword: ");
+                    buf.feed_input("root-test-pw\r");
+                }
+                output(&mut buf, "\r\nnot ssh\r\n#");
+                if pasted {
+                    output(&mut buf, "\r\n#");
+                }
+                let mut codec = crate::telnet::TelnetCodec::new("vt100", 80, 24);
+                let decoded = codec.feed(&[crate::telnet::IAC, crate::telnet::NOP]);
+                assert!(decoded.payload.is_empty());
+
+                let mut s = LoginSession::new(Some(MAC), 26, None);
+                let a = buf.finish(&mut s);
+                assert_eq!(saved(&a).password.expose(), "root-test-pw");
+                assert_eq!(a.len(), 1, "{a:?}");
+                assert_eq!(s.state, State::Shell);
+            }
+
+            // Pasted input arriving before any device output.
+            let mut early = StartupBuffer::new();
+            early.feed_input("root\rroot-test-pw\r\r");
+            output(&mut early, login);
+            output(&mut early, "root\r\nPassword: \r\nnot ssh\r\n#\r\n#\r\n#");
+            let mut s = LoginSession::new(Some(MAC), 26, None);
+            let a = early.finish(&mut s);
+            assert_eq!(saved(&a).password.expose(), "root-test-pw");
+
+            // Only device output was buffered: automatic login starts on replay.
+            let mut auto = StartupBuffer::new();
+            output(&mut auto, login);
             let mut s = LoginSession::new(Some(MAC), 26, Some(port26_record()));
-            assert_eq!(feed_ascii_bytes(&mut s, "Login:", split), vec![send("root")]);
+            assert_eq!(auto.finish(&mut s), vec![send("root")]);
             assert_eq!(
-                feed_ascii_bytes(&mut s, "root\r\nPassword:", split),
+                feed_ascii_bytes(&mut s, "root\r\nPassword: ", split),
                 vec![send("root-test-pw")]
             );
-            let a = feed_ascii_bytes(&mut s, &format!("\r\nnat ssh\r\n{prompt}"), split);
-            assert!(a.is_empty(), "{a:?}");
+            assert!(feed_ascii_bytes(&mut s, "\r\nnot ssh\r\n#", split).is_empty());
             assert_eq!(s.state, State::Shell);
         }
     }
@@ -1650,17 +1808,19 @@ fn port_26_failed_login_and_banner_separators_do_not_save() {
         let mut s = LoginSession::new(Some(MAC), 26, None);
         feed_ascii_bytes(&mut s, "Login:", split);
         s.feed_input("root\r");
-        feed_ascii_bytes(&mut s, "root\r\nPassword:", split);
+        feed_ascii_bytes(&mut s, "root\r\nPassword: ", split);
         s.feed_input("wrong\r");
-        for banner in ["\r\n#####\r\n", "$$$ $$", "\r\n#\r\n", "$\r\n"] {
-            assert!(feed_ascii_bytes(&mut s, banner, split).is_empty());
+        let banners = ["\r\n#####\r\n", "$$$$\r\n", "# comment\r\n"];
+        // Separators and comments are ignored when their whole line is in one chunk.
+        for banner in banners {
+            assert!(s.feed_output(banner).is_empty());
             assert_eq!(s.state, State::VerifyLogin);
         }
         assert!(feed_ascii_bytes(&mut s, "Login incorrect\r\nLogin:", split).is_empty());
         assert_eq!(s.state, State::Username);
 
         let mut s = LoginSession::new(Some(MAC), 26, Some(port26_record()));
-        feed_ascii_bytes(&mut s, "Login:\r\nPassword:", split);
+        feed_ascii_bytes(&mut s, "Login:\r\nPassword: ", split);
         let a = feed_ascii_bytes(&mut s, "\r\nLogin incorrect\r\nLogin:", split);
         assert!(matches!(a.as_slice(), [Action::Notify(_)]), "{a:?}");
         assert_eq!(s.state, State::Username);

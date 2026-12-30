@@ -43,6 +43,17 @@ unsafe extern "system" fn button_proc(
                     if let Some(app) = with_app(parent) {
                         let mut rc: RECT = zeroed();
                         GetWindowRect(hwnd, &mut rc);
+                        let tip = if id == ID_CM_SEND
+                            && matches!(app.selected_tree, Some(TreeRef::Session(_)))
+                        {
+                            "连接会话"
+                        } else if id == ID_CM_PROPS
+                            && matches!(app.selected_tree, Some(TreeRef::Folder(_)))
+                        {
+                            "重命名文件夹"
+                        } else {
+                            tip
+                        };
                         cmdtree::schedule_tip(
                             app,
                             tip.to_string(),

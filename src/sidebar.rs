@@ -402,6 +402,209 @@ fn flatten_session_nodes(
     }
 }
 
+/// One internal clipboard shared by sessions and commands. Never sent to Windows.
+#[derive(Clone)]
+pub enum SidebarClipboard {
+    Command { node: CommandNode, is_cut: bool },
+    Session { session: Box<SessionConfig>, is_cut: bool },
+}
+
+impl SidebarClipboard {
+    pub fn can_paste(&self, target: Option<&UnifiedRowKind>) -> bool {
+        match (self, target) {
+            // No selection means root, preserving the previous command behavior.
+            (_, None) => true,
+            (
+                Self::Session { .. },
+                Some(UnifiedRowKind::Session { .. } | UnifiedRowKind::SessionFolder { .. }),
+            ) => true,
+            (
+                Self::Command { .. },
+                Some(
+                    UnifiedRowKind::CmdRoot { .. }
+                    | UnifiedRowKind::CmdFolder { .. }
+                    | UnifiedRowKind::CmdItem { .. },
+                ),
+            ) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Folder containing a session in the sidebar; an empty string means root.
+pub fn session_parent(
+    folders: &[FolderConfig],
+    sessions: &[SessionConfig],
+    id: &str,
+) -> Option<String> {
+    fn walk(nodes: &[SidebarNode], parent: &str, id: &str) -> Option<String> {
+        for node in nodes {
+            match node {
+                SidebarNode::Folder {
+                    id: folder,
+                    children,
+                    ..
+                } => {
+                    if let Some(found) = walk(children, folder, id) {
+                        return Some(found);
+                    }
+                }
+                SidebarNode::Session { id: session, .. } if session == id => {
+                    return Some(parent.to_string());
+                }
+                SidebarNode::Session { .. } => {}
+            }
+        }
+        None
+    }
+    walk(&build_sidebar(folders, sessions, ""), "", id)
+}
+
+pub fn session_paste_target(
+    store: &crate::data::Store,
+    target: Option<&UnifiedRowKind>,
+) -> Option<String> {
+    match target {
+        None => Some(String::new()),
+        Some(UnifiedRowKind::SessionFolder { id, .. }) => Some(id.clone()),
+        Some(UnifiedRowKind::Session { id }) => {
+            session_parent(&store.folders, &store.sessions, id)
+        }
+        _ => None,
+    }
+}
+
+/// Duplicate or move a session and persist the result.
+pub fn paste_session(
+    store: &mut crate::data::Store,
+    target: &str,
+    clip: &SidebarClipboard,
+) -> Result<String, String> {
+    let SidebarClipboard::Session { session, is_cut } = clip else {
+        return Err("剪贴板中没有会话".into());
+    };
+    if !target.is_empty()
+        && virtual_group_name(target).is_none()
+        && !store.folders.iter().any(|f| f.id == target)
+    {
+        return Err("目标文件夹已不存在".into());
+    }
+    if let Some(group) = virtual_group_name(target) {
+        // A virtual group disappears when its last session leaves it.
+        let exists = store.sessions.iter().any(|s| {
+            s.parent_id.is_empty() && s.group.trim().eq_ignore_ascii_case(group)
+        }) && !store
+            .folders
+            .iter()
+            .any(|f| f.name.eq_ignore_ascii_case(group));
+        if !exists || group.is_empty() {
+            return Err("目标分组已不存在".into());
+        }
+    }
+
+    let place = |s: &mut SessionConfig| {
+        if let Some(group) = virtual_group_name(target) {
+            s.parent_id.clear();
+            s.group = group.to_string();
+        } else {
+            s.parent_id = target.to_string();
+            s.group.clear();
+        }
+    };
+
+    let index = store.sessions.iter().position(|s| s.id == session.id);
+    let before = store.sessions.clone();
+    let id;
+    if *is_cut {
+        let Some(i) = index else {
+            return Err("剪切的会话已不存在".into());
+        };
+        place(&mut store.sessions[i]);
+        id = store.sessions[i].id.clone();
+    } else {
+        let mut copy = (**session).clone();
+        loop {
+            copy.id = SessionConfig::new_named("").id;
+            if !store.sessions.iter().any(|s| s.id == copy.id) {
+                break;
+            }
+        }
+        let base = if copy.name.trim().is_empty() {
+            copy.display_target()
+        } else {
+            copy.name.clone()
+        };
+        let first = format!("{base} - 副本");
+        let mut name = first.clone();
+        let mut n = 2;
+        while store.sessions.iter().any(|s| s.name == name) {
+            name = format!("{first} ({n})");
+            n += 1;
+        }
+        copy.name = name;
+
+        let same_location = session_parent(&store.folders, &store.sessions, &session.id)
+            .is_some_and(|parent| parent == target);
+        if !same_location {
+            place(&mut copy);
+        }
+        id = copy.id.clone();
+        if let Some(i) = index.filter(|_| same_location) {
+            store.sessions.insert(i + 1, copy);
+        } else {
+            store.sessions.push(copy);
+        }
+    }
+    if let Err(e) = store.save_sessions() {
+        store.sessions = before;
+        return Err(format!("保存会话失败：{e}"));
+    }
+    Ok(id)
+}
+
+/// Enabled states in toolbar order: send, new, cut, copy, paste, delete, properties.
+pub fn sidebar_icon_states(
+    store: &crate::data::Store,
+    session_selection: Option<&UnifiedRowKind>,
+    selected_cmd: Option<&str>,
+    clip: Option<&SidebarClipboard>,
+) -> [bool; 7] {
+    let mut states = [false, true, false, false, false, false, false];
+    let cmd = selected_cmd.and_then(|id| crate::cmdmgr::find_node(&store.commands.items, id));
+    if let Some(node) = cmd {
+        states = [node.is_command(), true, true, true, false, true, true];
+    } else {
+        match session_selection {
+            Some(UnifiedRowKind::Session { id }) if store.session_by_id(id).is_some() => {
+                states = [true, true, true, true, false, true, true];
+            }
+            Some(UnifiedRowKind::SessionFolder { id, .. })
+                if store.folders.iter().any(|f| &f.id == id) =>
+            {
+                states[5] = true;
+                states[6] = true;
+            }
+            _ => {}
+        }
+    }
+    if let Some(clip) = clip {
+        let compatible = if selected_cmd.is_some() {
+            matches!(clip, SidebarClipboard::Command { .. })
+        } else {
+            clip.can_paste(session_selection)
+        };
+        states[4] = compatible
+            && match clip {
+                SidebarClipboard::Session { session, is_cut } => {
+                    session_paste_target(store, session_selection).is_some()
+                        && (!*is_cut || store.session_by_id(&session.id).is_some())
+                }
+                SidebarClipboard::Command { .. } => true,
+            };
+    }
+    states
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -556,5 +759,135 @@ mod tests {
         assert!(matches!(filtered[2].kind, UnifiedRowKind::CmdRoot { expanded: true }));
         assert!(matches!(filtered[3].kind, UnifiedRowKind::CmdItem { ref id, .. } if id == "c1"));
         assert_eq!(filtered[3].depth, 1);
+    }
+
+    fn clipboard_store(name: &str) -> crate::data::Store {
+        let dir = std::env::temp_dir().join(format!(
+            "omnicrt-sidebar-{name}-{}",
+            SessionConfig::new_named("").id
+        ));
+        let mut store = crate::data::Store::load(dir);
+        store.folders = vec![folder("f1", "Lab", ""), folder("f2", "Other", "")];
+        let mut first = session("s1", "OLT-1", "f1", "", "10.0.0.1");
+        first.password = "local-secret".into();
+        store.sessions = vec![
+            first,
+            session("s2", "Core", "f2", "", "10.0.0.2"),
+            session("s3", "Legacy", "", "Old", "10.0.0.3"),
+        ];
+        store
+    }
+
+    #[test]
+    fn copying_session_creates_persisted_unique_duplicates() {
+        let mut store = clipboard_store("copy");
+        let clip = SidebarClipboard::Session {
+            session: Box::new(store.sessions[0].clone()),
+            is_cut: false,
+        };
+        let selected = UnifiedRowKind::Session { id: "s1".into() };
+        let target = session_paste_target(&store, Some(&selected)).unwrap();
+        assert_eq!(target, "f1");
+        let a = paste_session(&mut store, &target, &clip).unwrap();
+        let b = paste_session(&mut store, &target, &clip).unwrap();
+        assert_ne!(a, "s1");
+        assert_ne!(a, b);
+        assert_eq!(store.session_by_id(&a).unwrap().name, "OLT-1 - 副本");
+        assert_eq!(store.session_by_id(&b).unwrap().name, "OLT-1 - 副本 (2)");
+        assert_eq!(store.session_by_id(&a).unwrap().password, "local-secret");
+        let loaded = crate::data::Store::load(&store.data_dir);
+        assert_eq!(loaded.sessions.len(), 5);
+        assert_eq!(loaded.session_by_id(&a).unwrap().parent_id, "f1");
+        std::fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[test]
+    fn cutting_session_moves_between_folders_virtual_groups_and_root() {
+        let mut store = clipboard_store("cut");
+        let cut = SidebarClipboard::Session {
+            session: Box::new(store.sessions[0].clone()),
+            is_cut: true,
+        };
+        store.sessions[0].name = "Edited after cut".into();
+        let selected = UnifiedRowKind::Session { id: "s2".into() };
+        let target = session_paste_target(&store, Some(&selected)).unwrap();
+        assert_eq!(paste_session(&mut store, &target, &cut).unwrap(), "s1");
+        assert_eq!(store.sessions[0].name, "Edited after cut");
+        assert_eq!(session_parent(&store.folders, &store.sessions, "s1").unwrap(), "f2");
+
+        let legacy = UnifiedRowKind::Session { id: "s3".into() };
+        let virtual_id = session_paste_target(&store, Some(&legacy)).unwrap();
+        assert_eq!(virtual_id, "~group:Old");
+        paste_session(&mut store, &virtual_id, &cut).unwrap();
+        assert_eq!(
+            session_parent(&store.folders, &store.sessions, "s1").unwrap(),
+            "~group:Old"
+        );
+
+        let root = session_paste_target(&store, None).unwrap();
+        paste_session(&mut store, &root, &cut).unwrap();
+        assert_eq!(session_parent(&store.folders, &store.sessions, "s1").unwrap(), "");
+        assert_eq!(store.sessions.len(), 3);
+        assert!(paste_session(&mut store, "missing", &cut).is_err());
+        let loaded = crate::data::Store::load(&store.data_dir);
+        assert!(loaded.session_by_id("s1").unwrap().parent_id.is_empty());
+
+        store.sessions.retain(|s| s.id != "s1");
+        assert!(paste_session(&mut store, "f1", &cut).is_err());
+        assert_eq!(store.sessions.len(), 2);
+        std::fs::remove_dir_all(&store.data_dir).unwrap();
+    }
+
+    #[test]
+    fn sidebar_icons_follow_selection_and_clipboard_kind() {
+        let mut store = clipboard_store("states");
+        store.commands.items.push(CommandNode::Command {
+            id: "c1".into(),
+            name: "Status".into(),
+            action: CommandAction::Send,
+            content: "show".into(),
+            description: String::new(),
+            extra: serde_json::Map::new(),
+        });
+        let sess = UnifiedRowKind::Session { id: "s1".into() };
+        let fold = UnifiedRowKind::SessionFolder {
+            id: "f1".into(),
+            expanded: true,
+        };
+        let virt = UnifiedRowKind::SessionFolder {
+            id: "~group:Old".into(),
+            expanded: true,
+        };
+        let cmd_root = UnifiedRowKind::CmdRoot { expanded: true };
+        let clip = SidebarClipboard::Session {
+            session: Box::new(store.sessions[0].clone()),
+            is_cut: false,
+        };
+        let cmd_clip = SidebarClipboard::Command {
+            node: store.commands.items[0].clone(),
+            is_cut: false,
+        };
+        assert_eq!(
+            sidebar_icon_states(&store, Some(&sess), None, None),
+            [true, true, true, true, false, true, true]
+        );
+        assert_eq!(
+            sidebar_icon_states(&store, None, Some("c1"), Some(&cmd_clip)),
+            [true, true, true, true, true, true, true]
+        );
+        assert_eq!(
+            sidebar_icon_states(&store, Some(&fold), None, Some(&clip)),
+            [false, true, false, false, true, true, true]
+        );
+        assert_eq!(
+            sidebar_icon_states(&store, Some(&virt), None, Some(&clip)),
+            [false, true, false, false, true, false, false]
+        );
+        assert!(!sidebar_icon_states(&store, None, Some("c1"), Some(&clip))[4]);
+        assert!(!sidebar_icon_states(&store, Some(&cmd_root), None, Some(&clip))[4]);
+        assert!(!sidebar_icon_states(&store, Some(&sess), None, Some(&cmd_clip))[4]);
+        assert!(sidebar_icon_states(&store, None, None, Some(&clip))[4]);
+        assert!(sidebar_icon_states(&store, None, None, Some(&cmd_clip))[4]);
+        std::fs::remove_dir_all(&store.data_dir).unwrap();
     }
 }

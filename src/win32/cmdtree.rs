@@ -538,11 +538,11 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
             if let Some(app) = with_app(owner) {
                 hide_tip(app);
                 if ctrl {
-                    if vk == b'X' as u16 && app.selected_cmd.is_some() {
+                    if vk == b'X' as u16 && (app.selected_cmd.is_some() || matches!(app.selected_tree, Some(super::TreeRef::Session(_)))) {
                         PostMessageW(owner, WM_COMMAND, ID_CM_CUT as usize, 0);
                         return 0;
                     }
-                    if vk == b'C' as u16 && app.selected_cmd.is_some() {
+                    if vk == b'C' as u16 && (app.selected_cmd.is_some() || matches!(app.selected_tree, Some(super::TreeRef::Session(_)))) {
                         PostMessageW(owner, WM_COMMAND, ID_CM_COPY as usize, 0);
                         return 0;
                     }

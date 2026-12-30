@@ -12,7 +12,7 @@ use omnicrt_native::data::{ExternalTool, FolderConfig, NoteEntry, QuickButton, S
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
 use omnicrt_native::serial::{list_ports, BAUD_RATES};
 use omnicrt_native::tftp::suggested_bind_addrs;
-use omnicrt_native::theme::{dialog_colors, theme_by_id, DIALOG_CHECKBOX_PX, THEMES};
+use omnicrt_native::theme::{dialog_colors, theme_by_id, DIALOG_CHECKBOX_PX};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
@@ -390,7 +390,6 @@ struct SessionFields {
     log_mode: HWND,
     auto_log: HWND,
     log_ts: HWND,
-    theme: HWND,
     cursor: HWND,
     blink: HWND,
     folder: HWND,
@@ -2388,17 +2387,6 @@ unsafe fn build_session(
         false,
         false,
     );
-    fields.theme = add(
-        &mut fields,
-        &mut y_right,
-        1,
-        "Theme",
-        w!("COMBOBOX"),
-        combo_style(),
-        123,
-        false,
-        false,
-    );
     fields.cursor = add(
         &mut fields,
         &mut y_right,
@@ -2538,10 +2526,6 @@ fn fill_session_controls(dlg: &mut Dialog, fields: &SessionFields, seed: &Sessio
     select_combo(fields.log_mode, &seed.log_mode);
     put_check(dlg, 121, seed.auto_log);
     put_check(dlg, 122, seed.log_timestamp_enabled);
-    for theme in THEMES {
-        combo_add(fields.theme, theme.id);
-    }
-    select_combo(fields.theme, &seed.theme);
     for item in ["bar", "block", "underline"] {
         combo_add(fields.cursor, item);
     }
@@ -2591,7 +2575,9 @@ fn read_session(dlg: &Dialog, fields: &SessionFields) -> SessionConfig {
     session.log_mode = combo_text(fields.log_mode);
     session.auto_log = check_on(dlg, 121);
     session.log_timestamp_enabled = check_on(dlg, 122);
-    session.theme = combo_text(fields.theme);
+    session.theme = with_app(dlg.owner)
+        .map(|app| app.config.theme.clone())
+        .unwrap_or_default();
     session.cursor_style = combo_text(fields.cursor);
     session.cursor_blink = check_on(dlg, 125);
     session.group = get_text(fields.group);
@@ -5136,7 +5122,6 @@ impl SessionFields {
             log_mode: null_mut(),
             auto_log: null_mut(),
             log_ts: null_mut(),
-            theme: null_mut(),
             cursor: null_mut(),
             blink: null_mut(),
             folder: null_mut(),
