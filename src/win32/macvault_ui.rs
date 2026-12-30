@@ -462,6 +462,7 @@ fn info(owner: HWND, text: &str, title: &str, warn: bool) {
 /// Export the vault in clear text after a warning. Returns a status line, or
 /// None when the user cancelled.
 pub(super) fn export_vault(app: &mut super::App, owner: HWND) -> Option<String> {
+    omnicrt_native::applog::usage("onu vault export");
     app.ensure_vault_loaded();
     let vault = match &app.vault_state {
         VaultState::Loaded(v) => v.clone(),
@@ -494,6 +495,7 @@ pub(super) fn export_vault(app: &mut super::App, owner: HWND) -> Option<String> 
 /// Import a CSV/JSON export, merging by MAC + port. Works on a fresh copy of
 /// the on-disk vault and only replaces memory after the save succeeds.
 pub(super) fn import_vault(app: &mut super::App, owner: HWND) -> Option<String> {
+    omnicrt_native::applog::usage("onu vault import");
     let path = pick_transfer_file(owner, false)?;
     app.ensure_vault_loaded();
     let zh = omnicrt_native::i18n::is_zh();

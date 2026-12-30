@@ -221,8 +221,8 @@ define_texts! {
     MenuExtTools => ("管理外部工具...", "External Tools..."),
     MenuAi => ("AI 助手", "AI Assistant"),
     MenuAppLogOpen => ("打开诊断日志文件夹", "Open Diagnostic Log Folder"),
-    MenuAppLogToggleOn => ("✓ 记录诊断日志 (app.log)", "✓ Diagnostic Log (app.log)"),
-    MenuAppLogToggleOff => ("   记录诊断日志 (app.log)", "   Diagnostic Log (app.log)"),
+    MenuAppLogToggleOn => ("✓ 记录诊断日志 ", "✓ Diagnostic Log "),
+    MenuAppLogToggleOff => ("   记录诊断日志 ", "   Diagnostic Log "),
     MenuNewQuickBtn => ("新建快捷按钮", "New Quick Button"),
 
     // Context menus

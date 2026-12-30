@@ -753,6 +753,16 @@ fn format_size(len: u64) -> String {
 }
 
 fn push_event(events: &Mutex<Vec<String>>, line: &str) {
+    // Diagnostic tools.log gets the outcome only; filenames and error text stay in the TFTP window.
+    if line.starts_with("WRQ") {
+        crate::applog::tools("tftp upload ok");
+    } else if line.starts_with("RRQ") {
+        crate::applog::tools("tftp download ok");
+    } else if line.starts_with("ERROR listener") {
+        crate::applog::tools_warn("tftp listener error");
+    } else if line.starts_with("ERROR") {
+        crate::applog::tools_warn("tftp transfer error");
+    }
     let stamp = chrono::Local::now().format("%H:%M:%S");
     if let Ok(mut guard) = events.lock() {
         guard.push(format!("[{stamp}] {line}"));

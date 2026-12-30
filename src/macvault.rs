@@ -606,7 +606,7 @@ impl Vault {
         }
         let result = self.save_inner(path, json);
         if let Err(e) = &result {
-            crate::applog::error(&format!("onu-credentials.json save failed: {e}"));
+            crate::applog::onu_error(&format!("onu-credentials.json save failed: {e}"));
         }
         result
     }

@@ -5,6 +5,7 @@
 
 pub mod ai;
 pub mod applog;
+pub mod diagexport;
 pub mod linestamps;
 pub mod anti_idle;
 pub mod cmdmgr;

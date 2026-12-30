@@ -2933,6 +2933,15 @@ fn refresh_creds(dlg: &Dialog) {
     };
     let raw = get_text(input);
     let parsed = extract_telnet_creds(&raw);
+    if !raw.trim().is_empty() {
+        // Runs on every keystroke; log only when the outcome changes.
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static LAST: AtomicU8 = AtomicU8::new(0);
+        let now = if parsed.is_empty() { 1 } else { 2 };
+        if LAST.swap(now, Ordering::Relaxed) != now {
+            omnicrt_native::applog::tools(if now == 1 { "creds extraction empty" } else { "creds extraction ok" });
+        }
+    }
     set_text(l1_user, &parsed.l1_user);
     set_text(l1_pass, &parsed.l1_pass);
     set_text(l2_user, &parsed.l2_user);
@@ -6390,8 +6399,10 @@ fn ai_send(dlg: &mut Dialog) {
     ai_set_status(dlg, &if omnicrt_native::i18n::is_zh() { format!("正在请求 {} …", job.endpoint.host) } else { format!("Requesting {} ...", job.endpoint.host) });
     let target = dlg.hwnd as isize;
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         let outcome = super::ai_net::post_json(&job.endpoint, &job.key, &job.body)
             .and_then(|(status, body)| omnicrt_native::ai::parse_response(status, &body));
+        ai_diag_outcome("request", &outcome, started);
         ai_write_audit(&job.audit_path, &job.audit_head, &outcome);
         drop(job);
         let boxed = Box::into_raw(Box::new(AiResult { outcome, test: None }));
@@ -6402,6 +6413,27 @@ fn ai_send(dlg: &mut Dialog) {
             }
         }
     });
+}
+
+
+fn ai_diag_outcome(kind: &str, outcome: &Result<String, String>, started: std::time::Instant) {
+    let ms = started.elapsed().as_millis();
+    match outcome {
+        Ok(_) => omnicrt_native::applog::tools(&format!("ai {kind} ok duration_ms={ms}")),
+        Err(e) => {
+            let digits = |t: &str| t.chars().take_while(char::is_ascii_digit).take(6).collect::<String>();
+            let detail = if let Some(rest) = e.strip_prefix("HTTP ") {
+                format!("category=http status={}", digits(rest))
+            } else if let Some(rest) = e.split_once("错误码 ").or_else(|| e.split_once("(error ")).map(|x| x.1) {
+                let code = digits(rest);
+                let category = if code == "12002" { "timeout" } else { "network" };
+                format!("category={category} code={code}")
+            } else {
+                "category=error".to_string()
+            };
+            omnicrt_native::applog::tools_warn(&format!("ai {kind} failed {detail} duration_ms={ms}"));
+        }
+    }
 }
 
 fn ai_write_audit(path: &std::path::Path, head: &str, outcome: &Result<String, String>) {
@@ -6481,6 +6513,7 @@ fn ai_test_connection(dlg: &mut Dialog) {
         let outcome = super::ai_net::post_json(&endpoint, &key, &body)
             .and_then(|(status, body)| omnicrt_native::ai::parse_response(status, &body));
         let ms = t0.elapsed().as_millis();
+        ai_diag_outcome("test", &outcome, t0);
         ai_write_audit(&audit_path, &audit_head, &outcome);
         drop(key);
         let boxed = Box::into_raw(Box::new(AiResult { outcome, test: Some((model_s, ms)) }));

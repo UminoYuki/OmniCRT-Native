@@ -8,6 +8,7 @@ mod cmdtree;
 mod dialogs;
 mod keys;
 mod macvault_ui;
+mod logexport;
 mod term;
 
 use omnicrt_native::backend::{Backend, BackendCmd, BackendEvt, ConnStatus};
@@ -86,6 +87,7 @@ const ID_SB_LF: i32 = 1040;
 const ID_SB_SELECTED: i32 = 1041;
 const ID_SB_STEP: i32 = 1042;
 const ID_CMD_EDIT: i32 = 1043;
+const ID_APPLOG_EXPORT: i32 = 1044;
 const CMD_BAR_DEFAULT_H: i32 = 116;
 const CMD_BAR_MIN_H: i32 = 100;
 const ES_NOHIDESEL: u32 = 0x0100;
@@ -384,7 +386,7 @@ fn applog_target(session: &SessionConfig) -> String {
 }
 
 fn applog_connect_attempt(what: &str, session: &SessionConfig) {
-    omnicrt_native::applog::info(&format!("{what} {}", applog_target(session)));
+    omnicrt_native::applog::connection(&format!("{what} {}", applog_target(session)));
 }
 
 fn app_log_enabled_in(config: &AppConfig) -> bool {
@@ -451,13 +453,13 @@ impl App {
         let previous = self.tabs[index].status;
         match status {
             ConnStatus::Connected => {
-                omnicrt_native::applog::info(&format!("connected {target}"));
+                omnicrt_native::applog::connection(&format!("connected {target}"));
             }
             ConnStatus::Error => {
-                omnicrt_native::applog::warn(&format!("connection failed {target}: {message}"));
+                omnicrt_native::applog::connection_warn(&format!("connection failed {target}: {message}"));
             }
             ConnStatus::Disconnected if previous != ConnStatus::Disconnected => {
-                omnicrt_native::applog::info(&format!("disconnected {target}: {message}"));
+                omnicrt_native::applog::connection(&format!("disconnected {target}: {message}"));
             }
             _ => {}
         }
@@ -510,7 +512,7 @@ impl App {
                     format!("{tag}: stopped: {reason}")
                 }
             };
-            omnicrt_native::applog::info(&line);
+            omnicrt_native::applog::onu(&line);
         }
         if stopped {
             self.applog_vault_context(id, "ONU login flow stopped");
@@ -583,12 +585,12 @@ impl App {
         } else {
             pending
         };
-        omnicrt_native::applog::warn(&format!(
+        omnicrt_native::applog::onu_warn(&format!(
             "{why}; state {state}; pending line: {}",
             omnicrt_native::applog::scrub_line(&pending, &secrets)
         ));
         for line in &tab.vault.diag_lines {
-            omnicrt_native::applog::warn(&format!(
+            omnicrt_native::applog::onu_warn(&format!(
                 "  previous output: {}",
                 omnicrt_native::applog::scrub_line(line, &secrets)
             ));
@@ -1797,6 +1799,11 @@ impl App {
                     dirty = true;
                 }
                 BackendEvt::ScriptDone { id, ok, message } => {
+                    if ok {
+                        omnicrt_native::applog::tools("script finished");
+                    } else {
+                        omnicrt_native::applog::tools_warn("script stopped or failed");
+                    }
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         tab.script_running = false;
                         push_script_log(
@@ -1834,6 +1841,7 @@ impl App {
             let idx = combo_index(self.theme_combo);
             if let Some(theme) = THEMES.get(idx) {
                 self.config.theme = theme.id.to_string();
+                omnicrt_native::applog::usage(&format!("theme {}", theme.id));
                 self.apply_theme();
                 self.save_config();
                 invalidate(self.term);
@@ -1895,6 +1903,7 @@ impl App {
             let idx = (id - ID_BTN_BASE) as usize;
             if let Some((_, button_id)) = self.quick_btns.get(idx).cloned() {
                 self.select_quick_button(button_id.clone());
+                omnicrt_native::applog::usage("quick button");
                 self.fire_button(&button_id);
             }
             return Deferred::None;
@@ -1930,27 +1939,47 @@ impl App {
                 self.disconnect();
                 Deferred::None
             }
-            ID_LOG => Deferred::Log,
+            ID_LOG => {
+                omnicrt_native::applog::usage("open session log");
+                Deferred::Log
+            }
             ID_TS => {
                 self.toggle_timestamps();
                 Deferred::None
             }
-            ID_SCRIPT => Deferred::Script,
-            ID_DATA => Deferred::Data,
-            ID_TFTP => Deferred::Tftp,
-            ID_CREDS => Deferred::Creds,
-            ID_MACVAULT | ID_MACVAULT_BTN => Deferred::MacVault,
+            ID_SCRIPT => {
+                omnicrt_native::applog::usage("open script");
+                Deferred::Script
+            }
+            ID_DATA => {
+                omnicrt_native::applog::usage("open data source");
+                Deferred::Data
+            }
+            ID_TFTP => {
+                omnicrt_native::applog::usage("open tftp");
+                Deferred::Tftp
+            }
+            ID_CREDS => {
+                omnicrt_native::applog::usage("open creds");
+                Deferred::Creds
+            }
+            ID_MACVAULT | ID_MACVAULT_BTN => {
+                omnicrt_native::applog::usage("open onu password manager");
+                Deferred::MacVault
+            }
             ID_MACVAULT_TOGGLE => {
                 let next = !self.onu_vault_enabled();
                 self.set_onu_vault_enabled(next);
                 Deferred::None
             }
             ID_APPLOG_OPEN => {
-                let dir = self.store.data_dir.clone();
+                let dir = omnicrt_native::applog::diag_dir();
+                let dir = if dir.as_os_str().is_empty() { self.store.data_dir.join("diag") } else { dir };
                 let _ = std::fs::create_dir_all(&dir);
                 let _ = std::process::Command::new("explorer").arg(&dir).spawn();
                 Deferred::None
             }
+            ID_APPLOG_EXPORT => Deferred::ExportLogs,
             ID_APPLOG_TOGGLE => {
                 let next = !self.app_log_enabled();
                 if !next {
@@ -1963,9 +1992,9 @@ impl App {
                 self.save_config();
                 if next {
                     omnicrt_native::applog::info("diagnostic log enabled");
-                    self.set_status(omnicrt_native::i18n::pick("已开启诊断日志 app.log", "Diagnostic log (app.log) enabled"));
+                    self.set_status(omnicrt_native::i18n::pick("已开启诊断日志", "Diagnostic logs enabled"));
                 } else {
-                    self.set_status(omnicrt_native::i18n::pick("已关闭诊断日志 app.log", "Diagnostic log (app.log) disabled"));
+                    self.set_status(omnicrt_native::i18n::pick("已关闭诊断日志", "Diagnostic logs disabled"));
                 }
                 Deferred::None
             }
@@ -1981,7 +2010,10 @@ impl App {
                 self.set_language(omnicrt_native::i18n::LangPref::En);
                 Deferred::None
             }
-            ID_NOTES => Deferred::Notes,
+            ID_NOTES => {
+                omnicrt_native::applog::usage("open notes");
+                Deferred::Notes
+            }
             ID_TOOLS => {
                 if self.store.tools.is_empty() || dialogs::is_tool_hidden(ID_TOOLS) {
                     Deferred::ToolsManage
@@ -1991,7 +2023,10 @@ impl App {
                 }
             }
             ID_TOOLS_MANAGE => Deferred::ToolsManage,
-            ID_AI => Deferred::Ai,
+            ID_AI => {
+                omnicrt_native::applog::usage("open ai");
+                Deferred::Ai
+            }
             ID_CMD_SEND => {
                 if self.send_job.is_some() {
                     self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
@@ -2714,6 +2749,7 @@ impl App {
             return;
         }
         tab.script_running = true;
+        omnicrt_native::applog::tools("script start");
         tab.script_log.clear();
         let enc = tab.session.encoding.clone();
         tab.vault.reset(&enc);
@@ -3307,6 +3343,11 @@ impl App {
     }
 
     pub(super) fn fire_command_node(&mut self, id: &str, all_sessions: bool) {
+        omnicrt_native::applog::usage(if all_sessions {
+            "command manager run all"
+        } else {
+            "command manager run"
+        });
         let Some(CommandNode::Command {
             name,
             action,
@@ -3494,6 +3535,7 @@ impl App {
     }
 
     fn set_language(&mut self, pref: omnicrt_native::i18n::LangPref) {
+        omnicrt_native::applog::usage("language changed");
         use omnicrt_native::i18n::{self, tr, LangPref, Text};
         self.config.language = pref.as_config_str().to_string();
         i18n::init(pref);
@@ -3623,7 +3665,14 @@ impl App {
             allow_download: self.config.tftp_allow_download,
             overwrite: self.config.tftp_overwrite,
         };
-        let server = TftpServer::start(settings)?;
+        let server = match TftpServer::start(settings) {
+            Ok(s) => s,
+            Err(e) => {
+                omnicrt_native::applog::tools_warn("tftp start failed");
+                return Err(e);
+            }
+        };
+        omnicrt_native::applog::tools("tftp start");
         self.tftp = Some(server);
         self.layout();
         self.refresh_status();
@@ -3632,6 +3681,9 @@ impl App {
 
     pub(super) fn stop_tftp(&mut self) {
         let stopped = self.tftp.is_some();
+        if stopped {
+            omnicrt_native::applog::tools("tftp stop");
+        }
         if let Some(mut server) = self.tftp.take() {
             server.stop();
         }
@@ -4443,8 +4495,10 @@ pub(super) fn launch_external_tool(
         )
     };
     if (res as isize) <= 32 {
+        omnicrt_native::applog::tools_warn("external tool launch failed");
         Err(if omnicrt_native::i18n::is_zh() { format!("启动失败（错误码 {}）：{}", res as isize, tool.name) } else { format!("Failed to launch (code {}): {}", res as isize, tool.name) })
     } else {
+        omnicrt_native::applog::tools("external tool launch ok");
         Ok(())
     }
 }
@@ -4558,6 +4612,12 @@ unsafe fn build_menu(
     append_menu(tools, ID_AI, tr(Text::MenuAi), labels);
     append_separator(tools);
     append_menu(tools, ID_APPLOG_OPEN, tr(Text::MenuAppLogOpen), labels);
+    append_menu(
+        tools,
+        ID_APPLOG_EXPORT,
+        omnicrt_native::i18n::pick("导出诊断日志…", "Export diagnostic logs…"),
+        labels,
+    );
     append_menu(
         tools,
         ID_APPLOG_TOGGLE,
@@ -4825,6 +4885,7 @@ enum Deferred {
     ToolsManage,
     Ai,
     Log,
+    ExportLogs,
     AddSession,
     AddFolder,
     Edit,
@@ -4854,6 +4915,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::ToolsManage => dialogs::ext_tools(hwnd),
         Deferred::Ai => dialogs::ai(hwnd),
         Deferred::Log => dialogs::session_log(hwnd),
+        Deferred::ExportLogs => logexport::open(hwnd),
         Deferred::AddSession => dialogs::session(hwnd, None, false),
         Deferred::AddFolder => dialogs::folder(hwnd, None),
         Deferred::Edit => {
@@ -5051,7 +5113,7 @@ impl App {
             Ok(v) => self.vault_state = macvault_ui::VaultState::Loaded(v),
             Err(e) => {
                 let msg = e.to_string();
-                omnicrt_native::applog::error(&format!("ONU password vault load failed: {msg}"));
+                omnicrt_native::applog::onu_error(&format!("ONU password vault load failed: {msg}"));
                 self.vault_state = macvault_ui::VaultState::Broken(msg.clone());
                 self.set_status(&if omnicrt_native::i18n::is_zh() {
                     format!("ONU 密码库加载失败（原文件已保留，未覆盖）：{msg}")
@@ -5169,7 +5231,7 @@ impl App {
             }
         };
         if let Some(reason) = skip {
-            omnicrt_native::applog::info(&format!("ONU password tracking skipped: {reason}"));
+            omnicrt_native::applog::onu(&format!("ONU password tracking skipped: {reason}"));
             if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                 let enc = tab.session.encoding.clone();
                 tab.vault.mark_skipped(&enc, reason, endpoints);
@@ -5239,7 +5301,7 @@ impl App {
                 }
                 (tab.vault.port, tab.vault.startup.take())
             };
-            omnicrt_native::applog::info(&format!(
+            omnicrt_native::applog::onu(&format!(
                 "ONU MAC lookup: {}",
                 res.lookup.describe()
             ));
@@ -5288,7 +5350,7 @@ impl App {
                     ),
                     None => "no saved record".to_string(),
                 };
-                omnicrt_native::applog::info(&format!(
+                omnicrt_native::applog::onu(&format!(
                     "ONU {} port {}: {}, state {}",
                     mac,
                     port,
@@ -5350,7 +5412,7 @@ impl App {
                     match commit_res {
                         Some(Ok(())) => match next.save(&path, &cipher) {
                             Ok(()) => {
-                                omnicrt_native::applog::info(&format!(
+                                omnicrt_native::applog::onu(&format!(
                                     "ONU {} port {}: credentials saved",
                                     record.mac, record.port
                                 ));
@@ -5376,7 +5438,7 @@ impl App {
                             }
                         },
                         Some(Err(Error::Conflict)) => {
-                            omnicrt_native::applog::info(&format!(
+                            omnicrt_native::applog::onu(&format!(
                                 "ONU {} port {}: saved credentials differ; asking whether to update",
                                 record.mac, record.port
                             ));
@@ -5841,6 +5903,15 @@ impl App {
             looping,
             loop_count,
         );
+        omnicrt_native::applog::usage(&format!(
+            "command bar send loop={} interval_ms={} cr={} lf={} selected={} lines={}",
+            looping,
+            interval,
+            self.sb_cr_on,
+            self.sb_lf_on,
+            self.sb_selected_on,
+            job.lines.len()
+        ));
         self.send_job = Some(job);
         self.refresh_send_button();
         self.advance_send_job();
@@ -5919,6 +5990,7 @@ impl App {
         self.send_job = None;
         unsafe { KillTimer(self.hwnd, TIMER_SEND) };
         self.refresh_send_button();
+        omnicrt_native::applog::usage("command bar send stopped");
         self.set_status(reason);
     }
 
@@ -5976,6 +6048,10 @@ impl App {
             ));
             return;
         }
+        omnicrt_native::applog::usage(&format!(
+            "command bar step cr={} lf={} selected={}",
+            self.sb_cr_on, self.sb_lf_on, self.sb_selected_on
+        ));
         let lines = omnicrt_native::sendbar::split_lines(&raw);
         let ranges = omnicrt_native::sendbar::line_ranges_utf16(&raw);
         if lines.is_empty() || ranges.is_empty() {
@@ -6069,7 +6145,7 @@ unsafe fn process_pending_vault_update(ptr: *mut App) {
             match next.apply_update(&item.old, &item.new) {
                 Ok(updated) => match next.save(&item.vault_path, &cipher) {
                     Ok(()) => {
-                        omnicrt_native::applog::info(&format!(
+                        omnicrt_native::applog::onu(&format!(
                             "ONU {} port {}: credentials updated after confirmation",
                             updated.mac, updated.port
                         ));
@@ -6093,7 +6169,7 @@ unsafe fn process_pending_vault_update(ptr: *mut App) {
             }
         }
     } else if answer == IDNO {
-        omnicrt_native::applog::info(&format!(
+        omnicrt_native::applog::onu(&format!(
             "ONU {} port {}: update declined; previous credentials kept",
             item.new.mac, item.new.port
         ));

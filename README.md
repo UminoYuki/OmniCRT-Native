@@ -7,7 +7,7 @@ Designed as a small-binary replacement for an Electron-based SecureCRT-style cli
 
 **OmniCRT Native** is a Windows x64 desktop application (`x86_64-pc-windows-msvc`).
 It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
-The current version (`v0.5.10`) is shown in the top-left window title bar.
+The current version (`v0.5.11`) is shown in the top-left window title bar.
 
 ## Features
 
@@ -34,7 +34,7 @@ The current version (`v0.5.10`) is shown in the top-left window title bar.
 |---|---|---|
 | Runtime | Chromium + Node.js | Native Rust, Win32 + GDI |
 | Typical idle RAM | 150–400 MB | Low-memory native Working Set (~5–20 MB) |
-| Binary | 80–200 MB unpacked | ~2.76 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.5.10) |
+| Binary | 80–200 MB unpacked | ~2.76 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.5.11) |
 | SSH | Native addon or JS | `russh` with the `ring` backend (no OpenSSL, no aws-lc) |
 
 Release profile: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols, `panic = "abort"`. SSH and Telnet share one lazily started Tokio thread (`net-io`). `scrollbackLines` in `config.json` defaults to 1500 and is clamped to 100–50000.
@@ -67,7 +67,7 @@ ONU password saving and autofill are controlled by `onuPasswordVault` (default `
 
 TFTP settings in `config.json`: `tftpBind` (default `0.0.0.0`), `tftpPort` (default `69`), `tftpRoot` (empty means `<dataDir>/tftp`), `tftpAllowUpload`, `tftpAllowDownload`, and `tftpOverwrite`. Open **TFTP** on the toolbar or **Menu → Tools → TFTP Server**. Binding port 69 on Windows can require the app to be allowed through the firewall; if the port is already taken, the dialog shows the bind error and stays stopped.
 
-The diagnostic log `<dataDir>/app.log` (default on, `appLog` in `config.json`) records startup and exit, connections, load/save errors, crashes and ONU auto-login progress without passwords or typed input. It rotates at 1 MB and keeps `app.1.log` and `app.2.log`. **Menu → Tools → 打开诊断日志文件夹** opens its folder, and **Menu → Tools → 记录诊断日志 (app.log)** turns it on or off.
+The diagnostic log `<dataDir>/diag/` (app.log, connection.log, onu.log, usage.log, tools.log) (default on, `appLog` in `config.json`) records startup and exit, connections, load/save errors, crashes and ONU auto-login progress without passwords or typed input. It rotates at 1 MB and keeps `app.1.log` and `app.2.log`. **Menu → Tools → 打开诊断日志文件夹** opens the diag folder, and **Menu → Tools → 记录诊断日志** turns it on or off.
 
 Session logging is **Log** on the toolbar or **Menu → Session → Log...**. `logDir` (empty means `<dataDir>/logs`), `logMode` (`clean`, `raw`, or `both`), and `logTimestamps` are stored in `config.json`. `both` writes the readable log to the chosen file and the raw stream to `<file>.raw`.
 
