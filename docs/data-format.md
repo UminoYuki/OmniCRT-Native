@@ -32,7 +32,7 @@ See `config.example.json`.
 | `scrollbackLines` | number | Scrollback buffer lines (default `1500`, clamped `100`–`50000`). |
 | `sidebarWidth` | number | Persisted left sidebar width (px). |
 | `cmdBarHeight` | number | Persisted bottom Command Bar height (px). |
-| `sendBar` | object | Bottom command bar send options. `interval` (string, default `"0"`), `unit` (`"ms"` or `"s"`), `cr` (bool, default true), `lf` (bool, default false), `loopCount` (string, empty or 0 means infinite). The Loop and Send selected checkboxes are not saved and start unchecked. Missing sendBar keeps the previous send behavior. |
+| `sendBar` | object | Bottom command bar send options. `interval` (string, default `"0"`), `unit` (`"ms"` or `"s"`, default `"s"`), `ending` (`"cr"`, `"lf"`, `"crlf"` or `"none"`, default `"cr"`), `loopCount` (string, empty or 0 means infinite). The Loop and Send selected checkboxes are not saved and start unchecked. A config without `ending` is migrated once: old `cr`/`lf` become `ending` (both false becomes CR), and unit `ms` becomes `s` while keeping the number when the interval is at most 60. |
 | `notesDockWidth` | number | Persisted right-docked Notes panel width (px). |
 | `notesFontSize` | number | Persisted Notes content editor font size (pt, clamped `8`–`28`). |
 | `aiBaseUrl` | string | AI endpoint base URL (OpenAI-compatible; `/chat/completions` is appended). Remote must be `https://`; `http://` only for localhost. |

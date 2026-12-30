@@ -82,10 +82,13 @@ const ID_SB_INTERVAL: i32 = 1035;
 const ID_SB_UNIT: i32 = 1036;
 const ID_SB_LOOP: i32 = 1037;
 const ID_SB_LOOP_COUNT: i32 = 1038;
+#[allow(dead_code)]
 const ID_SB_CR: i32 = 1039;
+#[allow(dead_code)]
 const ID_SB_LF: i32 = 1040;
 const ID_SB_SELECTED: i32 = 1041;
 const ID_SB_STEP: i32 = 1042;
+const ID_SB_ENDING: i32 = 1045;
 const ID_CMD_EDIT: i32 = 1043;
 const ID_APPLOG_EXPORT: i32 = 1044;
 const CMD_BAR_DEFAULT_H: i32 = 116;
@@ -179,17 +182,21 @@ pub struct App {
     sb_unit: HWND,
     sb_loop: HWND,
     sb_loop_count: HWND,
-    sb_cr: HWND,
-    sb_lf: HWND,
+    sb_ending_label: HWND,
+    sb_ending: HWND,
+    sb_times: HWND,
     sb_selected: HWND,
     sb_step: HWND,
     sb_loop_on: bool,
-    sb_cr_on: bool,
-    sb_lf_on: bool,
+    sb_ending_kind: omnicrt_native::sendbar::Ending,
     sb_selected_on: bool,
     sb_unit_s: bool,
     send_job: Option<omnicrt_native::sendbar::SendJob>,
-    step_cursor: omnicrt_native::sendbar::StepCursor,
+    job_line_mode: bool,
+    job_snapshot: String,
+    job_base: u32,
+    job_selected: bool,
+    job_missing_ending: bool,
     theme_combo: HWND,
     group_combo: HWND,
     status: HWND,
@@ -633,17 +640,21 @@ pub fn run() {
         sb_unit: null_mut(),
         sb_loop: null_mut(),
         sb_loop_count: null_mut(),
-        sb_cr: null_mut(),
-        sb_lf: null_mut(),
+        sb_ending_label: null_mut(),
+        sb_ending: null_mut(),
+        sb_times: null_mut(),
         sb_selected: null_mut(),
         sb_step: null_mut(),
         sb_loop_on: false,
-        sb_cr_on: true,
-        sb_lf_on: false,
+        sb_ending_kind: omnicrt_native::sendbar::Ending::Cr,
         sb_selected_on: false,
-        sb_unit_s: false,
+        sb_unit_s: true,
         send_job: None,
-        step_cursor: omnicrt_native::sendbar::StepCursor::default(),
+        job_line_mode: false,
+        job_snapshot: String::new(),
+        job_base: 0,
+        job_selected: false,
+        job_missing_ending: false,
         theme_combo: null_mut(),
         group_combo: null_mut(),
         status: null_mut(),
@@ -842,7 +853,7 @@ unsafe extern "system" fn frame_proc_dispatch(
             1
         }
         WM_CTLCOLORSTATIC | WM_CTLCOLOREDIT | WM_CTLCOLORLISTBOX | WM_CTLCOLORBTN => {
-            (*ptr).color_control(wparam as HDC, msg)
+            (*ptr).color_control(wparam as HDC, lparam as HWND, msg)
         }
         WM_DRAWITEM => {
             let dis = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
@@ -1003,8 +1014,7 @@ unsafe extern "system" fn frame_proc_dispatch(
                     | ID_SB_UNIT
                     | ID_SB_LOOP
                     | ID_SB_LOOP_COUNT
-                    | ID_SB_CR
-                    | ID_SB_LF
+                    | ID_SB_ENDING
                     | ID_SB_SELECTED
                     | ID_SB_STEP
             ) || id == ID_CMD_SEND
@@ -1829,7 +1839,6 @@ impl App {
 
     fn on_command(&mut self, id: i32, code: u32) -> Deferred {
         if id == ID_CMD_EDIT && code == EN_CHANGE {
-            self.step_cursor.reset();
             return Deferred::None;
         }
         if id == ID_SEARCH && code == EN_CHANGE {
@@ -2029,25 +2038,31 @@ impl App {
             }
             ID_CMD_SEND => {
                 if self.send_job.is_some() {
-                    self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
+                    if !self.job_line_mode {
+                        self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
+                    }
                 } else {
-                    self.send_cmd_bar();
+                    self.start_send_job(omnicrt_native::sendbar::Mode::Batch);
                 }
                 Deferred::None
             }
             ID_CMD_CLEAR => {
                 set_text(self.cmd_edit, "");
-                self.step_cursor.reset();
                 Deferred::None
             }
             ID_SB_STEP => {
-                // Owner-drawn buttons report a fast second click as BN_DOUBLECLICKED.
-                if code == BN_CLICKED || code == 5 {
-                    self.send_next_line();
+                if code == BN_CLICKED {
+                    if self.send_job.is_some() {
+                        if self.job_line_mode {
+                            self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
+                        }
+                    } else {
+                        self.start_send_job(omnicrt_native::sendbar::Mode::Lines);
+                    }
                 }
                 Deferred::None
             }
-            ID_SB_LOOP | ID_SB_CR | ID_SB_LF | ID_SB_SELECTED => {
+            ID_SB_LOOP | ID_SB_SELECTED => {
                 if code == BN_CLICKED || code == 5 {
                     self.toggle_sendbar_check(id);
                 }
@@ -2057,6 +2072,14 @@ impl App {
                 if code == CBN_SELCHANGE {
                     let idx = combo_index(self.sb_unit);
                     self.sb_unit_s = idx == 1;
+                    self.save_sendbar_config();
+                }
+                Deferred::None
+            }
+            ID_SB_ENDING => {
+                if code == CBN_SELCHANGE {
+                    let idx = combo_index(self.sb_ending);
+                    self.sb_ending_kind = omnicrt_native::sendbar::Ending::from_index(idx);
                     self.save_sendbar_config();
                 }
                 Deferred::None
@@ -3835,6 +3858,9 @@ impl App {
             self.sb_interval,
             self.sb_unit,
             self.sb_loop_count,
+            self.sb_times,
+            self.sb_ending_label,
+            self.sb_ending,
         ] {
             if !h.is_null() {
                 SendMessageW(h, WM_SETFONT, font, 1);
@@ -3899,10 +3925,16 @@ impl App {
         }
     }
 
-    fn color_control(&self, hdc: HDC, msg: u32) -> LRESULT {
+    fn color_control(&self, hdc: HDC, ctrl: HWND, msg: u32) -> LRESULT {
         let theme = theme_by_id(self.active_theme());
         unsafe {
-            SetTextColor(hdc, theme.fg.to_colorref());
+            let disabled = !ctrl.is_null() && IsWindowEnabled(ctrl) == 0;
+            let fg = if disabled {
+                chrome::mix(theme.fg, theme.panel)
+            } else {
+                theme.fg
+            };
+            SetTextColor(hdc, fg.to_colorref());
             let bg = if msg == WM_CTLCOLOREDIT || msg == WM_CTLCOLORLISTBOX {
                 theme.bg
             } else {
@@ -4076,7 +4108,7 @@ impl App {
             let was_dark = previous.map(|p| p != "light");
             if was_dark.unwrap_or(false) != (dark != 0) {
                 dialogs::apply_control_theme(
-                    &[self.theme_combo, self.group_combo, self.sb_unit],
+                    &[self.theme_combo, self.group_combo, self.sb_unit, self.sb_ending],
                     &[self.cmd_edit, self.search, self.sb_interval, self.sb_loop_count],
                     dark != 0,
                 );
@@ -5490,32 +5522,31 @@ impl App {
 
     fn is_sendbar_edit(&self, hwnd: HWND) -> bool {
         !hwnd.is_null()
-            && (hwnd == self.sb_interval || hwnd == self.sb_loop_count || hwnd == self.sb_unit)
+            && (hwnd == self.sb_interval || hwnd == self.sb_loop_count || hwnd == self.sb_unit || hwnd == self.sb_ending)
     }
 
     fn is_sendbar_check(&self, id: i32) -> bool {
-        matches!(id, ID_SB_LOOP | ID_SB_CR | ID_SB_LF | ID_SB_SELECTED)
+        matches!(id, ID_SB_LOOP | ID_SB_SELECTED)
     }
 
     fn sendbar_checked(&self, id: i32) -> bool {
         match id {
             ID_SB_LOOP => self.sb_loop_on,
-            ID_SB_CR => self.sb_cr_on,
-            ID_SB_LF => self.sb_lf_on,
             ID_SB_SELECTED => self.sb_selected_on,
             _ => false,
         }
     }
 
-    fn sendbar_controls(&self) -> [HWND; 9] {
+    fn sendbar_controls(&self) -> [HWND; 10] {
         [
             self.sb_interval_label,
             self.sb_interval,
             self.sb_unit,
             self.sb_loop,
             self.sb_loop_count,
-            self.sb_cr,
-            self.sb_lf,
+            self.sb_times,
+            self.sb_ending_label,
+            self.sb_ending,
             self.sb_selected,
             self.sb_step,
         ]
@@ -5534,7 +5565,7 @@ impl App {
             | WS_BORDER
             | ES_AUTOHSCROLL as u32;
         let btn = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW as u32;
-        self.sb_interval_label = mk(w!("STATIC"), pick("行间隔", "Interval"), stat, 0);
+        self.sb_interval_label = mk(w!("STATIC"), pick("间隔", "Interval"), stat, 0);
         self.sb_interval = mk(w!("EDIT"), "0", edit, ID_SB_INTERVAL);
         self.sb_unit = mk(
             w!("COMBOBOX"),
@@ -5545,17 +5576,22 @@ impl App {
         self.sb_loop = mk(w!("BUTTON"), pick("循环", "Loop"), btn, ID_SB_LOOP);
         chrome::subclass_button(self.sb_loop);
         self.sb_loop_count = mk(w!("EDIT"), "", edit, ID_SB_LOOP_COUNT);
-        self.sb_cr = mk(w!("BUTTON"), pick("回车", "CR"), btn, ID_SB_CR);
-        chrome::subclass_button(self.sb_cr);
-        self.sb_lf = mk(w!("BUTTON"), pick("换行", "LF"), btn, ID_SB_LF);
-        chrome::subclass_button(self.sb_lf);
+        self.sb_times = mk(w!("STATIC"), pick("次", "times"), stat, 0);
+        self.sb_ending_label = mk(w!("STATIC"), pick("行尾", "Ending"), stat, 0);
+        self.sb_ending = mk(
+            w!("COMBOBOX"),
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            ID_SB_ENDING,
+        );
+        chrome::subclass_combo(self.sb_ending);
         self.sb_selected = mk(w!("BUTTON"), pick("发送所选", "Send selected"), btn, ID_SB_SELECTED);
         chrome::subclass_button(self.sb_selected);
         self.sb_step = mk(w!("BUTTON"), pick("逐行发送", "Send line by line"), btn, ID_SB_STEP);
         chrome::subclass_button(self.sb_step);
         chrome::subclass_combo(self.sb_unit);
         self.fill_sendbar_units();
-        set_cue(self.sb_loop_count, pick("次数", "Count"));
+        set_cue(self.sb_loop_count, pick("不限", "∞"));
         self.load_sendbar_config();
     }
 
@@ -5571,57 +5607,100 @@ impl App {
         }
     }
 
+    fn fill_sendbar_endings(&self) {
+        use omnicrt_native::i18n::pick;
+        unsafe {
+            SendMessageW(self.sb_ending, CB_RESETCONTENT, 0, 0);
+        }
+        combo_add(self.sb_ending, "CR");
+        combo_add(self.sb_ending, "LF");
+        combo_add(self.sb_ending, "CRLF");
+        combo_add(self.sb_ending, pick("不加", "None"));
+        unsafe {
+            SendMessageW(self.sb_ending, CB_SETCURSEL, self.sb_ending_kind.index(), 0);
+        }
+    }
+
     fn load_sendbar_config(&mut self) {
-        let Some(obj) = self.config.extra.get("sendBar").and_then(|v| v.as_object()) else {
+        use omnicrt_native::sendbar::{migrate_ending, migrate_unit, Ending, Unit};
+        let Some(obj) = self.config.extra.get("sendBar").and_then(|v| v.as_object()).cloned() else {
             set_text(self.sb_interval, "0");
+            self.sb_unit_s = true;
+            self.sb_ending_kind = Ending::Cr;
+            self.fill_sendbar_units();
+            self.fill_sendbar_endings();
+            self.sync_loop_count_enabled();
             return;
         };
-        if let Some(v) = obj.get("interval") {
-            let text = match v {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                _ => "0".into(),
-            };
-            set_text(self.sb_interval, &text);
+        let text_of = |v: &serde_json::Value| match v {
+            serde_json::Value::String(s) => s.clone(),
+            serde_json::Value::Number(n) => n.to_string(),
+            _ => String::new(),
+        };
+        let interval_text = obj.get("interval").map(text_of).unwrap_or_else(|| "0".into());
+        set_text(
+            self.sb_interval,
+            if interval_text.is_empty() { "0" } else { &interval_text },
+        );
+        let unit_text = obj
+            .get("unit")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let migrated = !obj.contains_key("ending");
+        if migrated {
+            self.sb_unit_s = migrate_unit(&unit_text, &interval_text) == Unit::S;
+            let cr = obj.get("cr").and_then(|v| v.as_bool());
+            let lf = obj.get("lf").and_then(|v| v.as_bool());
+            self.sb_ending_kind = migrate_ending(cr, lf);
         } else {
-            set_text(self.sb_interval, "0");
-        }
-        if let Some(u) = obj.get("unit").and_then(|v| v.as_str()) {
-            self.sb_unit_s = omnicrt_native::sendbar::Unit::from_config(u)
-                == omnicrt_native::sendbar::Unit::S;
-        }
-        if let Some(v) = obj.get("cr").and_then(|v| v.as_bool()) {
-            self.sb_cr_on = v;
-        }
-        if let Some(v) = obj.get("lf").and_then(|v| v.as_bool()) {
-            self.sb_lf_on = v;
+            self.sb_unit_s = if unit_text.is_empty() {
+                true
+            } else {
+                Unit::from_config(&unit_text) == Unit::S
+            };
+            self.sb_ending_kind = obj
+                .get("ending")
+                .and_then(|v| v.as_str())
+                .map(Ending::from_config)
+                .unwrap_or(Ending::Cr);
         }
         if let Some(v) = obj.get("loopCount") {
-            let text = match v {
-                serde_json::Value::String(s) => s.clone(),
-                serde_json::Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            };
-            set_text(self.sb_loop_count, &text);
+            set_text(self.sb_loop_count, &text_of(v));
         }
         self.sb_loop_on = false;
         self.sb_selected_on = false;
         self.fill_sendbar_units();
+        self.fill_sendbar_endings();
+        self.sync_loop_count_enabled();
+        if migrated {
+            self.save_sendbar_config();
+        }
     }
 
     fn save_sendbar_config(&mut self) {
-        let mut obj = serde_json::Map::new();
-        obj.insert("interval".into(), serde_json::Value::String(get_text(self.sb_interval)));
+        let mut obj = match self.config.extra.get("sendBar").and_then(|v| v.as_object()) {
+            Some(old) => old.clone(),
+            None => serde_json::Map::new(),
+        };
+        obj.insert(
+            "interval".into(),
+            serde_json::Value::String(get_text(self.sb_interval)),
+        );
         obj.insert(
             "unit".into(),
             serde_json::Value::String(if self.sb_unit_s { "s" } else { "ms" }.into()),
         );
-        obj.insert("cr".into(), serde_json::Value::Bool(self.sb_cr_on));
-        obj.insert("lf".into(), serde_json::Value::Bool(self.sb_lf_on));
+        obj.insert(
+            "ending".into(),
+            serde_json::Value::String(self.sb_ending_kind.as_config().into()),
+        );
         obj.insert(
             "loopCount".into(),
             serde_json::Value::String(get_text(self.sb_loop_count)),
         );
+        obj.remove("cr");
+        obj.remove("lf");
         let value = serde_json::Value::Object(obj);
         if self.config.extra.get("sendBar") == Some(&value) {
             return;
@@ -5630,40 +5709,44 @@ impl App {
         let _ = self.config.save(&self.config_path);
     }
 
+    fn sync_loop_count_enabled(&self) {
+        let on = self.sb_loop_on && self.send_job.is_none();
+        unsafe {
+            EnableWindow(self.sb_loop_count, if on { 1 } else { 0 });
+            EnableWindow(self.sb_times, if on { 1 } else { 0 });
+        }
+        invalidate(self.sb_loop_count);
+        invalidate(self.sb_times);
+    }
+
     fn toggle_sendbar_check(&mut self, id: i32) {
+        if self.send_job.is_some() {
+            return;
+        }
         match id {
             ID_SB_LOOP => self.sb_loop_on = !self.sb_loop_on,
-            ID_SB_CR => self.sb_cr_on = !self.sb_cr_on,
-            ID_SB_LF => self.sb_lf_on = !self.sb_lf_on,
             ID_SB_SELECTED => self.sb_selected_on = !self.sb_selected_on,
             _ => {}
         }
-        if id == ID_SB_SELECTED {
-            self.step_cursor.reset();
-        }
-        if matches!(id, ID_SB_CR | ID_SB_LF) {
-            self.save_sendbar_config();
-        }
         let hwnd = match id {
             ID_SB_LOOP => self.sb_loop,
-            ID_SB_CR => self.sb_cr,
-            ID_SB_LF => self.sb_lf,
             ID_SB_SELECTED => self.sb_selected,
             _ => null_mut(),
         };
         invalidate(hwnd);
+        self.sync_loop_count_enabled();
     }
 
     fn relang_sendbar(&mut self) {
         use omnicrt_native::i18n::pick;
-        set_text(self.sb_interval_label, pick("行间隔", "Interval"));
+        set_text(self.sb_interval_label, pick("间隔", "Interval"));
         set_text(self.sb_loop, pick("循环", "Loop"));
-        set_cue(self.sb_loop_count, pick("次数", "Count"));
-        set_text(self.sb_cr, pick("回车", "CR"));
-        set_text(self.sb_lf, pick("换行", "LF"));
+        set_cue(self.sb_loop_count, pick("不限", "∞"));
+        set_text(self.sb_times, pick("次", "times"));
+        set_text(self.sb_ending_label, pick("行尾", "Ending"));
         set_text(self.sb_selected, pick("发送所选", "Send selected"));
-        set_text(self.sb_step, pick("逐行发送", "Send line by line"));
         self.fill_sendbar_units();
+        self.fill_sendbar_endings();
         self.refresh_send_button();
         for h in self.sendbar_controls() {
             invalidate(h);
@@ -5672,17 +5755,41 @@ impl App {
 
     fn refresh_send_button(&mut self) {
         use omnicrt_native::i18n::{pick, tr, Text};
-        let label = if self.send_job.is_some() {
-            pick("停止", "Stop")
+        let running = self.send_job.is_some();
+        let stop = pick("停止", "Stop");
+        let send_label = if running && !self.job_line_mode {
+            stop
         } else {
             tr(Text::CmdSend)
         };
-        set_text(self.cmd_send, label);
-        invalidate(self.cmd_send);
+        let step_label = if running && self.job_line_mode {
+            stop
+        } else {
+            pick("逐行发送", "Send line by line")
+        };
+        set_text(self.cmd_send, send_label);
+        set_text(self.sb_step, step_label);
         unsafe {
-            EnableWindow(self.sb_step, if self.send_job.is_some() { 0 } else { 1 });
+            EnableWindow(self.cmd_send, if running && self.job_line_mode { 0 } else { 1 });
+            EnableWindow(self.sb_step, if running && !self.job_line_mode { 0 } else { 1 });
+            let lock = if running { 0 } else { 1 };
+            for h in [
+                self.cmd_clear,
+                self.sb_interval,
+                self.sb_unit,
+                self.sb_loop,
+                self.sb_ending,
+                self.sb_selected,
+            ] {
+                EnableWindow(h, lock);
+            }
         }
-        invalidate(self.sb_step);
+        self.sync_loop_count_enabled();
+        for h in self.sendbar_controls() {
+            invalidate(h);
+        }
+        invalidate(self.cmd_send);
+        invalidate(self.cmd_clear);
     }
 
     fn sendbar_action_width(&self) -> i32 {
@@ -5697,7 +5804,7 @@ impl App {
         (w + d(18)).max(d(68))
     }
 
-    fn sendbar_item_widths(&self) -> [i32; 9] {
+    fn sendbar_item_widths(&self) -> [i32; 10] {
         let d = |v: i32| dp(self.dpi, v);
         let label = self.measure_ui(&get_text(self.sb_interval_label)) + d(6);
         let interval = d(52);
@@ -5706,15 +5813,31 @@ impl App {
             .max(self.measure_ui(omnicrt_native::i18n::pick("秒", "s")))
             + d(28);
         let check = |h: HWND| self.measure_ui(&get_text(h)) + d(26);
-        let step = self.measure_ui(&get_text(self.sb_step)) + d(18);
+        let step = self
+            .measure_ui(&get_text(self.sb_step))
+            .max(self.measure_ui(omnicrt_native::i18n::pick("停止", "Stop")))
+            .max(self.measure_ui(omnicrt_native::i18n::pick("逐行发送", "Send line by line")))
+            + d(18);
+        let ending = [
+            "CR",
+            "LF",
+            "CRLF",
+            omnicrt_native::i18n::pick("不加", "None"),
+        ]
+        .iter()
+        .map(|t| self.measure_ui(t))
+        .max()
+        .unwrap_or(0)
+            + d(32);
         [
             label,
             interval,
             unit,
             check(self.sb_loop),
-            (self.measure_ui(omnicrt_native::i18n::pick("次数", "Count")) + d(16)).max(d(44)),
-            check(self.sb_cr),
-            check(self.sb_lf),
+            (self.measure_ui(omnicrt_native::i18n::pick("不限", "∞")) + d(16)).max(d(44)),
+            self.measure_ui(&get_text(self.sb_times)) + d(12),
+            self.measure_ui(&get_text(self.sb_ending_label)) + d(6),
+            ending,
             check(self.sb_selected),
             step.max(d(72)),
         ]
@@ -5748,8 +5871,8 @@ impl App {
         let mut x = right + d(4);
         let mut row = 0;
         let limit = right + right_w - d(4);
-        // Split point for two rows: after the loop count box.
-        let split_after = 4;
+        // Split point for two rows: after the times label.
+        let split_after = 5;
         for (i, h) in handles.iter().enumerate() {
             if rows > 1 && i == split_after + 1 {
                 row = 1;
@@ -5760,7 +5883,7 @@ impl App {
                 w = (limit - x).max(d(12));
             }
             let yy = y + row * (row_h + d(3));
-            let hh = if i == 2 { d(180) } else { row_h };
+            let hh = if i == 2 || i == 7 { d(180) } else { row_h };
             unsafe { MoveWindow(*h, x, yy, w, hh, 1) };
             x += w + gap;
         }
@@ -5858,60 +5981,84 @@ impl App {
         true
     }
 
-    fn send_cmd_bar(&mut self) {
-        let Some((raw, _)) = self.sendbar_source(true) else {
+    fn start_send_job(&mut self, mode: omnicrt_native::sendbar::Mode) {
+        use omnicrt_native::i18n::pick;
+        use omnicrt_native::sendbar::{self, Mode};
+        let Some((raw, base)) = self.sendbar_source(true) else {
             return;
         };
         let Some(tab_id) = self.active().map(|t| t.id) else {
-            self.set_status(omnicrt_native::i18n::pick(
+            self.set_status(pick(
                 "请先连接会话再发送命令",
                 "Connect a session before sending commands",
             ));
             return;
         };
         if !self.tab_connected(tab_id) {
-            self.set_status(omnicrt_native::i18n::pick(
+            self.set_status(pick(
                 "请先连接会话再发送命令",
                 "Connect a session before sending commands",
             ));
             return;
         }
         let unit = if self.sb_unit_s {
-            omnicrt_native::sendbar::Unit::S
+            sendbar::Unit::S
         } else {
-            omnicrt_native::sendbar::Unit::Ms
+            sendbar::Unit::Ms
         };
-        let interval = omnicrt_native::sendbar::parse_interval_ms(&get_text(self.sb_interval), unit);
+        let Some(interval) = sendbar::parse_interval_ms(&get_text(self.sb_interval), unit) else {
+            self.set_status(pick(
+                "间隔不是有效数字，未发送",
+                "Interval is not a valid number; nothing sent",
+            ));
+            return;
+        };
         let looping = self.sb_loop_on;
         let loop_count = if looping {
-            omnicrt_native::sendbar::parse_loop_count(&get_text(self.sb_loop_count))
+            let Some(n) = sendbar::parse_loop_count(&get_text(self.sb_loop_count)) else {
+                self.set_status(pick(
+                    "循环次数不是有效数字，未发送",
+                    "Loop count is not a valid number; nothing sent",
+                ));
+                return;
+            };
+            n
         } else {
-            0
+            1
         };
         self.save_sendbar_config();
-        let lines = omnicrt_native::sendbar::split_lines(&raw);
+        let lines = sendbar::split_lines(&raw);
         if lines.is_empty() {
-            self.set_status(omnicrt_native::i18n::pick("命令框为空", "Command box is empty"));
+            self.set_status(pick("命令框为空", "Command box is empty"));
             return;
         }
-        let job = omnicrt_native::sendbar::SendJob::new(
+        let ending = self.sb_ending_kind;
+        let missing = lines.iter().any(|l| sendbar::line_missing_ending(l, ending));
+        let job = sendbar::SendJob::new(
             tab_id,
             lines,
-            self.sb_cr_on,
-            self.sb_lf_on,
+            ending,
             interval,
             looping,
             loop_count,
+            mode,
         );
+        let mode_name = if mode == Mode::Lines { "lines" } else { "batch" };
         omnicrt_native::applog::usage(&format!(
-            "command bar send loop={} interval_ms={} cr={} lf={} selected={} lines={}",
+            "command bar send mode={} loop={} count={} interval_ms={} ending={} selected={} lines={}",
+            mode_name,
             looping,
+            loop_count,
             interval,
-            self.sb_cr_on,
-            self.sb_lf_on,
+            ending.as_config(),
             self.sb_selected_on,
             job.lines.len()
         ));
+        self.job_line_mode = mode == Mode::Lines;
+        self.job_snapshot = get_text(self.cmd_edit);
+        self.job_base = base;
+        self.job_selected = self.sb_selected_on;
+        self.job_missing_ending = missing;
         self.send_job = Some(job);
         self.refresh_send_button();
         self.advance_send_job();
@@ -5922,7 +6069,81 @@ impl App {
         self.advance_send_job();
     }
 
+    fn send_progress_text(&self) -> String {
+        let Some(job) = self.send_job.as_ref() else {
+            return String::new();
+        };
+        let (round, line, total) = job.progress();
+        let rounds = if job.looping && job.loop_count == 0 {
+            format!("{round}")
+        } else if job.looping {
+            format!("{round}/{}", job.loop_count)
+        } else {
+            "1/1".into()
+        };
+        let zh = omnicrt_native::i18n::is_zh();
+        if job.mode == omnicrt_native::sendbar::Mode::Batch {
+            if zh {
+                format!("发送中：第 {rounds} 轮")
+            } else {
+                format!("Sending: round {rounds}")
+            }
+        } else if zh {
+            format!("发送中：第 {rounds} 轮，第 {line}/{total} 行")
+        } else {
+            format!("Sending: round {rounds}, line {line}/{total}")
+        }
+    }
+
+    fn highlight_send_line(&self) {
+        if !self.job_line_mode || self.job_selected {
+            return;
+        }
+        if get_text(self.cmd_edit) != self.job_snapshot {
+            return;
+        }
+        let Some(job) = self.send_job.as_ref() else {
+            return;
+        };
+        let ranges = omnicrt_native::sendbar::line_ranges_utf16(
+            &self.sendbar_highlight_source(),
+        );
+        let idx = job.showing_line.min(ranges.len().saturating_sub(1));
+        let Some(&(a, b)) = ranges.get(idx) else {
+            return;
+        };
+        let sel_s = self.job_base + a;
+        let sel_e = self.job_base + b;
+        unsafe {
+            SendMessageW(self.cmd_edit, EM_SETSEL, sel_s as usize, sel_e as isize);
+            SendMessageW(self.cmd_edit, 0x00B7, 0, 0);
+        }
+    }
+
+    fn sendbar_highlight_source(&self) -> String {
+        if self.job_base == 0 && !self.job_selected {
+            return self.job_snapshot.clone();
+        }
+        let buf: Vec<u16> = self.job_snapshot.encode_utf16().collect();
+        // job_base is a UTF-16 offset into the edit text at start.
+        let start = (self.job_base as usize).min(buf.len());
+        String::from_utf16_lossy(&buf[start..])
+    }
+
+    fn clear_send_highlight(&self) {
+        if self.job_selected || !self.job_line_mode {
+            return;
+        }
+        if get_text(self.cmd_edit) != self.job_snapshot {
+            return;
+        }
+        unsafe {
+            SendMessageW(self.cmd_edit, EM_SETSEL, 0, 0);
+        }
+    }
+
     fn advance_send_job(&mut self) {
+        use omnicrt_native::sendbar::Step;
         let Some(tab_id) = self.send_job.as_ref().map(|j| j.tab_id) else {
             return;
         };
@@ -5933,65 +6154,69 @@ impl App {
             ));
             return;
         }
-        let step = self.send_job.as_mut().map(|j| j.next());
-        match step {
-            Some(omnicrt_native::sendbar::Step::Send { bytes, wait_ms }) => {
-                if !self.send_input_to(tab_id, bytes) {
-                    self.stop_send_job(omnicrt_native::i18n::pick(
-                        "目标会话已断开，发送已停止",
-                        "Target session disconnected; sending stopped",
-                    ));
+        loop {
+            let step = self.send_job.as_mut().map(|j| j.next());
+            match step {
+                Some(Step::Send(bytes)) => {
+                    if !self.send_input_to(tab_id, bytes) {
+                        self.stop_send_job(omnicrt_native::i18n::pick(
+                            "目标会话已断开，发送已停止",
+                            "Target session disconnected; sending stopped",
+                        ));
+                        return;
+                    }
+                    self.highlight_send_line();
+                }
+                Some(Step::Wait(ms)) => {
+                    let mut msg = self.send_progress_text();
+                    if self.job_missing_ending {
+                        msg.push_str(omnicrt_native::i18n::pick(
+                            "（未追加回车）",
+                            " (no Enter appended)",
+                        ));
+                    }
+                    self.set_status(&msg);
+                    self.highlight_send_line();
+                    unsafe {
+                        SetTimer(self.hwnd, TIMER_SEND, ms.clamp(10, 3_600_000) as u32, None);
+                    }
                     return;
                 }
-                let (round, line, total) = self
-                    .send_job
-                    .as_ref()
-                    .map(|j| j.progress())
-                    .unwrap_or((1, 1, 1));
-                match wait_ms {
-                    Some(ms) => {
-                        let msg = if omnicrt_native::i18n::is_zh() {
-                            format!("发送中：第 {round} 轮，第 {line}/{total} 行")
-                        } else {
-                            format!("Sending: round {round}, line {line}/{total}")
-                        };
-                        self.set_status(&msg);
-                        unsafe {
-                            SetTimer(self.hwnd, TIMER_SEND, ms.clamp(10, 3_600_000) as u32, None);
-                        }
+                Some(Step::Done) | None => {
+                    let rounds = self
+                        .send_job
+                        .as_ref()
+                        .map(|j| j.finished_rounds.max(1))
+                        .unwrap_or(1);
+                    let unused_gap = self.send_job.as_ref().is_some_and(|j| {
+                        !j.looping && j.interval_ms > 0 && j.lines.len() > 1 && j.mode == omnicrt_native::sendbar::Mode::Batch
+                    });
+                    self.send_job = None;
+                    unsafe { KillTimer(self.hwnd, TIMER_SEND) };
+                    self.clear_send_highlight();
+                    self.refresh_send_button();
+                    let mut msg = if omnicrt_native::i18n::is_zh() {
+                        format!("发送完成：共 {rounds} 轮")
+                    } else {
+                        format!("Send finished: {rounds} round(s)")
+                    };
+                    if self.job_missing_ending {
+                        msg.push_str(omnicrt_native::i18n::pick(
+                            "（未追加回车）",
+                            " (no Enter appended)",
+                        ));
                     }
-                    None => {
-                        self.send_job = None;
-                        unsafe { KillTimer(self.hwnd, TIMER_SEND) };
-                        self.refresh_send_button();
-                        let msg = if omnicrt_native::i18n::is_zh() {
-                            format!("发送完成：第 {round} 轮，第 {line}/{total} 行")
-                        } else {
-                            format!("Send finished: round {round}, line {line}/{total}")
-                        };
-                        // Keep the old silent success for a plain one-shot send.
-                        if round > 1 || total > 1 {
-                            self.set_status(&msg);
-                        }
+                    if unused_gap {
+                        msg.push_str(omnicrt_native::i18n::pick(
+                            "，已整段发送；要按间隔逐行发请点「逐行发送」",
+                            "; sent as one batch, use Send line by line to apply the interval",
+                        ));
                     }
+                    self.set_status(&msg);
+                    return;
                 }
             }
-            _ => {
-                self.send_job = None;
-                self.refresh_send_button();
-            }
         }
-    }
-
-    fn stop_send_job(&mut self, reason: &str) {
-        if self.send_job.is_none() {
-            return;
-        }
-        self.send_job = None;
-        unsafe { KillTimer(self.hwnd, TIMER_SEND) };
-        self.refresh_send_button();
-        omnicrt_native::applog::usage("command bar send stopped");
-        self.set_status(reason);
     }
 
     fn check_send_job_target(&mut self) {
@@ -6005,97 +6230,16 @@ impl App {
         }
     }
 
-    fn send_next_line(&mut self) {
-        if self.send_job.is_some() {
+    fn stop_send_job(&mut self, reason: &str) {
+        if self.send_job.is_none() {
             return;
         }
-        let full = get_text(self.cmd_edit);
-        let (sel_a, sel_b) = self.cmd_selection();
-        self.step_cursor.sync_content(&full);
-        // Keep walking the range the user picked; our own highlight replaces it.
-        let kept = if self.sb_selected_on && self.step_cursor.last_caret == Some(sel_b) {
-            self.step_cursor.range
-        } else {
-            None
-        };
-        let (raw, base) = match kept {
-            Some((a, b)) => {
-                let buf = self.cmd_edit_utf16();
-                (String::from_utf16_lossy(&omnicrt_native::sendbar::slice_utf16(&buf, a, b)), a)
-            }
-            None => {
-                let Some(src) = self.sendbar_source(true) else {
-                    return;
-                };
-                if self.sb_selected_on {
-                    self.step_cursor.reset();
-                    self.step_cursor.range = Some((sel_a.min(sel_b), sel_a.max(sel_b)));
-                }
-                src
-            }
-        };
-        let Some(tab_id) = self.active().map(|t| t.id) else {
-            self.set_status(omnicrt_native::i18n::pick(
-                "请先连接会话再发送命令",
-                "Connect a session before sending commands",
-            ));
-            return;
-        };
-        if !self.tab_connected(tab_id) {
-            self.set_status(omnicrt_native::i18n::pick(
-                "请先连接会话再发送命令",
-                "Connect a session before sending commands",
-            ));
-            return;
-        }
-        omnicrt_native::applog::usage(&format!(
-            "command bar step cr={} lf={} selected={}",
-            self.sb_cr_on, self.sb_lf_on, self.sb_selected_on
-        ));
-        let lines = omnicrt_native::sendbar::split_lines(&raw);
-        let ranges = omnicrt_native::sendbar::line_ranges_utf16(&raw);
-        if lines.is_empty() || ranges.is_empty() {
-            return;
-        }
-        let caret = sel_b;
-        let mut caret_line = omnicrt_native::sendbar::line_of_offset(&ranges, sel_a.saturating_sub(base));
-        // Typing or pasting leaves the caret at the end; start from the top then.
-        let at_end = sel_a as usize >= full.encode_utf16().count();
-        if self.sb_selected_on || (self.step_cursor.next.is_none() && at_end) {
-            caret_line = 0;
-        }
-        let idx = self.step_cursor.pick(caret, caret_line, lines.len());
-        let bytes = omnicrt_native::sendbar::line_bytes(&lines[idx], self.sb_cr_on, self.sb_lf_on);
-        if !self.send_input_to(tab_id, bytes) {
-            self.set_status(omnicrt_native::i18n::pick(
-                "请先连接会话再发送命令",
-                "Connect a session before sending commands",
-            ));
-            return;
-        }
-        let (s, e) = ranges[idx.min(ranges.len() - 1)];
-        let sel_s = base + s;
-        let sel_e = base + e;
-        unsafe {
-            SendMessageW(self.cmd_edit, EM_SETSEL, sel_s as usize, sel_e as isize);
-            SendMessageW(self.cmd_edit, 0x00B7, 0, 0); // EM_SCROLLCARET
-        }
-        let (_, caret_after) = self.cmd_selection();
-        let (next, wrapped) = self.step_cursor.advance(idx, lines.len(), caret_after);
-        let n = idx + 1;
-        let total = lines.len();
-        let msg = if wrapped {
-            if omnicrt_native::i18n::is_zh() {
-                format!("已发送第 {n}/{total} 行，已回到第 1 行")
-            } else {
-                format!("Sent line {n}/{total}; wrapped back to line 1")
-            }
-        } else if omnicrt_native::i18n::is_zh() {
-            format!("已发送第 {n}/{total} 行，下一行 {}", next + 1)
-        } else {
-            format!("Sent line {n}/{total}; next is line {}", next + 1)
-        };
-        self.set_status(&msg);
+        self.send_job = None;
+        unsafe { KillTimer(self.hwnd, TIMER_SEND) };
+        self.clear_send_highlight();
+        self.refresh_send_button();
+        omnicrt_native::applog::usage("command bar send stopped");
+        self.set_status(reason);
     }
 
 }

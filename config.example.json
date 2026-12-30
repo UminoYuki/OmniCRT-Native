@@ -20,9 +20,8 @@
   "aiRedactWords": [],
   "sendBar": {
     "interval": "0",
-    "unit": "ms",
-    "cr": true,
-    "lf": false,
+    "unit": "s",
+    "ending": "cr",
     "loopCount": ""
   }
 }

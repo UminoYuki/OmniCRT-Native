@@ -812,8 +812,12 @@ pub unsafe fn paint_sendbar_check(app: &App, dis: &DRAWITEMSTRUCT, checked: bool
         bottom: top + box_sz,
     };
     let colors = omnicrt_native::theme::dialog_colors(theme);
+    let disabled = IsWindowEnabled(dis.hwndItem) == 0;
     let fill = if checked { colors.accent } else { colors.field };
-    let border = if dis.itemState & ODS_FOCUS != 0 || button_hovered(dis.hwndItem) {
+    let fill = if disabled { mix(fill, theme.panel) } else { fill };
+    let border = if disabled {
+        mix(theme.fg, theme.panel)
+    } else if dis.itemState & ODS_FOCUS != 0 || button_hovered(dis.hwndItem) {
         colors.accent
     } else {
         colors.border
@@ -833,7 +837,12 @@ pub unsafe fn paint_sendbar_check(app: &App, dis: &DRAWITEMSTRUCT, checked: bool
     let mut buf = [0u16; 64];
     let n = GetWindowTextW(dis.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
     SetBkMode(dis.hDC, TRANSPARENT as i32);
-    SetTextColor(dis.hDC, theme.fg.to_colorref());
+    let text_color = if disabled {
+        mix(theme.fg, theme.panel)
+    } else {
+        theme.fg
+    };
+    SetTextColor(dis.hDC, text_color.to_colorref());
     SelectObject(dis.hDC, app.ui_font as HGDIOBJ);
     let mut text_rc = dis.rcItem;
     text_rc.left = box_rc.right + dp(dpi, 4);
@@ -1061,7 +1070,7 @@ unsafe extern "system" fn combo_proc(
         }
         WM_CTLCOLORLISTBOX if dark_combo_theme(hwnd).is_some() => {
             if let Some(app) = with_app(GetParent(hwnd)) {
-                return app.color_control(wparam as HDC, msg);
+                return app.color_control(wparam as HDC, lparam as HWND, msg);
             }
         }
         _ => {}
