@@ -13,6 +13,7 @@ pub mod config;
 pub mod creds;
 pub mod data;
 pub mod encoding;
+pub mod i18n;
 pub mod keymap;
 pub mod logger;
 pub mod maclookup;

@@ -200,25 +200,24 @@ pub(super) use omnicrt_native::maclookup::{resolve_on_link, MacLookup};
 
 /// Build a Yes/No confirmation prompt that never discloses passwords in clear text.
 pub(super) fn format_update_prompt(old: &Record, new: &Record) -> String {
+    let zh = omnicrt_native::i18n::is_zh();
     let mut parts = Vec::new();
     if old.username != new.username {
-        parts.push("用户名");
+        parts.push(if zh { "用户名" } else { "username" });
     }
     if old.password != new.password {
-        parts.push("一级登录密码");
+        parts.push(if zh { "一级登录密码" } else { "login password" });
     }
     if old.enable_password != new.enable_password {
-        parts.push("二级密码 (enable)");
+        parts.push(if zh { "二级密码 (enable)" } else { "enable password" });
     }
-    let what = if parts.is_empty() {
-        "凭据".to_string()
+    if zh {
+        let what = if parts.is_empty() { "凭据".to_string() } else { parts.join("、") };
+        format!("设备 {}（端口 {}）的{}已变化，是否更新已保存的记录？", new.mac, new.port, what)
     } else {
-        parts.join("、")
-    };
-    format!(
-        "设备 {}（端口 {}）的{}已变化，是否更新已保存的记录？",
-        new.mac, new.port, what
-    )
+        let what = if parts.is_empty() { "credentials".to_string() } else { parts.join(", ") };
+        format!("The {} for device {} (port {}) changed. Update the saved record?", what, new.mac, new.port)
+    }
 }
 
 pub(super) fn format_unix_time(ts: i64) -> String {
@@ -231,10 +230,12 @@ pub(super) fn format_unix_time(ts: i64) -> String {
 
 /// Format a list row without ever including plaintext passwords.
 pub(super) fn format_record_row(r: &Record) -> String {
-    let en = if r.enable_password.is_some() {
-        "二级:有"
-    } else {
-        "二级:无"
+    let zh = omnicrt_native::i18n::is_zh();
+    let en = match (r.enable_password.is_some(), zh) {
+        (true, true) => "二级:有",
+        (false, true) => "二级:无",
+        (true, false) => "Enable:Yes",
+        (false, false) => "Enable:No",
     };
     let note = r
         .note
@@ -243,8 +244,13 @@ pub(super) fn format_record_row(r: &Record) -> String {
         .filter(|s| !s.is_empty())
         .unwrap_or("");
     let ts = format_unix_time(r.updated);
-    let on_off = |on: bool| if on { "开" } else { "关" };
-    let auto = format!("自动:{} / 提权:{}", on_off(r.auto_login), on_off(r.auto_enable));
+    let auto = if zh {
+        let on_off = |on: bool| if on { "开" } else { "关" };
+        format!("自动:{} / 提权:{}", on_off(r.auto_login), on_off(r.auto_enable))
+    } else {
+        let on_off = |on: bool| if on { "On" } else { "Off" };
+        format!("Auto:{} / En:{}", on_off(r.auto_login), on_off(r.auto_enable))
+    };
     if note.is_empty() {
         format!(
             "{}  |  :{}  |  {}  |  {}  |  {}  |  {}",
@@ -268,45 +274,80 @@ pub(super) struct TabVaultStatus {
 impl TabVault {
     /// Multi-line status for the password manager.
     pub fn describe(&self, enabled: bool, connected: bool, protocol: &str) -> TabVaultStatus {
+        let zh = omnicrt_native::i18n::is_zh();
         let mut lines = Vec::new();
-        lines.push(format!(
-            "自动保存并填充：{}",
-            if enabled {
-                "已开启（按各记录的自动登录、自动提权设置执行）"
+        if zh {
+            lines.push(format!(
+                "自动保存并填充：{}",
+                if enabled { "已开启（按各记录的自动登录、自动提权设置执行）" } else { "已关闭" }
+            ));
+            if !connected {
+                lines.push("当前标签未连接".to_string());
+                return TabVaultStatus { text: lines.join("\r\n"), device: None };
+            }
+            if !protocol.eq_ignore_ascii_case("telnet") {
+                lines.push(format!("当前标签是 {protocol} 连接，只有 Telnet 23/26 会按 MAC 记录密码"));
+                return TabVaultStatus { text: lines.join("\r\n"), device: None };
+            }
+            if let Some(skip) = &self.skip {
+                if let Some(l) = &self.lookup {
+                    lines.push(format!("当前连接：{} → {}（端口 {}）", l.local, l.peer, self.port));
+                } else if self.port != 0 {
+                    lines.push(format!("当前连接：Telnet 端口 {}", self.port));
+                }
+                lines.push(skip.clone());
+                return TabVaultStatus { text: lines.join("\r\n"), device: None };
+            }
+            match &self.lookup {
+                Some(l) => lines.push(format!("当前连接：{}", l.describe_ui())),
+                None if self.lookup_pending => {
+                    lines.push(format!("当前连接：Telnet 端口 {}，正在识别设备 MAC…", self.port))
+                }
+                None => lines.push("当前连接：尚未取得连接地址".to_string()),
+            }
+            if self.lookup_pending {
+                lines.push("记录状态：等待 MAC 识别结果".to_string());
+            } else if self.mac.is_none() && self.lookup.as_ref().is_some_and(|l| l.mac.is_none()) {
+                lines.push("记录状态：没有识别到设备 MAC，本次连接不记录".to_string());
             } else {
-                "已关闭"
+                lines.push(format!("记录状态：{}", self.session.status_text()));
             }
-        ));
-        if !connected {
-            lines.push("当前标签未连接".to_string());
-            return TabVaultStatus { text: lines.join("\r\n"), device: None };
-        }
-        if !protocol.eq_ignore_ascii_case("telnet") {
-            lines.push(format!("当前标签是 {protocol} 连接，只有 Telnet 23/26 会按 MAC 记录密码"));
-            return TabVaultStatus { text: lines.join("\r\n"), device: None };
-        }
-        if let Some(skip) = &self.skip {
-            if let Some(l) = &self.lookup {
-                lines.push(format!("当前连接：{} → {}（端口 {}）", l.local, l.peer, self.port));
-            } else if self.port != 0 {
-                lines.push(format!("当前连接：Telnet 端口 {}", self.port));
-            }
-            lines.push(skip.clone());
-            return TabVaultStatus { text: lines.join("\r\n"), device: None };
-        }
-        match &self.lookup {
-            Some(l) => lines.push(format!("当前连接：{}", l.describe())),
-            None if self.lookup_pending => {
-                lines.push(format!("当前连接：Telnet 端口 {}，正在识别设备 MAC…", self.port))
-            }
-            None => lines.push("当前连接：尚未取得连接地址".to_string()),
-        }
-        if self.lookup_pending {
-            lines.push("记录状态：等待 MAC 识别结果".to_string());
-        } else if self.mac.is_none() && self.lookup.as_ref().is_some_and(|l| l.mac.is_none()) {
-            lines.push("记录状态：没有识别到设备 MAC，本次连接不记录".to_string());
         } else {
-            lines.push(format!("记录状态：{}", self.session.status_text()));
+            lines.push(format!(
+                "Auto-save and autofill: {}",
+                if enabled { "Enabled (per-record auto-login and auto-enable apply)" } else { "Disabled" }
+            ));
+            if !connected {
+                lines.push("Active tab is not connected".to_string());
+                return TabVaultStatus { text: lines.join("\r\n"), device: None };
+            }
+            if !protocol.eq_ignore_ascii_case("telnet") {
+                lines.push(format!("Active tab uses {protocol}; only Telnet port 23/26 tracks passwords by MAC"));
+                return TabVaultStatus { text: lines.join("\r\n"), device: None };
+            }
+            if let Some(skip) = &self.skip {
+                if let Some(l) = &self.lookup {
+                    lines.push(format!("Connection: {} -> {} (port {})", l.local, l.peer, self.port));
+                } else if self.port != 0 {
+                    lines.push(format!("Connection: Telnet port {}", self.port));
+                }
+                lines.push(skip.clone());
+                return TabVaultStatus { text: lines.join("\r\n"), device: None };
+            }
+            match &self.lookup {
+                Some(l) => lines.push(format!("Connection: {}", l.describe_ui())),
+                None if self.lookup_pending => {
+                    lines.push(format!("Connection: Telnet port {}, resolving device MAC...", self.port))
+                }
+                None => lines.push("Connection: peer address not available yet".to_string()),
+            }
+            if self.lookup_pending {
+                lines.push("Status: waiting for MAC lookup".to_string());
+            } else if self.mac.is_none() && self.lookup.as_ref().is_some_and(|l| l.mac.is_none()) {
+                lines.push("Status: device MAC not resolved; not tracking".to_string());
+            } else {
+                lines.push(format!("Status: {}", self.session.status_text()));
+            }
         }
         let device = self.mac.clone().map(|m| (m, self.port));
         TabVaultStatus { text: lines.join("\r\n"), device }
@@ -324,12 +365,13 @@ pub(super) fn pick_transfer_file(owner: HWND, save: bool) -> Option<PathBuf> {
         OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut filter: Vec<u16> = Vec::new();
+    let p = omnicrt_native::i18n::pick;
     for part in [
-        "CSV 文件 (*.csv)",
+        p("CSV 文件 (*.csv)", "CSV Files (*.csv)"),
         "*.csv",
-        "JSON 文件 (*.json)",
+        p("JSON 文件 (*.json)", "JSON Files (*.json)"),
         "*.json",
-        "所有文件 (*.*)",
+        p("所有文件 (*.*)", "All Files (*.*)"),
         "*.*",
     ] {
         filter.extend(part.encode_utf16());
@@ -343,9 +385,9 @@ pub(super) fn pick_transfer_file(owner: HWND, save: bool) -> Option<PathBuf> {
         }
     }
     let title = super::wide_z(if save {
-        "导出 ONU 密码 / Export ONU Passwords"
+        p("导出 ONU 密码", "Export ONU Passwords")
     } else {
-        "导入 ONU 密码 / Import ONU Passwords"
+        p("导入 ONU 密码", "Import ONU Passwords")
     });
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -423,31 +465,29 @@ pub(super) fn export_vault(app: &mut super::App, owner: HWND) -> Option<String> 
     app.ensure_vault_loaded();
     let vault = match &app.vault_state {
         VaultState::Loaded(v) => v.clone(),
-        VaultState::Broken(e) => return Some(format!("密码库损坏或无法解密，无法导出：{e}")),
+        VaultState::Broken(e) => return Some(if omnicrt_native::i18n::is_zh() { format!("密码库损坏或无法解密，无法导出：{e}") } else { format!("Vault is corrupted or cannot be decrypted; export failed: {e}") }),
         VaultState::Unloaded => Vault::new(),
     };
     let path = pick_transfer_file(owner, true)?;
-    if !yes_no(
-        owner,
-        &format!(
-            "导出的文件包含明文密码，请妥善保管，不要发给别人。\n\n将导出 {} 条记录到：\n{}",
-            vault.len(),
-            path.display()
-        ),
-        "导出 ONU 密码",
-    ) {
-        return Some("已取消导出".to_string());
+    let zh = omnicrt_native::i18n::is_zh();
+    let warn = if zh {
+        format!("导出的文件包含明文密码，请妥善保管，不要发给别人。\n\n将导出 {} 条记录到：\n{}", vault.len(), path.display())
+    } else {
+        format!("The exported file contains PLAINTEXT passwords. Keep it safe and do not share it.\n\nExport {} record(s) to:\n{}", vault.len(), path.display())
+    };
+    let title = if zh { "导出 ONU 密码" } else { "Export ONU Passwords" };
+    if !yes_no(owner, &warn, title) {
+        return Some(if zh { "已取消导出" } else { "Export canceled" }.to_string());
     }
     let json = is_json_path(&path);
     let text = if json { vault.export_json() } else { vault.export_csv() };
     match std::fs::write(&path, text.as_bytes()) {
-        Ok(()) => Some(format!(
-            "已导出 {} 条记录到 {}（{}，明文）",
-            vault.len(),
-            path.display(),
-            if json { "JSON" } else { "CSV" }
-        )),
-        Err(e) => Some(format!("导出失败：{e}")),
+        Ok(()) => Some(if zh {
+            format!("已导出 {} 条记录到 {}（{}，明文）", vault.len(), path.display(), if json { "JSON" } else { "CSV" })
+        } else {
+            format!("Exported {} record(s) to {} ({}, plaintext)", vault.len(), path.display(), if json { "JSON" } else { "CSV" })
+        }),
+        Err(e) => Some(if zh { format!("导出失败：{e}") } else { format!("Export failed: {e}") }),
     }
 }
 
@@ -456,18 +496,24 @@ pub(super) fn export_vault(app: &mut super::App, owner: HWND) -> Option<String> 
 pub(super) fn import_vault(app: &mut super::App, owner: HWND) -> Option<String> {
     let path = pick_transfer_file(owner, false)?;
     app.ensure_vault_loaded();
+    let zh = omnicrt_native::i18n::is_zh();
+    let title = if zh { "导入 ONU 密码" } else { "Import ONU Passwords" };
     if let VaultState::Broken(e) = &app.vault_state {
-        return Some(format!("密码库损坏或无法解密，无法导入（原文件已保留）：{e}"));
+        return Some(if zh {
+            format!("密码库损坏或无法解密，无法导入（原文件已保留）：{e}")
+        } else {
+            format!("Vault is corrupted or cannot be decrypted; import aborted (original file kept): {e}")
+        });
     }
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
-        Err(e) => return Some(format!("读取文件失败：{e}")),
+        Err(e) => return Some(if zh { format!("读取文件失败：{e}") } else { format!("Failed to read file: {e}") }),
     };
     let text = match omnicrt_native::macvault::decode_import_bytes(&bytes) {
         Ok(t) => t,
         Err(e) => {
-            info(owner, &e, "导入 ONU 密码", true);
-            return Some(format!("导入失败：{e}"));
+            info(owner, &e, title, true);
+            return Some(if zh { format!("导入失败：{e}") } else { format!("Import failed: {e}") });
         }
     };
     let vault_path = app.vault_path();
@@ -475,19 +521,28 @@ pub(super) fn import_vault(app: &mut super::App, owner: HWND) -> Option<String> 
     let mut next = match Vault::load(&vault_path, &cipher) {
         Ok(v) => v,
         Err(e) => {
-            return Some(format!("密码库文件无法重新读取，未导入（原文件已保留）：{e}"))
+            return Some(if zh {
+                format!("密码库文件无法重新读取，未导入（原文件已保留）：{e}")
+            } else {
+                format!("Could not reload vault file; import aborted (original file kept): {e}")
+            });
         }
     };
     let report = match next.import_auto(&text) {
         Ok(r) => r,
         Err(e) => {
-            info(owner, &format!("导入失败：{e}"), "导入 ONU 密码", true);
-            return Some(format!("导入失败：{e}"));
+            let err_msg = if zh { format!("导入失败：{e}") } else { format!("Import failed: {e}") };
+            info(owner, &err_msg, title, true);
+            return Some(err_msg);
         }
     };
     if report.added + report.updated > 0 {
         if let Err(e) = next.save(&vault_path, &cipher) {
-            return Some(format!("导入后保存失败，未做任何修改：{e}"));
+            return Some(if zh {
+                format!("导入后保存失败，未做任何修改：{e}")
+            } else {
+                format!("Failed to save after import; no changes made: {e}")
+            });
         }
         app.vault_state = VaultState::Loaded(next);
         app.sync_all_vault_sessions();
@@ -498,14 +553,24 @@ pub(super) fn import_vault(app: &mut super::App, owner: HWND) -> Option<String> 
         for issue in report.issues.iter().take(10) {
             if issue.line == 0 {
                 msg.push_str(&format!("\n{}", issue.reason));
-            } else {
+            } else if zh {
                 msg.push_str(&format!("\n第 {} 行：{}", issue.line, issue.reason));
+            } else {
+                msg.push_str(&format!("\nLine {}: {}", issue.line, issue.reason));
             }
         }
         if report.issues.len() > 10 {
-            msg.push_str(&format!("\n…共 {} 条问题", report.issues.len()));
+            if zh {
+                msg.push_str(&format!("\n…共 {} 条问题", report.issues.len()));
+            } else {
+                msg.push_str(&format!("\n... {} issues total", report.issues.len()));
+            }
         }
     }
-    info(owner, &msg, "导入 ONU 密码", report.skipped > 0);
-    Some(format!("导入完成：{}", report.summary()))
+    info(owner, &msg, title, report.skipped > 0);
+    Some(if zh {
+        format!("导入完成：{}", report.summary())
+    } else {
+        format!("Import complete: {}", report.summary())
+    })
 }

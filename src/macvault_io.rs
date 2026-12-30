@@ -26,10 +26,17 @@ pub struct ImportReport {
 
 impl ImportReport {
     pub fn summary(&self) -> String {
-        format!(
-            "新增 {} 条，更新 {} 条，无变化 {} 条，跳过 {} 条",
-            self.added, self.updated, self.unchanged, self.skipped
-        )
+        if crate::i18n::is_zh() {
+            format!(
+                "新增 {} 条，更新 {} 条，无变化 {} 条，跳过 {} 条",
+                self.added, self.updated, self.unchanged, self.skipped
+            )
+        } else {
+            format!(
+                "Added {}, updated {}, unchanged {}, skipped {}",
+                self.added, self.updated, self.unchanged, self.skipped
+            )
+        }
     }
     fn skip(&mut self, line: usize, reason: impl Into<String>) {
         self.skipped += 1;
@@ -117,7 +124,7 @@ impl Vault {
         let rows = parse_csv(body)?;
         let mut rows = rows.into_iter().filter(|(_, f)| !(f.len() == 1 && f[0].trim().is_empty()));
         let Some((_, header)) = rows.next() else {
-            return Err("文件为空".into());
+            return Err(crate::i18n::pick("文件为空", "File is empty").into());
         };
         let mut cols: [Option<usize>; 8] = [None; 8];
         for (i, h) in header.iter().enumerate() {
@@ -129,7 +136,11 @@ impl Vault {
         }
         let missing: Vec<&str> = (0..4).filter(|&k| cols[k].is_none()).map(|k| CSV_HEADER[k]).collect();
         if !missing.is_empty() {
-            return Err(format!("缺少表头列：{}", missing.join(", ")));
+            return Err(if crate::i18n::is_zh() {
+            format!("缺少表头列：{}", missing.join(", "))
+        } else {
+            format!("Missing header column(s): {}", missing.join(", "))
+        });
         }
         let mut report = ImportReport::default();
         for (line, fields) in rows {
@@ -137,7 +148,7 @@ impl Vault {
             let (Some(auto_login), Some(auto_enable)) =
                 (parse_auto(get(6)), parse_auto(get(7)))
             else {
-                report.skip(line, "自动登录或自动提权必须为 true 或 false");
+                report.skip(line, crate::i18n::pick("自动登录或自动提权必须为 true 或 false", "auto_login / auto_enable must be true or false"));
                 continue;
             };
             let row = Row {
@@ -157,28 +168,28 @@ impl Vault {
 
     pub fn import_json(&mut self, text: &str) -> std::result::Result<ImportReport, String> {
         let body = text.strip_prefix(BOM).unwrap_or(text);
-        let doc: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("JSON 格式错误：{e}"))?;
+        let doc: serde_json::Value = serde_json::from_str(body).map_err(|e| if crate::i18n::is_zh() { format!("JSON 格式错误：{e}") } else { format!("Invalid JSON: {e}") })?;
         let records = match &doc {
             serde_json::Value::Array(a) => a,
             serde_json::Value::Object(o) => {
                 if o.get("format").and_then(|f| f.as_str()) != Some(JSON_FORMAT) {
                     if o.contains_key("version") {
-                        return Err("这是加密的密码库文件，不是导出文件；请选择用「导出」生成的文件".into());
+                        return Err(crate::i18n::pick("这是加密的密码库文件，不是导出文件；请选择用「导出」生成的文件", "This is an encrypted vault file, not an export file; choose a file created with Export").into());
                     }
-                    return Err("不是 ONU 密码导出文件".into());
+                    return Err(crate::i18n::pick("不是 ONU 密码导出文件", "Not an ONU password export file").into());
                 }
                 match o.get("records") {
                     Some(serde_json::Value::Array(a)) => a,
-                    _ => return Err("JSON 缺少 records 数组".into()),
+                    _ => return Err(crate::i18n::pick("JSON 缺少 records 数组", "JSON is missing the records array").into()),
                 }
             }
-            _ => return Err("JSON 格式错误".into()),
+            _ => return Err(crate::i18n::pick("JSON 格式错误", "Invalid JSON format").into()),
         };
         let mut report = ImportReport::default();
         for (i, v) in records.iter().enumerate() {
             let line = i + 1;
             let Some(o) = v.as_object() else {
-                report.skip(line, "记录不是对象");
+                report.skip(line, crate::i18n::pick("记录不是对象", "Record is not a JSON object"));
                 continue;
             };
             let s = |keys: &[&str]| -> Option<String> {
@@ -202,7 +213,7 @@ impl Vault {
                 s(&["enablePassword", "enable_password"]),
                 s(&["note"]),
             ) else {
-                report.skip(line, "字段类型错误");
+                report.skip(line, crate::i18n::pick("字段类型错误", "Invalid field type"));
                 continue;
             };
             let flag = |keys: &[&str]| -> Option<Option<bool>> {
@@ -223,7 +234,7 @@ impl Vault {
                 flag(&["autoLogin", "auto_login"]),
                 flag(&["autoEnable", "auto_enable"]),
             ) else {
-                report.skip(line, "自动登录或自动提权必须为 true 或 false");
+                report.skip(line, crate::i18n::pick("自动登录或自动提权必须为 true 或 false", "auto_login / auto_enable must be true or false"));
                 continue;
             };
             let row = Row {
@@ -244,7 +255,7 @@ impl Vault {
     fn merge_row(&mut self, line: usize, row: Row, report: &mut ImportReport) {
         let mac = match normalize_mac(&row.mac) {
             Ok(m) => m,
-            Err(_) => return report.skip(line, format!("MAC 地址无效：{}", row.mac.trim())),
+            Err(_) => return report.skip(line, if crate::i18n::is_zh() { format!("MAC 地址无效：{}", row.mac.trim()) } else { format!("Invalid MAC address: {}", row.mac.trim()) }),
         };
         let port_text = row.port.trim();
         let port: u16 = if port_text.is_empty() {
@@ -252,7 +263,7 @@ impl Vault {
         } else {
             match port_text.parse::<u16>() {
                 Ok(p) if p != 0 => p,
-                _ => return report.skip(line, format!("端口无效：{port_text}")),
+                _ => return report.skip(line, if crate::i18n::is_zh() { format!("端口无效：{port_text}") } else { format!("Invalid port: {port_text}") }),
             }
         };
         let username = row.username.trim().to_string();
@@ -271,11 +282,11 @@ impl Vault {
         };
         if rec.validate().is_err() {
             let why = if rec.username.is_empty() {
-                "用户名为空"
+                crate::i18n::pick("用户名为空", "Username is empty")
             } else if rec.password.is_empty() {
-                "密码为空"
+                crate::i18n::pick("密码为空", "Password is empty")
             } else {
-                "用户名、密码或二级密码含控制字符或过长"
+                crate::i18n::pick("用户名、密码或二级密码含控制字符或过长", "Username, password, or enable password has control chars or is too long")
             };
             return report.skip(line, why);
         }
@@ -381,7 +392,7 @@ fn parse_csv(s: &str) -> std::result::Result<Vec<(usize, Vec<String>)>, String> 
         }
     }
     if in_quotes {
-        return Err(format!("第 {start_line} 行起有未闭合的引号"));
+        return Err(if crate::i18n::is_zh() { format!("第 {start_line} 行起有未闭合的引号") } else { format!("Unclosed quote starting at line {start_line}") });
     }
     if !field.is_empty() || !fields.is_empty() {
         fields.push(field);
@@ -397,7 +408,7 @@ pub fn decode_import_bytes(bytes: &[u8]) -> std::result::Result<String, String> 
     if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
         return std::str::from_utf8(rest)
             .map(str::to_string)
-            .map_err(|_| "文件带 UTF-8 BOM，但内容不是有效的 UTF-8".to_string());
+            .map_err(|_| crate::i18n::pick("文件带 UTF-8 BOM，但内容不是有效的 UTF-8", "File has UTF-8 BOM but invalid UTF-8 content").to_string());
     }
     let utf16 = |b: &[u8], le: bool| -> Option<String> {
         if b.len() % 2 != 0 {
@@ -410,17 +421,17 @@ pub fn decode_import_bytes(bytes: &[u8]) -> std::result::Result<String, String> 
         String::from_utf16(&units).ok()
     };
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return utf16(rest, true).ok_or_else(|| "UTF-16 文件内容损坏".to_string());
+        return utf16(rest, true).ok_or_else(|| crate::i18n::pick("UTF-16 文件内容损坏", "Corrupted UTF-16 file").to_string());
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return utf16(rest, false).ok_or_else(|| "UTF-16 文件内容损坏".to_string());
+        return utf16(rest, false).ok_or_else(|| crate::i18n::pick("UTF-16 文件内容损坏", "Corrupted UTF-16 file").to_string());
     }
     if let Ok(s) = std::str::from_utf8(bytes) {
         return Ok(s.to_string());
     }
     let (text, had_errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
     if had_errors {
-        return Err("文件既不是 UTF-8，也不是 GBK 编码，无法读取".to_string());
+        return Err(crate::i18n::pick("文件既不是 UTF-8，也不是 GBK 编码，无法读取", "File is neither valid UTF-8 nor GBK").to_string());
     }
     Ok(text.into_owned())
 }

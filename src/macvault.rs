@@ -79,16 +79,26 @@ pub enum Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Error::InvalidMac => "无效的设备 MAC 地址",
-            Error::InvalidRecord => "无效的密码记录",
-            Error::Encryption => "密码加密失败，未保存",
-            Error::Decryption => "密码解密失败",
-            Error::Format => "密码库格式错误",
-            Error::UnsupportedVersion => "不支持的密码库版本",
-            Error::Conflict => "密码记录已被修改",
-            Error::NotFound => "密码记录不存在",
-            Error::Io(_) => "密码库读写失败",
+        let zh = crate::i18n::is_zh();
+        f.write_str(match (self, zh) {
+            (Error::InvalidMac, true) => "无效的设备 MAC 地址",
+            (Error::InvalidMac, false) => "Invalid device MAC address",
+            (Error::InvalidRecord, true) => "无效的密码记录",
+            (Error::InvalidRecord, false) => "Invalid credential record",
+            (Error::Encryption, true) => "密码加密失败，未保存",
+            (Error::Encryption, false) => "Password encryption failed; not saved",
+            (Error::Decryption, true) => "密码解密失败",
+            (Error::Decryption, false) => "Password decryption failed",
+            (Error::Format, true) => "密码库格式错误",
+            (Error::Format, false) => "Invalid password vault format",
+            (Error::UnsupportedVersion, true) => "不支持的密码库版本",
+            (Error::UnsupportedVersion, false) => "Unsupported password vault version",
+            (Error::Conflict, true) => "密码记录已被修改",
+            (Error::Conflict, false) => "Credential record was modified",
+            (Error::NotFound, true) => "密码记录不存在",
+            (Error::NotFound, false) => "Credential record not found",
+            (Error::Io(_), true) => "密码库读写失败",
+            (Error::Io(_), false) => "Password vault read/write failed",
         })
     }
 }
@@ -1043,33 +1053,63 @@ impl LoginSession {
 
     /// Human-readable capture status for the password manager (never includes secrets).
     pub fn status_text(&self) -> String {
+        let zh = crate::i18n::is_zh();
         if !self.is_active() {
-            return self
-                .stop_reason
-                .unwrap_or("未开始记录（没有识别到设备 MAC，或本次连接不适用）")
-                .to_string();
+            return match self.stop_reason {
+                Some(r) => translate_stop_reason(r, zh).to_string(),
+                None => if zh {
+                    "未开始记录（没有识别到设备 MAC，或本次连接不适用）"
+                } else {
+                    "Not tracking (device MAC not resolved or connection not eligible)"
+                }
+                .to_string(),
+            };
         }
-        let stage = match self.state {
-            State::Initial => "等待登录提示",
-            State::Username => "等待输入用户名",
-            State::AwaitPassword | State::Password => "等待输入登录密码",
-            State::VerifyLogin => "等待登录结果",
-            State::LoginFailed => "登录失败，等待重新登录",
-            State::Shell | State::CommandResult => "已登录",
-            State::EnableWait if self.auto_enable_waiting => "已自动发送 enable，等待二级密码提示",
-            State::EnableWait | State::EnablePassword => "等待输入二级密码",
-            State::VerifyEnable => "等待二级密码结果",
-            State::EnableFailed => "二级密码错误",
-            State::IgnoredInput => "已登录（忽略当前密码提示）",
-            State::Inactive => "未开始记录",
-        };
-        let saved = match (self.saved_login, self.saved_enable) {
-            (true, true) => "，本次已保存登录密码和二级密码",
-            (true, false) => "，本次已保存登录密码",
-            (false, true) => "，本次已保存二级密码",
-            (false, false) => "",
-        };
-        format!("记录中：{stage}{saved}")
+        if zh {
+            let stage = match self.state {
+                State::Initial => "等待登录提示",
+                State::Username => "等待输入用户名",
+                State::AwaitPassword | State::Password => "等待输入登录密码",
+                State::VerifyLogin => "等待登录结果",
+                State::LoginFailed => "登录失败，等待重新登录",
+                State::Shell | State::CommandResult => "已登录",
+                State::EnableWait if self.auto_enable_waiting => "已自动发送 enable，等待二级密码提示",
+                State::EnableWait | State::EnablePassword => "等待输入二级密码",
+                State::VerifyEnable => "等待二级密码结果",
+                State::EnableFailed => "二级密码错误",
+                State::IgnoredInput => "已登录（忽略当前密码提示）",
+                State::Inactive => "未开始记录",
+            };
+            let saved = match (self.saved_login, self.saved_enable) {
+                (true, true) => "，本次已保存登录密码和二级密码",
+                (true, false) => "，本次已保存登录密码",
+                (false, true) => "，本次已保存二级密码",
+                (false, false) => "",
+            };
+            format!("记录中：{stage}{saved}")
+        } else {
+            let stage = match self.state {
+                State::Initial => "waiting for login prompt",
+                State::Username => "waiting for username",
+                State::AwaitPassword | State::Password => "waiting for login password",
+                State::VerifyLogin => "verifying login",
+                State::LoginFailed => "login failed, waiting to retry",
+                State::Shell | State::CommandResult => "logged in",
+                State::EnableWait if self.auto_enable_waiting => "sent enable, waiting for enable password prompt",
+                State::EnableWait | State::EnablePassword => "waiting for enable password",
+                State::VerifyEnable => "verifying enable password",
+                State::EnableFailed => "enable password rejected",
+                State::IgnoredInput => "logged in (ignoring password prompt)",
+                State::Inactive => "inactive",
+            };
+            let saved = match (self.saved_login, self.saved_enable) {
+                (true, true) => ", saved login & enable passwords",
+                (true, false) => ", saved login password",
+                (false, true) => ", saved enable password",
+                (false, false) => "",
+            };
+            format!("Tracking: {stage}{saved}")
+        }
     }
 
     /// Start a new connection. Resolve the MAC again; the same IP may be another ONU.
@@ -1328,7 +1368,7 @@ impl LoginSession {
             "设备要求修改密码或出现未知密码提示，本次连接不保存密码" => "设备要求修改密码或出现未知密码提示，本次连接不保存密码",
             _ => "无法准确记录本次登录输入，本次连接不保存密码",
         });
-        out.push(Action::Notify(message.to_string()));
+        out.push(Action::Notify(translate_stop_reason(message, crate::i18n::is_zh()).to_string()));
     }
 
     fn input_char(&mut self, c: char, out: &mut Vec<Action>) {
@@ -1917,7 +1957,11 @@ impl LoginSession {
         self.state = State::LoginFailed;
         if automatic {
             out.push(Action::Notify(
-                "已保存的登录密码无效，请手动输入".to_string(),
+                crate::i18n::pick(
+                    "已保存的登录密码无效，请手动输入",
+                    "Saved login password was rejected; please enter manually",
+                )
+                .to_string(),
             ));
         }
     }
@@ -1926,7 +1970,11 @@ impl LoginSession {
         let automatic = self.attempt.as_ref().is_some_and(|a| a.automatic);
         if automatic {
             out.push(Action::Notify(
-                "已保存的二级密码无效，请手动输入".to_string(),
+                crate::i18n::pick(
+                    "已保存的二级密码无效，请手动输入",
+                    "Saved enable password was rejected; please enter manually",
+                )
+                .to_string(),
             ));
         }
         if automatic || self.base.as_ref().is_some_and(|r| r.enable_password.is_some()) {
@@ -2141,12 +2189,43 @@ pub enum MacLookupFailure {
 
 impl MacLookupFailure {
     pub fn message(self) -> &'static str {
-        match self {
-            MacLookupFailure::LocalAddressNotFound => "本机连接地址不属于任何网卡，无法识别设备 MAC",
-            MacLookupFailure::NotOnLink => "设备与本机不在同一网段（经过路由），无法按 MAC 记录密码",
-            MacLookupFailure::NoArpReply => "ARP 查询没有得到设备 MAC",
-            MacLookupFailure::SystemError => "读取本机网络配置失败，无法识别设备 MAC",
+        let zh = crate::i18n::is_zh();
+        match (self, zh) {
+            (MacLookupFailure::LocalAddressNotFound, true) => "本机连接地址不属于任何网卡，无法识别设备 MAC",
+            (MacLookupFailure::LocalAddressNotFound, false) => "Local address does not match any adapter; cannot resolve device MAC",
+            (MacLookupFailure::NotOnLink, true) => "设备与本机不在同一网段（经过路由），无法按 MAC 记录密码",
+            (MacLookupFailure::NotOnLink, false) => "Device is not on the same subnet (routed); MAC tracking skipped",
+            (MacLookupFailure::NoArpReply, true) => "ARP 查询没有得到设备 MAC",
+            (MacLookupFailure::NoArpReply, false) => "ARP lookup did not return a device MAC",
+            (MacLookupFailure::SystemError, true) => "读取本机网络配置失败，无法识别设备 MAC",
+            (MacLookupFailure::SystemError, false) => "Failed to read local network configuration; cannot resolve MAC",
         }
+    }
+}
+
+fn translate_stop_reason<'a>(reason: &'a str, zh: bool) -> &'a str {
+    if zh {
+        return reason;
+    }
+    match reason {
+        "本次连接已停止自动保存和填充密码" => "Auto-save and autofill stopped for this connection",
+        "没有识别到设备 MAC，本次连接不记录密码" => "Device MAC not resolved; not tracking passwords for this connection",
+        "端口无效，本次连接不记录密码" => "Invalid port; not tracking passwords for this connection",
+        "已保存记录与当前设备不匹配，本次连接不记录密码" => "Saved record does not match this device; tracking disabled",
+        "已保存记录与当前设备不匹配，本次连接停止记录" => "Saved record does not match this device; tracking stopped",
+        "记录已在密码管理中删除，本次连接不再自动保存" => "Record deleted in Password Manager; auto-save stopped",
+        "输入过多，本次连接已停止自动保存和填充密码" => "Too much input; auto-save and autofill stopped",
+        "输入已中断，本次连接已停止自动保存和填充密码" => "Input interrupted; auto-save and autofill stopped",
+        "输入已中断（Ctrl+C），本次连接已停止自动保存和填充密码" => "Input interrupted (Ctrl+C); auto-save and autofill stopped",
+        "输入过长，本次连接已停止自动保存和填充密码" => "Input too long; auto-save and autofill stopped",
+        "设备要求修改密码或出现未知密码提示，本次连接不保存密码" => "Password change or unknown password prompt detected; not saving",
+        "登录后再次出现登录提示（已退出登录），本次连接停止记录" => "Login prompt reappeared after login; tracking stopped",
+        "设备只要求密码、没有用户名提示，不支持记录" => "Device prompted for password without username; tracking unsupported",
+        "用户名尚未输入就出现密码提示，无法对应输入，本次连接不保存密码" => "Password prompt appeared before username; not saving",
+        "没有看到完整的用户名和密码登录过程就进入了命令行，本次连接不保存密码" => "Entered shell without full username/password flow; not saving",
+        "没有记录到本次登录的用户名或密码，本次连接不保存密码" => "Login username or password was not captured; not saving",
+        "识别设备 MAC 期间数据过多，本次连接不记录密码" => "Too much data during MAC lookup; not tracking passwords",
+        _ => "Could not reliably capture login input; not saving",
     }
 }
 

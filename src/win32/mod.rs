@@ -73,6 +73,9 @@ const ID_MACVAULT_TOGGLE: i32 = 1028;
 const ID_MACVAULT_BTN: i32 = 1029;
 const ID_APPLOG_OPEN: i32 = 1030;
 const ID_APPLOG_TOGGLE: i32 = 1031;
+const ID_LANG_AUTO: i32 = 1032;
+const ID_LANG_ZH: i32 = 1033;
+const ID_LANG_EN: i32 = 1034;
 const ID_EXT_TOOL_BASE: i32 = 4200;
 pub(super) const ID_TERM_COPY: i32 = 4101;
 pub(super) const ID_TERM_AI_PARSE: i32 = 4102;
@@ -575,6 +578,7 @@ pub fn run() {
 
     let config_path = find_config_path();
     let config = AppConfig::load(&config_path);
+    omnicrt_native::i18n::init(omnicrt_native::i18n::LangPref::from_config(Some(&config.language)));
     let data_dir = config.resolved_data_dir(&config_path);
     applog_start(&config, &config_path, &data_dir);
     let store = Store::load(data_dir);
@@ -650,7 +654,7 @@ pub fn run() {
         tftp_log_hwnd: null_mut(),
         tftp_status_hwnd: null_mut(),
         tftp_toggle_hwnd: null_mut(),
-        status_text: "Ready".into(),
+        status_text: omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::StatusReady).into(),
         menu_labels: Vec::new(),
         notes_splitter: null_mut(),
         notes_docked: false,
@@ -686,8 +690,9 @@ pub fn run() {
         dialogs::register(instance);
 
         let win_title = wide_z(&format!(
-            "OmniCRT Native v{} · 极速原生终端",
-            env!("CARGO_PKG_VERSION")
+            "OmniCRT Native v{} · {}",
+            env!("CARGO_PKG_VERSION"),
+            omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::AppSubtitle)
         ));
         let hwnd = CreateWindowExW(
             0,
@@ -1009,7 +1014,7 @@ impl App {
             self.rebuild_quick_buttons();
             self.layout();
             SetTimer(hwnd, TIMER_ID, 33, None);
-            set_cue(self.search, "搜索会话 / 命令 <Alt+Y>");
+            set_cue(self.search, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::SearchPlaceholder));
         }
     }
 
@@ -1027,23 +1032,13 @@ impl App {
             chrome::subclass_button(h);
             h
         };
-        for (id, label) in [
-            (ID_SIDEBAR, "☰"),
-            (ID_MENU, "Menu"),
-            (ID_QUICK, "Quick Connect"),
-            (ID_RECONNECT, "Reconnect"),
-            (ID_DISCONNECT, "Disconnect"),
-            (ID_LOG, "Log"),
-            (ID_TS, "Timestamps"),
-            (ID_SCRIPT, "Script"),
-            (ID_DATA, "Data"),
-            (ID_TFTP, "TFTP"),
-            (ID_CREDS, "Creds"),
-            (ID_MACVAULT_BTN, "Passwords"),
-            (ID_NOTES, "Notes"),
-            (ID_TOOLS, "Tools"),
-            (ID_AI, "AI"),
-        ] {
+        let captions = self.toolbar_captions();
+        let tb_ids = [
+            ID_SIDEBAR, ID_MENU, ID_QUICK, ID_RECONNECT, ID_DISCONNECT,
+            ID_LOG, ID_TS, ID_SCRIPT, ID_DATA, ID_TFTP, ID_CREDS,
+            ID_MACVAULT_BTN, ID_NOTES, ID_TOOLS, ID_AI,
+        ];
+        for (id, label) in tb_ids.into_iter().zip(captions.iter()) {
             self.toolbar.push(mk_btn(id, label));
         }
         let mk_btn_in = |parent: HWND, id: i32, label: &str| {
@@ -1058,11 +1053,12 @@ impl App {
             chrome::subclass_button(h);
             h
         };
+        use omnicrt_native::i18n::{tr, Text};
         for (id, label) in [
-            (ID_ADD_SESSION, "+Session"),
-            (ID_ADD_FOLDER, "+Folder"),
-            (ID_EDIT, "Edit"),
-            (ID_DELETE, "Del"),
+            (ID_ADD_SESSION, tr(Text::SideAddSession)),
+            (ID_ADD_FOLDER, tr(Text::SideAddFolder)),
+            (ID_EDIT, tr(Text::SideEdit)),
+            (ID_DELETE, tr(Text::SideDel)),
         ] {
             self.side_btns.push(mk_btn_in(self.hwnd, id, label));
         }
@@ -1140,7 +1136,7 @@ impl App {
             self.hwnd,
             inst,
             w!("STATIC"),
-            "Ready",
+            omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::StatusReady),
             WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
         );
@@ -1188,8 +1184,8 @@ impl App {
                 | ES_WANTRETURN as u32,
             0,
         );
-        self.cmd_send = mk_btn_in(self.hwnd, ID_CMD_SEND, "Send");
-        self.cmd_clear = mk_btn_in(self.hwnd, ID_CMD_CLEAR, "Clear");
+        self.cmd_send = mk_btn_in(self.hwnd, ID_CMD_SEND, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CmdSend));
+        self.cmd_clear = mk_btn_in(self.hwnd, ID_CMD_CLEAR, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CmdClear));
         self.term = CreateWindowExW(
             0,
             w!("OmniCRTTerm"),
@@ -1219,8 +1215,8 @@ impl App {
         );
         for (id, label) in [
             (ID_BTN_ADD, "+"),
-            (ID_BTN_EDIT, "Edit"),
-            (ID_BTN_DEL, "Del"),
+            (ID_BTN_EDIT, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::SideEdit)),
+            (ID_BTN_DEL, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::SideDel)),
         ] {
             self.qbar_btns.push(mk_btn(id, label));
         }
@@ -1310,7 +1306,13 @@ impl App {
             // Row 1: +Session / +Folder / Edit / Del
             let row1_y = body_y + d(4);
             let row1_h = d(24);
-            let side_labels = ["+Session", "+Folder", "Edit", "Del"];
+            use omnicrt_native::i18n::{tr, Text};
+            let side_labels = [
+                tr(Text::SideAddSession),
+                tr(Text::SideAddFolder),
+                tr(Text::SideEdit),
+                tr(Text::SideDel),
+            ];
             let mut desired: Vec<i32> = side_labels
                 .iter()
                 .map(|s| self.measure_ui(s) + d(12))
@@ -1671,7 +1673,7 @@ impl App {
                             }
                         }
                     }
-                    self.set_status(&message);
+                    self.set_status(&localize_status_message(&message));
                     self.rebuild_tabs();
                     dirty = true;
                 }
@@ -1706,9 +1708,9 @@ impl App {
                         }
                     }
                     if enabled {
-                        self.set_status(&format!("Logging to {path}"));
+                        self.set_status(&if omnicrt_native::i18n::is_zh() { format!("正在记录日志：{path}") } else { format!("Logging to {path}") });
                     } else if path.is_empty() {
-                        self.set_status("Log failed");
+                        self.set_status(omnicrt_native::i18n::pick("日志启动失败", "Log failed"));
                     }
                     self.layout();
                     dirty = true;
@@ -1721,13 +1723,13 @@ impl App {
                             &format!("[{}] {message}", if ok { "ok" } else { "stopped" }),
                         );
                     }
-                    self.set_status(&message);
+                    self.set_status(&localize_status_message(&message));
                 }
             }
         }
         for tab in &mut self.tabs {
             if tab.reconnect_hint_pending && !tab.reconnect_hint_shown {
-                feed_tab(tab, "\r\n[Disconnected — press Enter to reconnect]\r\n");
+                feed_tab(tab, omnicrt_native::i18n::pick("\r\n[已断开 — 按 Enter 重新连接]\r\n", "\r\n[Disconnected — press Enter to reconnect]\r\n"));
                 tab.reconnect_hint_shown = true;
                 dirty = true;
             }
@@ -1768,7 +1770,11 @@ impl App {
             return Deferred::None;
         }
         if id == ID_GROUP && code == CBN_SELCHANGE {
-            self.quick_group = combo_text(self.group_combo);
+            self.quick_group = if combo_index(self.group_combo) == 0 {
+                "All".to_string()
+            } else {
+                combo_text(self.group_combo)
+            };
             self.config.quick_button_group = self.quick_group.clone();
             self.rebuild_quick_buttons();
             self.layout();
@@ -1786,7 +1792,7 @@ impl App {
             let idx = (id - ID_EXT_TOOL_BASE) as usize;
             if let Some(tool) = self.store.tools.get(idx).cloned() {
                 match launch_external_tool(self.hwnd, &tool) {
-                    Ok(()) => self.set_status(&format!("已启动外部工具：{}", tool.name)),
+                    Ok(()) => self.set_status(&if omnicrt_native::i18n::is_zh() { format!("已启动外部工具：{}", tool.name) } else { format!("Launched external tool: {}", tool.name) }),
                     Err(e) => self.set_status(&e),
                 }
             }
@@ -1872,10 +1878,22 @@ impl App {
                 self.save_config();
                 if next {
                     omnicrt_native::applog::info("diagnostic log enabled");
-                    self.set_status("已开启诊断日志 app.log");
+                    self.set_status(omnicrt_native::i18n::pick("已开启诊断日志 app.log", "Diagnostic log (app.log) enabled"));
                 } else {
-                    self.set_status("已关闭诊断日志 app.log");
+                    self.set_status(omnicrt_native::i18n::pick("已关闭诊断日志 app.log", "Diagnostic log (app.log) disabled"));
                 }
+                Deferred::None
+            }
+            ID_LANG_AUTO => {
+                self.set_language(omnicrt_native::i18n::LangPref::Auto);
+                Deferred::None
+            }
+            ID_LANG_ZH => {
+                self.set_language(omnicrt_native::i18n::LangPref::Zh);
+                Deferred::None
+            }
+            ID_LANG_EN => {
+                self.set_language(omnicrt_native::i18n::LangPref::En);
                 Deferred::None
             }
             ID_NOTES => Deferred::Notes,
@@ -2075,7 +2093,7 @@ impl App {
 
     fn fill_group_combo(&mut self) {
         unsafe { SendMessageW(self.group_combo, CB_RESETCONTENT, 0, 0) };
-        combo_add(self.group_combo, "All");
+        combo_add(self.group_combo, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::GroupAll));
         let mut groups: Vec<String> = self
             .store
             .buttons
@@ -2307,15 +2325,16 @@ impl App {
     }
 
     pub(super) fn log_status_line(&self) -> String {
+        let zh = omnicrt_native::i18n::is_zh();
         let Some(tab) = self.active() else {
-            return "No active session — default settings only".into();
+            return if zh { "无活动会话 — 仅修改默认设置" } else { "No active session — default settings only" }.into();
         };
         if tab.logging && !tab.log_path.is_empty() {
-            format!("Logging to: {}", tab.log_path)
+            if zh { format!("正在记录：{}", tab.log_path) } else { format!("Logging to: {}", tab.log_path) }
         } else if tab.logging {
-            "Logging".into()
+            if zh { "正在记录" } else { "Logging" }.into()
         } else {
-            "Not logging".into()
+            if zh { "未记录" } else { "Not logging" }.into()
         }
     }
 
@@ -2341,10 +2360,10 @@ impl App {
         timestamps: bool,
     ) -> Result<std::path::PathBuf, String> {
         let Some(tab) = self.active() else {
-            return Err("No active session".into());
+            return Err(omnicrt_native::i18n::pick("无活动会话", "No active session").into());
         };
         if tab.status != ConnStatus::Connected {
-            return Err("Connect the session before logging".into());
+            return Err(omnicrt_native::i18n::pick("请先连接会话再记录日志", "Connect the session before logging").into());
         }
         let dir_path = if dir.trim().is_empty() {
             self.default_log_dir()
@@ -2439,7 +2458,7 @@ impl App {
     fn send_cmd_bar(&mut self) {
         let raw = get_text(self.cmd_edit);
         if raw.is_empty() {
-            self.set_status("Command box is empty");
+            self.set_status(omnicrt_native::i18n::pick("命令框为空", "Command box is empty"));
             return;
         }
         let connected = self
@@ -2447,7 +2466,7 @@ impl App {
             .map(|t| t.status == ConnStatus::Connected)
             .unwrap_or(false);
         if !connected {
-            self.set_status("Connect a session before sending commands");
+            self.set_status(omnicrt_native::i18n::pick("请先连接会话再发送命令", "Connect a session before sending commands"));
             return;
         }
         let mut normalized = raw.replace("\r\n", "\r").replace('\n', "\r");
@@ -2592,17 +2611,17 @@ impl App {
             .unwrap_or(true)
             && button.action != "script"
         {
-            self.set_status(&format!("Selected {}", button.label));
+            self.set_status(&if omnicrt_native::i18n::is_zh() { format!("已选中 {}", button.label) } else { format!("Selected {}", button.label) });
         }
     }
 
     pub(super) fn run_script(&mut self, source: &str) {
         let Some(tab) = self.active_mut() else {
-            self.set_status("Open a session before running a script");
+            self.set_status(omnicrt_native::i18n::pick("请先打开会话再运行脚本", "Open a session before running a script"));
             return;
         };
         if tab.status != ConnStatus::Connected {
-            self.set_status("Connect a session before running a script");
+            self.set_status(omnicrt_native::i18n::pick("请先连接会话再运行脚本", "Connect a session before running a script"));
             return;
         }
         tab.script_running = true;
@@ -2625,7 +2644,7 @@ impl App {
 
     fn delete_selected(&mut self) {
         let Some(selected) = self.selected_tree.clone() else {
-            self.set_status("Select a session or folder");
+            self.set_status(omnicrt_native::i18n::pick("请先选择一个会话或文件夹", "Select a session or folder"));
             return;
         };
         match selected {
@@ -2640,7 +2659,7 @@ impl App {
                 let _ = self.store.save_sessions();
             }
             TreeRef::Folder(id) if is_virtual_folder(&id) => {
-                self.set_status("This group folder comes from session group names");
+                self.set_status(omnicrt_native::i18n::pick("该分组目录来自会话的分组名", "This group folder comes from session group names"));
                 return;
             }
             TreeRef::Folder(id) => {
@@ -2666,7 +2685,7 @@ impl App {
 
     fn delete_button(&mut self) {
         let Some(id) = self.selected_button_id.clone() else {
-            self.set_status("Choose a quick button to delete");
+            self.set_status(omnicrt_native::i18n::pick("请先选择要删除的快捷按钮", "Choose a quick button to delete"));
             return;
         };
         self.store.buttons.retain(|b| b.id != id);
@@ -2718,7 +2737,7 @@ impl App {
 
     fn popup_button_picker(&mut self, delete: bool) {
         if self.quick_btns.is_empty() {
-            self.set_status("No quick buttons in this group");
+            self.set_status(omnicrt_native::i18n::pick("当前分组没有快捷按钮", "No quick buttons in this group"));
             return;
         }
         let anchor =
@@ -2747,19 +2766,19 @@ impl App {
                 append_menu(
                     menu,
                     ID_CTX_EDIT,
-                    "Edit Button / 编辑按钮",
+                    omnicrt_native::i18n::pick("编辑按钮", "Edit Button"),
                     &mut self.menu_labels,
                 );
                 append_menu(
                     menu,
                     ID_CTX_DEL,
-                    "Delete Button / 删除按钮",
+                    omnicrt_native::i18n::pick("删除按钮", "Delete Button"),
                     &mut self.menu_labels,
                 );
                 append_menu(
                     menu,
                     ID_CTX_RUN,
-                    "Run Command / 发送命令",
+                    omnicrt_native::i18n::pick("发送命令", "Run Command"),
                     &mut self.menu_labels,
                 );
             } else {
@@ -2999,11 +3018,11 @@ impl App {
                     is_cut,
                 });
                 self.update_cmd_toolbar_state();
-                self.set_status(&format!(
-                    "{}：{}",
-                    if is_cut { "已剪切" } else { "已复制" },
-                    name
-                ));
+                self.set_status(&if omnicrt_native::i18n::is_zh() {
+                    format!("{}：{}", if is_cut { "已剪切" } else { "已复制" }, name)
+                } else {
+                    format!("{}: {}", if is_cut { "Cut" } else { "Copied" }, name)
+                });
             }
             return;
         }
@@ -3014,11 +3033,11 @@ impl App {
             let name = node.name().to_string();
             self.cmd_clipboard = Some(SidebarClipboard::Command { node, is_cut });
             self.update_cmd_toolbar_state();
-            self.set_status(&format!(
-                "{}：{}",
-                if is_cut { "已剪切" } else { "已复制" },
-                name
-            ));
+            self.set_status(&if omnicrt_native::i18n::is_zh() {
+                format!("{}：{}", if is_cut { "已剪切" } else { "已复制" }, name)
+            } else {
+                format!("{}: {}", if is_cut { "Cut" } else { "Copied" }, name)
+            });
         }
     }
 
@@ -3033,7 +3052,7 @@ impl App {
             clipboard.can_paste(selected.as_ref())
         };
         if !compatible {
-            self.set_status("会话只能粘贴到会话区域，命令只能粘贴到命令区域");
+            self.set_status(omnicrt_native::i18n::pick("会话只能粘贴到会话区域，命令只能粘贴到命令区域", "Sessions can only be pasted into sessions, and commands into commands"));
             return;
         }
         if let SidebarClipboard::Session { is_cut, .. } = &clipboard {
@@ -3066,9 +3085,9 @@ impl App {
                     self.rebuild_sidebar_tree();
                     cmdtree::ensure_selected_visible(self);
                     self.set_status(if *is_cut {
-                        "已移动会话"
+                        omnicrt_native::i18n::pick("已移动会话", "Session moved")
                     } else {
-                        "已粘贴会话副本"
+                        omnicrt_native::i18n::pick("已粘贴会话副本", "Session copy pasted")
                     });
                 }
                 Err(e) => {
@@ -3099,7 +3118,7 @@ impl App {
             self.rebuild_sidebar_tree();
             cmdtree::ensure_selected_visible(self);
         } else if is_cut {
-            self.set_status("无法将文件夹移动到自身或其子文件夹内");
+            self.set_status(omnicrt_native::i18n::pick("无法将文件夹移动到自身或其子文件夹内", "Cannot move a folder into itself or a subfolder"));
         }
     }
 
@@ -3126,7 +3145,7 @@ impl App {
         {
             let crlf = content.replace("\r\n", "\n").replace('\n', "\r\n");
             clipboard_set(self.hwnd, &crlf);
-            self.set_status(&format!("已复制命令内容：{}", name));
+            self.set_status(&if omnicrt_native::i18n::is_zh() { format!("已复制命令内容：{}", name) } else { format!("Copied command: {}", name) });
         }
     }
 
@@ -3141,7 +3160,7 @@ impl App {
             let crlf = content.replace("\r\n", "\n").replace('\n', "\r\n");
             set_text(self.cmd_edit, &crlf);
             unsafe { SetFocus(self.cmd_edit) };
-            self.set_status(&format!("已填入命令框：{}", name));
+            self.set_status(&if omnicrt_native::i18n::is_zh() { format!("已填入命令框：{}", name) } else { format!("Filled command bar: {}", name) });
         }
     }
 
@@ -3219,7 +3238,7 @@ impl App {
                         .map(|(i, _)| i)
                         .collect();
                     if connected_idxs.is_empty() {
-                        self.set_status("请先连接会话再运行脚本");
+                        self.set_status(omnicrt_native::i18n::pick("请先连接会话再运行脚本", "Connect a session before running a script"));
                         return;
                     }
                     let count = connected_idxs.len();
@@ -3235,7 +3254,7 @@ impl App {
                             source: content.clone(),
                         });
                     }
-                    self.set_status(&format!("已在 {} 个会话运行脚本：{}", count, name));
+                    self.set_status(&if omnicrt_native::i18n::is_zh() { format!("已在 {} 个会话运行脚本：{}", count, name) } else { format!("Running script in {} tab(s): {}", count, name) });
                 } else {
                     self.run_script(&content);
                 }
@@ -3243,7 +3262,7 @@ impl App {
             CommandAction::Send => {
                 let steps = prepare_send_steps(&content);
                 if steps.is_empty() {
-                    self.set_status("命令内容为空");
+                    self.set_status(omnicrt_native::i18n::pick("命令内容为空", "Command content is empty"));
                     return;
                 }
                 if all_sessions {
@@ -3255,21 +3274,21 @@ impl App {
                         .map(|(i, _)| i)
                         .collect();
                     if connected_idxs.is_empty() {
-                        self.set_status("请先连接会话再发送命令");
+                        self.set_status(omnicrt_native::i18n::pick("请先连接会话再发送命令", "Connect a session before sending commands"));
                         return;
                     }
                     let count = connected_idxs.len();
                     for idx in connected_idxs {
                         self.send_steps_to_tab(idx, steps.clone());
                     }
-                    self.set_status(&format!("已发送到 {} 个会话：{}", count, name));
+                    self.set_status(&if omnicrt_native::i18n::is_zh() { format!("已发送到 {} 个会话：{}", count, name) } else { format!("Sent to {} tab(s): {}", count, name) });
                 } else {
                     let connected = self
                         .active()
                         .map(|t| t.status == ConnStatus::Connected)
                         .unwrap_or(false);
                     if !connected {
-                        self.set_status("请先连接会话再发送命令");
+                        self.set_status(omnicrt_native::i18n::pick("请先连接会话再发送命令", "Connect a session before sending commands"));
                         return;
                     }
                     self.send_steps_to_tab(self.active, steps);
@@ -3286,22 +3305,22 @@ impl App {
                 let menu = CreatePopupMenu();
                 match sess_ref {
                     TreeRef::Session(_) => {
-                        append_menu(menu, ID_SESS_CTX_CONNECT, "连接会话", &mut self.menu_labels);
+                        append_menu(menu, ID_SESS_CTX_CONNECT, omnicrt_native::i18n::pick("连接会话", "Connect"), &mut self.menu_labels);
                         append_separator(menu);
-                        append_menu(menu, ID_CM_CUT, "剪切\tCtrl+X", &mut self.menu_labels);
-                        append_menu(menu, ID_CM_COPY, "复制\tCtrl+C", &mut self.menu_labels);
-                        append_menu(menu, ID_EDIT, "编辑...", &mut self.menu_labels);
-                        append_menu(menu, ID_DELETE, "删除", &mut self.menu_labels);
+                        append_menu(menu, ID_CM_CUT, omnicrt_native::i18n::pick("剪切\tCtrl+X", "Cut\tCtrl+X"), &mut self.menu_labels);
+                        append_menu(menu, ID_CM_COPY, omnicrt_native::i18n::pick("复制\tCtrl+C", "Copy\tCtrl+C"), &mut self.menu_labels);
+                        append_menu(menu, ID_EDIT, omnicrt_native::i18n::pick("编辑...", "Edit..."), &mut self.menu_labels);
+                        append_menu(menu, ID_DELETE, omnicrt_native::i18n::pick("删除", "Delete"), &mut self.menu_labels);
                         append_separator(menu);
-                        append_menu(menu, ID_ADD_SESSION, "新建会话...", &mut self.menu_labels);
-                        append_menu(menu, ID_ADD_FOLDER, "新建文件夹...", &mut self.menu_labels);
+                        append_menu(menu, ID_ADD_SESSION, omnicrt_native::i18n::pick("新建会话...", "New Session..."), &mut self.menu_labels);
+                        append_menu(menu, ID_ADD_FOLDER, omnicrt_native::i18n::pick(omnicrt_native::i18n::pick(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CtxNewFolder), "New Folder..."), "New Folder..."), &mut self.menu_labels);
                     }
                     TreeRef::Folder(_) => {
-                        append_menu(menu, ID_ADD_SESSION, "新建会话...", &mut self.menu_labels);
-                        append_menu(menu, ID_ADD_FOLDER, "新建文件夹...", &mut self.menu_labels);
+                        append_menu(menu, ID_ADD_SESSION, omnicrt_native::i18n::pick("新建会话...", "New Session..."), &mut self.menu_labels);
+                        append_menu(menu, ID_ADD_FOLDER, omnicrt_native::i18n::pick(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CtxNewFolder), "New Folder..."), &mut self.menu_labels);
                         append_separator(menu);
-                        append_menu(menu, ID_EDIT, "编辑...", &mut self.menu_labels);
-                        append_menu(menu, ID_DELETE, "删除", &mut self.menu_labels);
+                        append_menu(menu, ID_EDIT, omnicrt_native::i18n::pick("编辑...", "Edit..."), &mut self.menu_labels);
+                        append_menu(menu, ID_DELETE, omnicrt_native::i18n::pick("删除", "Delete"), &mut self.menu_labels);
                     }
                 }
                 TrackPopupMenu(
@@ -3329,47 +3348,47 @@ impl App {
             self.menu_labels.clear();
             let menu = CreatePopupMenu();
             if is_cmd {
-                append_menu(menu, ID_CM_CTX_SEND, "发送命令", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_SEND, omnicrt_native::i18n::pick("发送命令", "Send Command"), &mut self.menu_labels);
                 append_menu(
                     menu,
                     ID_CM_CTX_SEND_ALL,
-                    "发送命令到所有会话",
+                    omnicrt_native::i18n::pick("发送命令到所有会话", "Send to All Connected Tabs"),
                     &mut self.menu_labels,
                 );
                 append_menu(
                     menu,
                     ID_CM_CTX_COPY_CONTENT,
-                    "复制命令内容",
+                    omnicrt_native::i18n::pick("复制命令内容", "Copy Command Text"),
                     &mut self.menu_labels,
                 );
                 append_menu(
                     menu,
                     ID_CM_CTX_FILL_CMD,
-                    "填入命令框",
+                    omnicrt_native::i18n::pick("填入命令框", "Fill Command Bar"),
                     &mut self.menu_labels,
                 );
                 append_separator(menu);
             }
-            append_menu(menu, ID_CM_CTX_NEW_CMD, "新建命令...", &mut self.menu_labels);
+            append_menu(menu, ID_CM_CTX_NEW_CMD, omnicrt_native::i18n::pick("新建命令...", "New Command..."), &mut self.menu_labels);
             append_menu(
                 menu,
                 ID_CM_CTX_NEW_FOLDER,
-                "新建文件夹...",
+                omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CtxNewFolder),
                 &mut self.menu_labels,
             );
             append_separator(menu);
             if has_sel {
-                append_menu(menu, ID_CM_CTX_CUT, "剪切	Ctrl+X", &mut self.menu_labels);
-                append_menu(menu, ID_CM_CTX_COPY, "复制	Ctrl+C", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_CUT, omnicrt_native::i18n::pick("剪切\tCtrl+X", "Cut\tCtrl+X"), &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_COPY, omnicrt_native::i18n::pick("复制\tCtrl+C", "Copy\tCtrl+C"), &mut self.menu_labels);
             }
             if has_clip {
-                append_menu(menu, ID_CM_CTX_PASTE, "粘贴	Ctrl+V", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_PASTE, omnicrt_native::i18n::pick("粘贴\tCtrl+V", "Paste\tCtrl+V"), &mut self.menu_labels);
             }
             if has_sel {
                 append_separator(menu);
-                append_menu(menu, ID_CM_CTX_RENAME, "重命名	F2", &mut self.menu_labels);
-                append_menu(menu, ID_CM_CTX_DEL, "删除	Del", &mut self.menu_labels);
-                append_menu(menu, ID_CM_CTX_PROPS, "属性...", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_RENAME, omnicrt_native::i18n::pick("重命名\tF2", "Rename\tF2"), &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_DEL, omnicrt_native::i18n::pick("删除\tDel", "Delete\tDel"), &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_PROPS, omnicrt_native::i18n::pick("属性...", "Properties..."), &mut self.menu_labels);
             }
             TrackPopupMenu(
                 menu,
@@ -3385,35 +3404,59 @@ impl App {
         }
     }
 
-    fn toolbar_captions(&self) -> Vec<String> {
-        let tftp = if self.tftp_running() {
-            "TFTP: ON"
-        } else {
-            "TFTP"
+    fn set_language(&mut self, pref: omnicrt_native::i18n::LangPref) {
+        use omnicrt_native::i18n::{self, tr, LangPref, Text};
+        self.config.language = pref.as_config_str().to_string();
+        i18n::init(pref);
+        self.save_config();
+        let title = format!("OmniCRT Native v{} · {}", env!("CARGO_PKG_VERSION"), tr(Text::AppSubtitle));
+        set_text(self.hwnd, &title);
+        let captions = self.toolbar_captions();
+        for (btn, label) in self.toolbar.iter().zip(captions.iter()) {
+            set_text(*btn, label);
+        }
+        let side_labels = [
+            tr(Text::SideAddSession),
+            tr(Text::SideAddFolder),
+            tr(Text::SideEdit),
+            tr(Text::SideDel),
+        ];
+        for (btn, label) in self.side_btns.iter().zip(side_labels.iter()) {
+            set_text(*btn, label);
+        }
+        let qbar_labels = ["+", tr(Text::SideEdit), tr(Text::SideDel)];
+        for (btn, label) in self.qbar_btns.iter().zip(qbar_labels.iter()) {
+            set_text(*btn, label);
+        }
+        set_text(self.cmd_send, tr(Text::CmdSend));
+        set_text(self.cmd_clear, tr(Text::CmdClear));
+        set_cue(self.search, tr(Text::SearchPlaceholder));
+        self.fill_group_combo();
+        self.rebuild_sidebar_tree();
+        for tab in &mut self.tabs {
+            tab.title = format!("{} · {}", tab.session.name, status_label(tab.status));
+        }
+        let msg = match pref {
+            LangPref::Auto => i18n::pick("界面语言已设为跟随系统", "Language set to follow system"),
+            LangPref::Zh => "界面语言已切换为中文",
+            LangPref::En => "Language switched to English",
         };
+        self.set_status(msg);
+        self.layout();
+        invalidate(self.term);
+        invalidate(self.tabbar);
+        invalidate(self.cmd_tree);
+        dialogs::relang_open_dialogs(self.hwnd);
+    }
+
+    fn toolbar_captions(&self) -> Vec<String> {
         [
-            "☰",
-            "Menu",
-            "Quick Connect",
-            "Reconnect",
-            "Disconnect",
-            if self.active().map(|t| t.logging).unwrap_or(false) {
-                "Log: ON"
-            } else {
-                "Log"
-            },
-            "Timestamps",
-            "Script",
-            "Data",
-            tftp,
-            "Creds",
-            "Passwords",
-            "Notes",
-            "Tools",
-            "AI",
+            ID_SIDEBAR, ID_MENU, ID_QUICK, ID_RECONNECT, ID_DISCONNECT,
+            ID_LOG, ID_TS, ID_SCRIPT, ID_DATA, ID_TFTP, ID_CREDS,
+            ID_MACVAULT_BTN, ID_NOTES, ID_TOOLS, ID_AI,
         ]
         .into_iter()
-        .map(str::to_string)
+        .map(|id| chrome::button_label(self, id))
         .collect()
     }
 
@@ -3442,9 +3485,13 @@ impl App {
 
     pub(super) fn tftp_status_line(&self) -> String {
         if let Some(server) = &self.tftp {
-            format!("Running on {}", server.address())
+            if omnicrt_native::i18n::is_zh() {
+                format!("运行中：{}", server.address())
+            } else {
+                format!("Running on {}", server.address())
+            }
         } else {
-            "Stopped".into()
+            omnicrt_native::i18n::pick("已停止", "Stopped").into()
         }
     }
 
@@ -3527,7 +3574,11 @@ impl App {
         if !self.tftp_toggle_hwnd.is_null() {
             set_text(
                 self.tftp_toggle_hwnd,
-                if self.tftp_running() { "Stop" } else { "Start" },
+                if self.tftp_running() {
+                    omnicrt_native::i18n::pick("停止", "Stop")
+                } else {
+                    omnicrt_native::i18n::pick("启动", "Start")
+                },
             );
         }
     }
@@ -3742,7 +3793,7 @@ impl App {
                     MENU_SEPARATOR as *const u16,
                 );
             }
-            append_menu(menu, ID_TOOLS_MANAGE, "管理外部工具...", &mut self.menu_labels);
+            append_menu(menu, ID_TOOLS_MANAGE, omnicrt_native::i18n::pick("管理外部工具...", "Manage External Tools..."), &mut self.menu_labels);
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -3763,11 +3814,11 @@ impl App {
         unsafe {
             self.menu_labels.clear();
             let menu = CreatePopupMenu();
-            append_menu(menu, ID_TERM_COPY, "复制", &mut self.menu_labels);
-            append_menu(menu, ID_TERM_AI_PARSE, "AI 解析选中内容    Ctrl+Shift+A", &mut self.menu_labels);
-            append_menu(menu, ID_TERM_AI_FILL, "填入 AI 输入框（补充问题后再发）", &mut self.menu_labels);
+            append_menu(menu, ID_TERM_COPY, omnicrt_native::i18n::pick("复制", "Copy"), &mut self.menu_labels);
+            append_menu(menu, ID_TERM_AI_PARSE, omnicrt_native::i18n::pick("AI 解析选中内容    Ctrl+Shift+A", "AI Parse Selection    Ctrl+Shift+A"), &mut self.menu_labels);
+            append_menu(menu, ID_TERM_AI_FILL, omnicrt_native::i18n::pick("填入 AI 输入框（补充问题后再发）", "Send to AI Input"), &mut self.menu_labels);
             AppendMenuW(menu, MF_SEPARATOR | MF_OWNERDRAW, 0, MENU_SEPARATOR as *const u16);
-            append_menu(menu, ID_TERM_PASTE, "粘贴", &mut self.menu_labels);
+            append_menu(menu, ID_TERM_PASTE, omnicrt_native::i18n::pick("粘贴", "Paste"), &mut self.menu_labels);
             let cmd = TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN | TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
@@ -3791,7 +3842,8 @@ impl App {
             self.menu_labels.clear();
             let vault_on = self.onu_vault_enabled();
             let app_log_on = self.app_log_enabled();
-            let menu = build_menu(&mut self.menu_labels, vault_on, app_log_on);
+            let lang_pref = omnicrt_native::i18n::LangPref::from_config(Some(&self.config.language));
+            let menu = build_menu(&mut self.menu_labels, vault_on, app_log_on, lang_pref);
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -3933,7 +3985,7 @@ impl App {
         if self.tabs.is_empty() {
             unsafe {
                 SetTextColor(hdc, chrome::mix(theme.fg, theme.panel).to_colorref());
-                let text = utf16("No session");
+                let text = utf16(omnicrt_native::i18n::pick("无会话", "No session"));
                 TextOutW(
                     hdc,
                     dp(self.dpi, 8),
@@ -4185,11 +4237,11 @@ impl App {
             }
             if !tab.status_msg.is_empty() {
                 line.push_str("  ");
-                line.push_str(&tab.status_msg);
+                line.push_str(&localize_status_message(&tab.status_msg));
             }
             line
         } else {
-            let mut line = "Ready  ·  double-click a session or Quick Connect".to_string();
+            let mut line = omnicrt_native::i18n::pick("就绪  ·  双击会话或点击「快速连接」", "Ready  ·  double-click a session or Quick Connect").to_string();
             if let Some(server) = &self.tftp {
                 line.push_str("  TFTP ");
                 line.push_str(&server.address().to_string());
@@ -4219,11 +4271,44 @@ impl App {
 }
 
 fn status_label(status: ConnStatus) -> &'static str {
+    let p = omnicrt_native::i18n::pick;
     match status {
-        ConnStatus::Disconnected => "disconnected",
-        ConnStatus::Connecting => "connecting",
-        ConnStatus::Connected => "connected",
-        ConnStatus::Error => "error",
+        ConnStatus::Disconnected => p("已断开", "disconnected"),
+        ConnStatus::Connecting => p("连接中", "connecting"),
+        ConnStatus::Connected => p("已连接", "connected"),
+        ConnStatus::Error => p("错误", "error"),
+    }
+}
+
+/// Translate backend status text for display. The backend and app.log stay English.
+fn localize_status_message(message: &str) -> String {
+    let p = omnicrt_native::i18n::pick;
+    if omnicrt_native::i18n::is_zh() {
+        if let Some(rest) = message.strip_prefix("Connecting ") {
+            return format!("正在连接 {rest}");
+        }
+        if let Some(rest) = message.strip_prefix("Telnet read: ") {
+            return format!("Telnet 读取失败：{rest}");
+        }
+        if let Some(rest) = message.strip_prefix("SSH connect failed: ") {
+            return format!("SSH 连接失败：{rest}");
+        }
+        if let Some(rest) = message.strip_prefix("SSH password auth failed: ") {
+            return format!("SSH 密码认证失败：{rest}");
+        }
+        if let Some(rest) = message.strip_prefix("cannot open ") {
+            return format!("无法打开 {rest}");
+        }
+    }
+    match message {
+        "Connected" => p("已连接", "Connected").into(),
+        "Disconnected" => p("已断开", "Disconnected").into(),
+        "SSH session closed" => p("SSH 会话已关闭", "SSH session closed").into(),
+        "Telnet closed" => p("Telnet 已关闭", "Telnet closed").into(),
+        "Serial port closed" => p("串口已关闭", "Serial port closed").into(),
+        "Script finished" => p("脚本执行完成", "Script finished").into(),
+        "Reconnecting…" => p("正在重连…", "Reconnecting…").into(),
+        other => other.to_string(),
     }
 }
 
@@ -4233,11 +4318,11 @@ pub(super) fn launch_external_tool(
 ) -> Result<(), String> {
     let raw = tool.path.trim();
     if raw.is_empty() {
-        return Err("外部工具路径为空".into());
+        return Err(omnicrt_native::i18n::pick("外部工具路径为空", "External tool path is empty").into());
     }
     let path = std::path::Path::new(raw);
     if !path.exists() {
-        return Err(format!("找不到外部工具：{raw}"));
+        return Err(if omnicrt_native::i18n::is_zh() { format!("找不到外部工具：{raw}") } else { format!("External tool not found: {raw}") });
     }
     let verb = wide_z("open");
     let file_w = wide_z(raw);
@@ -4261,7 +4346,7 @@ pub(super) fn launch_external_tool(
         )
     };
     if (res as isize) <= 32 {
-        Err(format!("启动失败（错误码 {}）：{}", res as isize, tool.name))
+        Err(if omnicrt_native::i18n::is_zh() { format!("启动失败（错误码 {}）：{}", res as isize, tool.name) } else { format!("Failed to launch (code {}): {}", res as isize, tool.name) })
     } else {
         Ok(())
     }
@@ -4311,63 +4396,82 @@ unsafe fn font_face_contains(hwnd: HWND, font: HFONT, needle: &str) -> bool {
     name.contains(&needle.to_lowercase())
 }
 
-unsafe fn build_menu(labels: &mut Vec<String>, onu_vault_on: bool, app_log_on: bool) -> HMENU {
+unsafe fn build_menu(
+    labels: &mut Vec<String>,
+    onu_vault_on: bool,
+    app_log_on: bool,
+    lang_pref: omnicrt_native::i18n::LangPref,
+) -> HMENU {
+    use omnicrt_native::i18n::{tr, LangPref, Text};
     let bar = CreatePopupMenu();
     let file = CreatePopupMenu();
-    append_menu(file, ID_QUICK, "Quick Connect", labels);
-    append_menu(file, ID_RECONNECT, "Reconnect", labels);
-    append_menu(file, ID_DISCONNECT, "Disconnect", labels);
+    append_menu(file, ID_QUICK, tr(Text::MenuQuickConnect), labels);
+    append_menu(file, ID_RECONNECT, tr(Text::MenuReconnect), labels);
+    append_menu(file, ID_DISCONNECT, tr(Text::MenuDisconnect), labels);
     append_separator(file);
-    append_menu(file, ID_EXIT, "Exit", labels);
+    append_menu(file, ID_EXIT, tr(Text::MenuExit), labels);
     let session = CreatePopupMenu();
-    append_menu(session, ID_ADD_SESSION, "New Session", labels);
-    append_menu(session, ID_ADD_FOLDER, "New Folder", labels);
-    append_menu(session, ID_EDIT, "Edit", labels);
-    append_menu(session, ID_DELETE, "Delete", labels);
+    append_menu(session, ID_ADD_SESSION, tr(Text::MenuNewSession), labels);
+    append_menu(session, ID_ADD_FOLDER, tr(Text::MenuNewFolder), labels);
+    append_menu(session, ID_EDIT, tr(Text::MenuEdit), labels);
+    append_menu(session, ID_DELETE, tr(Text::MenuDelete), labels);
     append_separator(session);
-    append_menu(session, ID_LOG, "Log...", labels);
+    append_menu(session, ID_LOG, tr(Text::MenuLog), labels);
     let view = CreatePopupMenu();
-    append_menu(view, ID_SIDEBAR, "Toggle Sidebar", labels);
+    append_menu(view, ID_SIDEBAR, tr(Text::MenuToggleSidebar), labels);
     append_separator(view);
-    append_menu(view, ID_TS, "Toggle Timestamps", labels);
-    append_menu(view, ID_CMD_TOGGLE, "Toggle Command Bar", labels);
-    append_menu(view, ID_LOG, "Log...", labels);
+    append_menu(view, ID_TS, tr(Text::MenuToggleTimestamps), labels);
+    append_menu(view, ID_CMD_TOGGLE, tr(Text::MenuToggleCmdBar), labels);
+    append_menu(view, ID_LOG, tr(Text::MenuLog), labels);
+    append_separator(view);
+    let lang = CreatePopupMenu();
+    append_menu(
+        lang,
+        ID_LANG_AUTO,
+        tr(if lang_pref == LangPref::Auto { Text::MenuLangAutoOn } else { Text::MenuLangAutoOff }),
+        labels,
+    );
+    append_menu(
+        lang,
+        ID_LANG_ZH,
+        tr(if lang_pref == LangPref::Zh { Text::MenuLangZhOn } else { Text::MenuLangZhOff }),
+        labels,
+    );
+    append_menu(
+        lang,
+        ID_LANG_EN,
+        tr(if lang_pref == LangPref::En { Text::MenuLangEnOn } else { Text::MenuLangEnOff }),
+        labels,
+    );
+    append_popup(view, lang, tr(Text::MenuLanguage), labels);
     let tools = CreatePopupMenu();
-    append_menu(tools, ID_SCRIPT, "Script Runner", labels);
-    append_menu(tools, ID_DATA, "Data Source", labels);
-    append_menu(tools, ID_TFTP, "TFTP Server", labels);
-    append_menu(tools, ID_CREDS, "Telnet Creds", labels);
-    append_menu(tools, ID_MACVAULT, "ONU 密码管理...", labels);
+    append_menu(tools, ID_SCRIPT, tr(Text::MenuScriptRunner), labels);
+    append_menu(tools, ID_DATA, tr(Text::MenuDataSource), labels);
+    append_menu(tools, ID_TFTP, tr(Text::MenuTftpServer), labels);
+    append_menu(tools, ID_CREDS, tr(Text::MenuTelnetCreds), labels);
+    append_menu(tools, ID_MACVAULT, tr(Text::MenuOnuVault), labels);
     append_menu(
         tools,
         ID_MACVAULT_TOGGLE,
-        if onu_vault_on {
-            "✓ 自动保存并填充 ONU 密码"
-        } else {
-            "   自动保存并填充 ONU 密码"
-        },
+        tr(if onu_vault_on { Text::MenuOnuVaultToggleOn } else { Text::MenuOnuVaultToggleOff }),
         labels,
     );
-    append_menu(tools, ID_NOTES, "Command Notes", labels);
-    append_menu(tools, ID_TOOLS_MANAGE, "External Tools...", labels);
-    append_menu(tools, ID_AI, "AI Assistant", labels);
+    append_menu(tools, ID_NOTES, tr(Text::MenuNotes), labels);
+    append_menu(tools, ID_TOOLS_MANAGE, tr(Text::MenuExtTools), labels);
+    append_menu(tools, ID_AI, tr(Text::MenuAi), labels);
     append_separator(tools);
-    append_menu(tools, ID_APPLOG_OPEN, "打开诊断日志文件夹", labels);
+    append_menu(tools, ID_APPLOG_OPEN, tr(Text::MenuAppLogOpen), labels);
     append_menu(
         tools,
         ID_APPLOG_TOGGLE,
-        if app_log_on {
-            "✓ 记录诊断日志 (app.log)"
-        } else {
-            "   记录诊断日志 (app.log)"
-        },
+        tr(if app_log_on { Text::MenuAppLogToggleOn } else { Text::MenuAppLogToggleOff }),
         labels,
     );
-    append_menu(tools, ID_BTN_ADD, "New Quick Button", labels);
-    append_popup(bar, file, "File", labels);
-    append_popup(bar, session, "Session", labels);
-    append_popup(bar, view, "View", labels);
-    append_popup(bar, tools, "Tools", labels);
+    append_menu(tools, ID_BTN_ADD, tr(Text::MenuNewQuickBtn), labels);
+    append_popup(bar, file, tr(Text::MenuFile), labels);
+    append_popup(bar, session, tr(Text::MenuSession), labels);
+    append_popup(bar, view, tr(Text::MenuView), labels);
+    append_popup(bar, tools, tr(Text::MenuTools), labels);
     bar
 }
 
@@ -4589,15 +4693,15 @@ fn log_file_in_dir(dir: &std::path::Path, name: &str) -> Result<std::path::PathB
         || name.starts_with('/')
         || name.starts_with('\\')
     {
-        return Err("Log file name is not valid".into());
+        return Err(omnicrt_native::i18n::pick("日志文件名无效", "Log file name is not valid").into());
     }
     let bytes = name.as_bytes();
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
-        return Err("Log file name is not valid".into());
+        return Err(omnicrt_native::i18n::pick("日志文件名无效", "Log file name is not valid").into());
     }
     let file = std::path::Path::new(&name)
         .file_name()
-        .ok_or_else(|| "Log file name is not valid".to_string())?;
+        .ok_or_else(|| omnicrt_native::i18n::pick("日志文件名无效", "Log file name is not valid").to_string())?;
     Ok(dir.join(file))
 }
 
@@ -4659,16 +4763,16 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
             match selected {
                 Some(TreeRef::Session(id)) => dialogs::session(hwnd, Some(&id), false),
                 Some(TreeRef::Folder(id)) if is_virtual_folder(&id) => {
-                    (*ptr).set_status("This group folder comes from session group names");
+                    (*ptr).set_status(omnicrt_native::i18n::pick("该分组目录来自会话的分组名", "This group folder comes from session group names"));
                 }
                 Some(TreeRef::Folder(id)) => dialogs::folder(hwnd, Some(&id)),
-                None => (*ptr).set_status("Select a session or folder"),
+                None => (*ptr).set_status(omnicrt_native::i18n::pick("请先选择一个会话或文件夹", "Select a session or folder")),
             }
         }
         Deferred::Delete => {
             if (*ptr).selected_tree.is_none() {
-                (*ptr).set_status("Select a session or folder");
-            } else if confirm(hwnd, "Delete the selected item?") {
+                (*ptr).set_status(omnicrt_native::i18n::pick("请先选择一个会话或文件夹", "Select a session or folder"));
+            } else if confirm(hwnd, omnicrt_native::i18n::pick("确定删除所选条目吗？", "Delete the selected item?")) {
                 (*ptr).delete_selected();
             }
         }
@@ -4679,8 +4783,8 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         }
         Deferred::BtnDel => {
             if (*ptr).selected_button_id.is_none() {
-                (*ptr).set_status("Choose a quick button to delete");
-            } else if confirm(hwnd, "Delete this quick button?") {
+                (*ptr).set_status(omnicrt_native::i18n::pick("请先选择要删除的快捷按钮", "Choose a quick button to delete"));
+            } else if confirm(hwnd, omnicrt_native::i18n::pick("确定删除这个快捷按钮吗？", "Delete this quick button?")) {
                 (*ptr).delete_button();
             }
         }
@@ -4700,10 +4804,10 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::CmdDel(id) => {
             let prompt = match find_node(&(*ptr).store.commands.items, &id) {
                 Some(CommandNode::Folder { name, .. }) => {
-                    format!("确定删除文件夹「{}」及其中的所有命令吗？", name)
+                    if omnicrt_native::i18n::is_zh() { format!("确定删除文件夹「{}」及其中的所有命令吗？", name) } else { format!("Delete folder \"{}\" and all commands inside it?", name) }
                 }
                 Some(CommandNode::Command { name, .. }) => {
-                    format!("确定删除命令「{}」吗？", name)
+                    if omnicrt_native::i18n::is_zh() { format!("确定删除命令「{}」吗？", name) } else { format!("Delete command \"{}\"?", name) }
                 }
                 None => return,
             };
@@ -4794,9 +4898,9 @@ impl App {
                 let enc = tab.session.encoding.clone();
                 tab.vault.reset(&enc);
             }
-            self.set_status("已关闭 ONU 密码自动保存与填充（已保存记录保留）");
+            self.set_status(omnicrt_native::i18n::pick("已关闭 ONU 密码自动保存与填充（已保存记录保留）", "ONU password auto-save and autofill disabled (saved records kept)"));
         } else {
-            self.set_status("已开启 ONU 密码自动保存与填充（下次连接生效）");
+            self.set_status(omnicrt_native::i18n::pick("已开启 ONU 密码自动保存与填充（下次连接生效）", "ONU password auto-save and autofill enabled (applies to next connection)"));
         }
     }
 
@@ -4813,7 +4917,7 @@ impl App {
             tab.status == ConnStatus::Connected,
             &tab.session.protocol,
         );
-        let text = format!("标签「{}」\r\n{}", tab.session.name, st.text);
+        let text = if omnicrt_native::i18n::is_zh() { format!("标签「{}」\r\n{}", tab.session.name, st.text) } else { format!("Tab \"{}\"\r\n{}", tab.session.name, st.text) };
         (text, st.device)
     }
 
@@ -4851,9 +4955,11 @@ impl App {
                 let msg = e.to_string();
                 omnicrt_native::applog::error(&format!("ONU password vault load failed: {msg}"));
                 self.vault_state = macvault_ui::VaultState::Broken(msg.clone());
-                self.set_status(&format!(
-                    "ONU 密码库加载失败（原文件已保留，未覆盖）：{msg}"
-                ));
+                self.set_status(&if omnicrt_native::i18n::is_zh() {
+                    format!("ONU 密码库加载失败（原文件已保留，未覆盖）：{msg}")
+                } else {
+                    format!("Failed to load ONU password vault (original file kept): {msg}")
+                });
             }
         }
     }
@@ -4911,7 +5017,7 @@ impl App {
         let current = match &self.vault_state {
             macvault_ui::VaultState::Loaded(v) => v.clone(),
             macvault_ui::VaultState::Broken(e) => return Err(e.clone()),
-            macvault_ui::VaultState::Unloaded => return Err("密码库未加载".into()),
+            macvault_ui::VaultState::Unloaded => return Err(omnicrt_native::i18n::pick("密码库未加载", "Password vault not loaded").into()),
         };
         let path = self.vault_path();
         let cipher = macvault_ui::onu_cipher();
@@ -4951,17 +5057,17 @@ impl App {
             _ => None,
         };
         let skip = if !self.onu_vault_enabled() {
-            Some("自动保存并填充已关闭，本次连接不记录".to_string())
+            Some(omnicrt_native::i18n::pick("自动保存并填充已关闭，本次连接不记录", "Auto-save and fill is off; not recording this connection").to_string())
         } else if port != 23 && port != 26 {
-            Some(format!("端口 {port} 不是 23/26，本次连接不记录"))
+            Some(if omnicrt_native::i18n::is_zh() { format!("端口 {port} 不是 23/26，本次连接不记录") } else { format!("Port {port} is not 23/26; not recording") })
         } else if endpoints.is_none() {
-            Some("连接地址不是 IPv4，无法按 MAC 记录".to_string())
+            Some(omnicrt_native::i18n::pick("连接地址不是 IPv4，无法按 MAC 记录", "Connection is not IPv4; cannot record by MAC").to_string())
         } else {
             self.ensure_vault_loaded();
             match &self.vault_state {
                 macvault_ui::VaultState::Loaded(_) => None,
-                macvault_ui::VaultState::Broken(e) => Some(format!("密码库无法读取，本次连接不记录：{e}")),
-                macvault_ui::VaultState::Unloaded => Some("密码库未加载，本次连接不记录".to_string()),
+                macvault_ui::VaultState::Broken(e) => Some(if omnicrt_native::i18n::is_zh() { format!("密码库无法读取，本次连接不记录：{e}") } else { format!("Vault unreadable; not recording: {e}") }),
+                macvault_ui::VaultState::Unloaded => Some(omnicrt_native::i18n::pick("密码库未加载，本次连接不记录", "Vault not loaded; not recording").to_string()),
             }
         };
         if let Some(reason) = skip {
@@ -5040,7 +5146,7 @@ impl App {
                 res.lookup.describe()
             ));
             let Some(mac) = res.lookup.mac.clone() else {
-                let hint = format!("ONU 密码：{}", res.lookup.describe());
+                let hint = if omnicrt_native::i18n::is_zh() { format!("ONU 密码：{}", res.lookup.describe_ui()) } else { format!("ONU Passwords: {}", res.lookup.describe_ui()) };
                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == res.tab_id) {
                     tab.vault.lookup = Some(res.lookup);
                     tab.vault.lookup_pending = false;
@@ -5121,10 +5227,11 @@ impl App {
                         let data = omnicrt_native::encoding::encode_text(&encoding, &text);
                         self.backend.send(BackendCmd::Input { id: tab_id, data });
                         if !mac.is_empty() {
-                            self.set_status(&format!(
-                                "已自动填充 ONU 密码（{} 端口 {}）",
-                                mac, port
-                            ));
+                            self.set_status(&if omnicrt_native::i18n::is_zh() {
+                                format!("已自动填充 ONU 密码（{} 端口 {}）", mac, port)
+                            } else {
+                                format!("Auto-filled ONU password ({} port {})", mac, port)
+                            });
                         }
                     }
                 }
@@ -5156,17 +5263,18 @@ impl App {
                                     let port = rec.port;
                                     self.sync_vault_sessions(&mac, port, Some(rec));
                                 }
-                                self.set_status(&format!(
-                                    "已保存 ONU 密码（{} 端口 {}）",
-                                    record.mac, record.port
-                                ));
+                                self.set_status(&if omnicrt_native::i18n::is_zh() {
+                                    format!("已保存 ONU 密码（{} 端口 {}）", record.mac, record.port)
+                                } else {
+                                    format!("Saved ONU password ({} port {})", record.mac, record.port)
+                                });
                             }
                             Err(e) => {
                                 if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
                                     let enc = tab.session.encoding.clone();
                                     tab.vault.reset(&enc);
                                 }
-                                self.set_status(&format!("保存 ONU 密码失败：{e}"));
+                                self.set_status(&if omnicrt_native::i18n::is_zh() { format!("保存 ONU 密码失败：{e}") } else { format!("Failed to save ONU password: {e}") });
                             }
                         },
                         Some(Err(Error::Conflict)) => {
@@ -5183,7 +5291,7 @@ impl App {
                                 let enc = tab.session.encoding.clone();
                                 tab.vault.reset(&enc);
                             }
-                            self.set_status(&format!("保存 ONU 密码失败：{e}"));
+                            self.set_status(&if omnicrt_native::i18n::is_zh() { format!("保存 ONU 密码失败：{e}") } else { format!("Failed to save ONU password: {e}") });
                         }
                         None => {}
                     }
@@ -5242,7 +5350,7 @@ unsafe fn process_pending_vault_update(ptr: *mut App) {
     };
 
     let prompt = macvault_ui::format_update_prompt(&item.old, &item.new);
-    let title = wide_z("更新 ONU 密码");
+    let title = wide_z(omnicrt_native::i18n::pick("更新 ONU 密码", "Update ONU Password"));
     let body = wide_z(&prompt);
     let answer = MessageBoxW(
         hwnd,
@@ -5270,17 +5378,18 @@ unsafe fn process_pending_vault_update(ptr: *mut App) {
                         let port = updated.port;
                         app.vault_state = macvault_ui::VaultState::Loaded(next);
                         app.sync_vault_sessions(&mac, port, Some(updated));
-                        app.set_status(&format!(
-                            "已更新 ONU 密码（{} 端口 {}）",
-                            mac, port
-                        ));
+                        app.set_status(&if omnicrt_native::i18n::is_zh() {
+                            format!("已更新 ONU 密码（{} 端口 {}）", mac, port)
+                        } else {
+                            format!("Updated ONU password ({} port {})", mac, port)
+                        });
                     }
                     Err(e) => {
-                        app.set_status(&format!("更新 ONU 密码失败：{e}"));
+                        app.set_status(&if omnicrt_native::i18n::is_zh() { format!("更新 ONU 密码失败：{e}") } else { format!("Failed to update ONU password: {e}") });
                     }
                 },
                 Err(_) => {
-                    app.set_status("ONU 密码记录已变更或被删除，请在「ONU 密码管理」中检查");
+                    app.set_status(omnicrt_native::i18n::pick("ONU 密码记录已变更或被删除，请在「ONU 密码管理」中检查", "ONU password record changed or was deleted; check ONU Password Manager"));
                 }
             }
         }
@@ -5289,10 +5398,11 @@ unsafe fn process_pending_vault_update(ptr: *mut App) {
             "ONU {} port {}: update declined; previous credentials kept",
             item.new.mac, item.new.port
         ));
-        app.set_status(&format!(
-            "已保留原有 ONU 密码（{} 端口 {}）",
-            item.new.mac, item.new.port
-        ));
+        app.set_status(&if omnicrt_native::i18n::is_zh() {
+            format!("已保留原有 ONU 密码（{} 端口 {}）", item.new.mac, item.new.port)
+        } else {
+            format!("Kept previous ONU password ({} port {})", item.new.mac, item.new.port)
+        });
     }
 
     if !app.pending_vault_updates.is_empty() {

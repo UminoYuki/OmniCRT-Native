@@ -315,7 +315,7 @@ pub fn build_unified_rows(
     let root_expanded = filtering || cmd_root_expanded;
     out.push(UnifiedRow {
         key: CMD_ROOT_KEY.to_string(),
-        name: "命令管理".to_string(),
+        name: crate::i18n::tr(crate::i18n::Text::CmdMgrRoot).to_string(),
         depth: 0,
         kind: UnifiedRowKind::CmdRoot {
             expanded: root_expanded,
@@ -328,9 +328,9 @@ pub fn build_unified_rows(
             out.push(UnifiedRow {
                 key: CMD_EMPTY_HINT_KEY.to_string(),
                 name: if filtering {
-                    "无匹配命令".to_string()
+                    crate::i18n::tr(crate::i18n::Text::CmdMgrNoMatch).to_string()
                 } else {
-                    "暂无命令 · 点上方 + 或右键新建".to_string()
+                    crate::i18n::tr(crate::i18n::Text::CmdMgrEmpty).to_string()
                 },
                 depth: 1,
                 kind: UnifiedRowKind::CmdEmptyHint,
@@ -481,13 +481,13 @@ pub fn paste_session(
     clip: &SidebarClipboard,
 ) -> Result<String, String> {
     let SidebarClipboard::Session { session, is_cut } = clip else {
-        return Err("剪贴板中没有会话".into());
+        return Err(crate::i18n::pick("剪贴板中没有会话", "No session in clipboard").into());
     };
     if !target.is_empty()
         && virtual_group_name(target).is_none()
         && !store.folders.iter().any(|f| f.id == target)
     {
-        return Err("目标文件夹已不存在".into());
+        return Err(crate::i18n::pick("目标文件夹已不存在", "Target folder no longer exists").into());
     }
     if let Some(group) = virtual_group_name(target) {
         // A virtual group disappears when its last session leaves it.
@@ -498,7 +498,7 @@ pub fn paste_session(
             .iter()
             .any(|f| f.name.eq_ignore_ascii_case(group));
         if !exists || group.is_empty() {
-            return Err("目标分组已不存在".into());
+            return Err(crate::i18n::pick("目标分组已不存在", "Target group no longer exists").into());
         }
     }
 
@@ -517,7 +517,7 @@ pub fn paste_session(
     let id;
     if *is_cut {
         let Some(i) = index else {
-            return Err("剪切的会话已不存在".into());
+            return Err(crate::i18n::pick("剪切的会话已不存在", "Cut session no longer exists").into());
         };
         place(&mut store.sessions[i]);
         id = store.sessions[i].id.clone();
@@ -534,7 +534,7 @@ pub fn paste_session(
         } else {
             copy.name.clone()
         };
-        let first = format!("{base} - 副本");
+        let first = if crate::i18n::is_zh() { format!("{base} - 副本") } else { format!("{base} - Copy") };
         let mut name = first.clone();
         let mut n = 2;
         while store.sessions.iter().any(|s| s.name == name) {
@@ -557,7 +557,7 @@ pub fn paste_session(
     }
     if let Err(e) = store.save_sessions() {
         store.sessions = before;
-        return Err(format!("保存会话失败：{e}"));
+        return Err(if crate::i18n::is_zh() { format!("保存会话失败：{e}") } else { format!("Failed to save sessions: {e}") });
     }
     Ok(id)
 }

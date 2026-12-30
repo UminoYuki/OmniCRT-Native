@@ -491,7 +491,7 @@ impl App {
         if let Some(text) = self.selection_text() {
             let text = text.replace("\r\n", "\n").replace('\n', "\r\n");
             clipboard_set(self.hwnd, &text);
-            self.set_status("Copied selection");
+            self.set_status(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CopiedSelection));
         }
     }
 
@@ -560,11 +560,15 @@ impl App {
 }
 
 fn paint_welcome(hdc: HDC, w: i32, h: i32, theme: &omnicrt_native::theme::Theme, font: HFONT) {
-    let lines = [
-        "OmniCRT Native · 极速原生终端",
-        "双击左侧会话或点击 Quick Connect 开始连接",
-        "Ctrl+Shift+C 复制    右键粘贴    Ctrl+W 关闭标签",
-    ];
+        let subtitle = format!(
+            "OmniCRT Native · {}",
+            omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::AppSubtitle)
+        );
+        let lines = [
+            subtitle.as_str(),
+            omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::WelcomeLine1),
+            omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::WelcomeLine2),
+        ];
     unsafe {
         SelectObject(hdc, font as HGDIOBJ);
         SetBkMode(hdc, TRANSPARENT as i32);

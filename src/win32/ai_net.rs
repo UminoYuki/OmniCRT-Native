@@ -28,16 +28,29 @@ impl Drop for Handle {
     }
 }
 
-fn last_err(step: &str) -> String {
+fn last_err(step_zh: &str, step_en: &str) -> String {
     let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
-    let hint = match code {
-        12002 => "请求超时",
-        12007 => "域名解析失败",
-        12029 | 12030 => "无法连接到服务器（检查网络/代理或本机模型是否已启动）",
-        12175 | 12045 | 12038 | 12037 => "TLS 证书校验失败",
-        _ => "",
-    };
-    format!("{step} 失败（错误码 {code}）{hint}")
+    if omnicrt_native::i18n::is_zh() {
+        let hint = match code {
+            12002 => "请求超时",
+            12007 => "域名解析失败",
+            12029 | 12030 => "无法连接到服务器（检查网络/代理或本机模型是否已启动）",
+            12175 | 12045 | 12038 | 12037 => "TLS 证书校验失败",
+            _ => "",
+        };
+        let hint = if hint.is_empty() { String::new() } else { format!("：{hint}") };
+        format!("{step_zh} 失败（错误码 {code}）{hint}")
+    } else {
+        let hint = match code {
+            12002 => "request timed out",
+            12007 => "DNS lookup failed",
+            12029 | 12030 => "cannot connect to server (check network/proxy or local model)",
+            12175 | 12045 | 12038 | 12037 => "TLS certificate verification failed",
+            _ => "",
+        };
+        let hint = if hint.is_empty() { String::new() } else { format!(": {hint}") };
+        format!("{step_en} failed (error {code}){hint}")
+    }
 }
 
 /// POST JSON and return (status, body). `bearer` may be empty for local models.
@@ -52,13 +65,13 @@ pub fn post_json(ep: &Endpoint, bearer: &str, body: &str) -> Result<(u32, String
             0,
         ));
         if session.0.is_null() {
-            return Err(last_err("初始化网络"));
+            return Err(last_err("初始化网络", "Initialize network"));
         }
         WinHttpSetTimeouts(session.0, 10_000, 15_000, 30_000, 120_000);
         let host = wz(&ep.host);
         let connect = Handle(WinHttpConnect(session.0, host.as_ptr(), ep.port as _, 0));
         if connect.0.is_null() {
-            return Err(last_err("连接"));
+            return Err(last_err("连接", "Connect"));
         }
         let verb = wz("POST");
         let path = wz(&ep.path);
@@ -73,7 +86,7 @@ pub fn post_json(ep: &Endpoint, bearer: &str, body: &str) -> Result<(u32, String
             flags as _,
         ));
         if request.0.is_null() {
-            return Err(last_err("创建请求"));
+            return Err(last_err("创建请求", "Create request"));
         }
         let mut headers = String::from("Content-Type: application/json; charset=utf-8\r\nAccept: application/json\r\n");
         if !bearer.is_empty() {
@@ -95,10 +108,10 @@ pub fn post_json(ep: &Endpoint, bearer: &str, body: &str) -> Result<(u32, String
         // Wipe the header copy that held the key.
         drop(headers);
         if ok == 0 {
-            return Err(last_err("发送请求"));
+            return Err(last_err("发送请求", "Send request"));
         }
         if WinHttpReceiveResponse(request.0, null_mut()) == 0 {
-            return Err(last_err("接收响应"));
+            return Err(last_err("接收响应", "Receive response"));
         }
         let mut status: u32 = 0;
         let mut size = std::mem::size_of::<u32>() as u32;
@@ -114,7 +127,7 @@ pub fn post_json(ep: &Endpoint, bearer: &str, body: &str) -> Result<(u32, String
         loop {
             let mut avail: u32 = 0;
             if WinHttpQueryDataAvailable(request.0, &mut avail) == 0 {
-                return Err(last_err("读取响应"));
+                return Err(last_err("读取响应", "Read response"));
             }
             if avail == 0 {
                 break;
@@ -129,11 +142,11 @@ pub fn post_json(ep: &Endpoint, bearer: &str, body: &str) -> Result<(u32, String
                 &mut read,
             ) == 0
             {
-                return Err(last_err("读取响应"));
+                return Err(last_err("读取响应", "Read response"));
             }
             out.truncate(start + read as usize);
             if out.len() > MAX_RESPONSE {
-                return Err("响应过大，已中止".into());
+                return Err(omnicrt_native::i18n::pick("响应过大，已中止", "Response too large; aborted").into());
             }
             if read == 0 {
                 break;

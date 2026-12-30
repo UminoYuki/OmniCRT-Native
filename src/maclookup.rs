@@ -16,12 +16,29 @@ pub struct MacLookup {
 }
 
 impl MacLookup {
-    /// Short text for the password manager's status line.
+    /// Stable text for app.log.
     pub fn describe(&self) -> String {
         match (&self.mac, self.failure) {
-            (Some(mac), _) => format!("{} → {}，设备 MAC {}", self.local, self.peer, mac),
-            (None, Some(f)) => format!("{} → {}，{}", self.local, self.peer, f.message()),
-            (None, None) => format!("{} → {}，未识别到设备 MAC", self.local, self.peer),
+            (Some(mac), _) => format!("{} -> {}, MAC {}", self.local, self.peer, mac),
+            (None, Some(f)) => format!("{} -> {}, {:?}", self.local, self.peer, f),
+            (None, None) => format!("{} -> {}, MAC not resolved", self.local, self.peer),
+        }
+    }
+
+    /// Localized short text for the password manager's status line.
+    pub fn describe_ui(&self) -> String {
+        if crate::i18n::is_zh() {
+            match (&self.mac, self.failure) {
+                (Some(mac), _) => format!("{} → {}，设备 MAC {}", self.local, self.peer, mac),
+                (None, Some(f)) => format!("{} → {}，{}", self.local, self.peer, f.message()),
+                (None, None) => format!("{} → {}，未识别到设备 MAC", self.local, self.peer),
+            }
+        } else {
+            match (&self.mac, self.failure) {
+                (Some(mac), _) => format!("{} -> {}, device MAC {}", self.local, self.peer, mac),
+                (None, Some(f)) => format!("{} -> {}, {}", self.local, self.peer, f.message()),
+                (None, None) => format!("{} -> {}, device MAC not resolved", self.local, self.peer),
+            }
         }
     }
 }

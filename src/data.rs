@@ -555,7 +555,7 @@ impl Store {
             } else if let Ok(list) = serde_json::from_str::<Vec<NoteEntry>>(trimmed) {
                 (list, Vec::new())
             } else {
-                return Err("JSON 格式无效，需为 OmniCRT 笔记导出文件或笔记数组".into());
+                return Err(crate::i18n::pick("JSON 格式无效，需为 OmniCRT 笔记导出文件或笔记数组", "Invalid JSON; expected an OmniCRT notes export or JSON array").into());
             };
 
         let mut added = 0usize;

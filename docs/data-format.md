@@ -16,6 +16,7 @@ See `config.example.json`.
 |---|---|---|
 | `dataDir` | string | Data directory. Relative paths resolve against the folder that contains `config.json`. |
 | `theme` | string | App-wide theme: `crt-green`, `amber`, `dark` (default), `dracula`, or `light`. Saved immediately when changed in the toolbar. |
+| `language` | string | UI language preference: `"auto"` (default, follows Windows UI language — Chinese uses Simplified Chinese, otherwise English), `"zh"` (Simplified Chinese), or `"en"` (English). Switched live from **Menu → View → 语言 / Language**. |
 | `fontSize` | number | Default terminal font size. |
 | `sidebarCollapsed` | bool | Left sidebar visibility. |
 | `quickButtonGroup` | string | Last selected quick-button group (`All`, `Cisco`, …). |

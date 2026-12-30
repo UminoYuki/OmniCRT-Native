@@ -36,7 +36,12 @@ fn verify_pin(
             #[cfg(all(windows, not(test)))]
             {
                 use windows_sys::Win32::UI::WindowsAndMessaging::*;
-                let msg: Vec<u16> = format!("SSH 服务器公钥已改变，已拒绝连接。\n{endpoint}\n\n原指纹\n{old}\n\n新指纹\n{fingerprint}\n\n请联系管理员核实。").encode_utf16().chain([0]).collect();
+                let msg_s = if crate::i18n::is_zh() {
+                    format!("SSH 服务器公钥已改变，已拒绝连接。\n{endpoint}\n\n原指纹\n{old}\n\n新指纹\n{fingerprint}\n\n请联系管理员核实。")
+                } else {
+                    format!("SSH host key has changed; connection refused.\n{endpoint}\n\nPrevious fingerprint\n{old}\n\nNew fingerprint\n{fingerprint}\n\nPlease verify with your administrator.")
+                };
+                let msg: Vec<u16> = msg_s.encode_utf16().chain([0]).collect();
                 unsafe {
                     MessageBoxW(
                         std::ptr::null_mut(),
@@ -82,7 +87,12 @@ fn verify_pin(
 #[cfg(windows)]
 fn confirm_key(endpoint: &str, fingerprint: &str) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
-    let text: Vec<u16> = format!("首次连接 {endpoint}\n\n服务器公钥指纹\n{fingerprint}\n\n请通过可信渠道核对指纹。确认一致并保存吗？").encode_utf16().chain([0]).collect();
+    let text_s = if crate::i18n::is_zh() {
+        format!("首次连接 {endpoint}\n\n服务器公钥指纹\n{fingerprint}\n\n请通过可信渠道核对指纹。确认一致并保存吗？")
+    } else {
+        format!("First connection to {endpoint}\n\nServer host key fingerprint\n{fingerprint}\n\nVerify this fingerprint via a trusted channel. Trust and save it?")
+    };
+    let text: Vec<u16> = text_s.encode_utf16().chain([0]).collect();
     unsafe {
         MessageBoxW(
             std::ptr::null_mut(),

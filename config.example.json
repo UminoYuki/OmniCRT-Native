@@ -1,6 +1,7 @@
 {
   "dataDir": "data",
   "theme": "dark",
+  "language": "auto",
   "fontSize": 14.0,
   "sidebarCollapsed": false,
   "quickButtonGroup": "All",

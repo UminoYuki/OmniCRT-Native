@@ -46,11 +46,11 @@ unsafe extern "system" fn button_proc(
                         let tip = if id == ID_CM_SEND
                             && matches!(app.selected_tree, Some(TreeRef::Session(_)))
                         {
-                            "连接会话"
+                            omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::TipConnect)
                         } else if id == ID_CM_PROPS
                             && matches!(app.selected_tree, Some(TreeRef::Folder(_)))
                         {
-                            "重命名文件夹"
+                            omnicrt_native::i18n::pick("重命名文件夹", "Rename Folder")
                         } else {
                             tip
                         };
@@ -224,7 +224,7 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
     }
 }
 
-fn button_label(app: &App, id: i32) -> String {
+pub(super) fn button_label(app: &App, id: i32) -> String {
     if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {
         let idx = (id - ID_BTN_BASE) as usize;
         if let Some((_, button_id)) = app.quick_btns.get(idx) {
@@ -233,43 +233,42 @@ fn button_label(app: &App, id: i32) -> String {
             }
         }
     }
+    use omnicrt_native::i18n::{tr, Text};
     match id {
         ID_SIDEBAR => "☰".into(),
-        ID_MENU => "Menu".into(),
-        ID_QUICK => "Quick Connect".into(),
-        ID_RECONNECT => "Reconnect".into(),
-        ID_DISCONNECT => "Disconnect".into(),
+        ID_MENU => tr(Text::TbMenu).into(),
+        ID_QUICK => tr(Text::TbQuickConnect).into(),
+        ID_RECONNECT => tr(Text::TbReconnect).into(),
+        ID_DISCONNECT => tr(Text::TbDisconnect).into(),
         ID_LOG => {
             if app.active().map(|t| t.logging).unwrap_or(false) {
-                "Log: ON".into()
+                tr(Text::TbLogOn).into()
             } else {
-                "Log".into()
+                tr(Text::TbLog).into()
             }
         }
-        ID_TS => "Timestamps".into(),
-        ID_SCRIPT => "Script".into(),
-        ID_DATA => "Data".into(),
+        ID_TS => tr(Text::TbTimestamps).into(),
+        ID_SCRIPT => tr(Text::TbScript).into(),
+        ID_DATA => tr(Text::TbData).into(),
         ID_TFTP => {
             if app.tftp_running() {
-                "TFTP: ON".into()
+                tr(Text::TbTftpOn).into()
             } else {
-                "TFTP".into()
+                tr(Text::TbTftp).into()
             }
         }
-        ID_CREDS => "Creds".into(),
-        ID_MACVAULT_BTN => "Passwords".into(),
-        ID_NOTES => "Notes".into(),
-        ID_AI => "AI".into(),
-        ID_TOOLS => "Tools".into(),
-        ID_CMD_SEND => "Send".into(),
-        ID_CMD_CLEAR => "Clear".into(),
-        ID_ADD_SESSION => "+Session".into(),
-        ID_ADD_FOLDER => "+Folder".into(),
-        ID_EDIT => "Edit".into(),
-        ID_DELETE => "Del".into(),
+        ID_CREDS => tr(Text::TbCreds).into(),
+        ID_MACVAULT_BTN => tr(Text::TbPasswords).into(),
+        ID_NOTES => tr(Text::TbNotes).into(),
+        ID_AI => tr(Text::TbAi).into(),
+        ID_TOOLS => tr(Text::TbTools).into(),
+        ID_CMD_SEND => tr(Text::CmdSend).into(),
+        ID_CMD_CLEAR => tr(Text::CmdClear).into(),
+        ID_ADD_SESSION => tr(Text::SideAddSession).into(),
+        ID_ADD_FOLDER => tr(Text::SideAddFolder).into(),
+        ID_EDIT | ID_BTN_EDIT => tr(Text::SideEdit).into(),
+        ID_DELETE | ID_BTN_DEL => tr(Text::SideDel).into(),
         ID_BTN_ADD => "+".into(),
-        ID_BTN_EDIT => "Edit".into(),
-        ID_BTN_DEL => "Del".into(),
         _ => String::new(),
     }
 }
@@ -282,14 +281,15 @@ fn is_cmd_icon_button(id: i32) -> bool {
 }
 
 pub(super) fn cmd_toolbar_tooltip(id: i32) -> Option<&'static str> {
+    let p = omnicrt_native::i18n::pick;
     match id {
-        ID_CM_SEND => Some("发送命令到活动会话"),
-        ID_CM_NEW => Some("新建命令"),
-        ID_CM_CUT => Some("剪切 (Ctrl+X)"),
-        ID_CM_COPY => Some("复制 (Ctrl+C)"),
-        ID_CM_PASTE => Some("粘贴 (Ctrl+V)"),
-        ID_CM_DEL => Some("删除 (Del)"),
-        ID_CM_PROPS => Some("属性"),
+        ID_CM_SEND => Some(p("发送命令到活动会话", "Send command to active tab")),
+        ID_CM_NEW => Some(p("新建命令", "New Command")),
+        ID_CM_CUT => Some(p("剪切 (Ctrl+X)", "Cut (Ctrl+X)")),
+        ID_CM_COPY => Some(p("复制 (Ctrl+C)", "Copy (Ctrl+C)")),
+        ID_CM_PASTE => Some(p("粘贴 (Ctrl+V)", "Paste (Ctrl+V)")),
+        ID_CM_DEL => Some(p("删除 (Del)", "Delete (Del)")),
+        ID_CM_PROPS => Some(p("属性", "Properties")),
         _ => None,
     }
 }

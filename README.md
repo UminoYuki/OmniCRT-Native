@@ -7,7 +7,7 @@ Designed as a small-binary replacement for an Electron-based SecureCRT-style cli
 
 **OmniCRT Native** is a Windows x64 desktop application (`x86_64-pc-windows-msvc`).
 It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
-The current version (`v0.5.8`) is shown in the top-left window title bar.
+The current version (`v0.5.9`) is shown in the top-left window title bar.
 
 ## Features
 
@@ -25,7 +25,7 @@ The current version (`v0.5.8`) is shown in the top-left window title bar.
 - **External Tools Launcher (`Tools`)** stored in `<dataDir>/tools.json`: pick any local executable/script via file dialog, launch with one click from a dark dropdown menu (with the tool's folder as working directory), or manage entries in a modeless manager window.
 - **Built-in network tools & active toolbar indicators**: `TFTP`, `Creds`, `Notes`, `Tools`, and `AI` buttons highlight when open/running (matching `Log: ON`). Both **TFTP Server** (RFC 1350 + `blksize`/`tsize`/`timeout`) and **Telnet Creds** (`Fault diagnosis` parser) are modeless and minimizable. Minimizing TFTP, Creds, Tools, or a floating Notes or AI window hides it without losing its contents; its toolbar button stays highlighted and restores the window. Dialogs and the Creds window open centered on the main window.
 - **AI Assistant (`AI`)**: search commands, parse device output, or ask freely through any OpenAI-compatible API (built-in presets for Zhipu GLM, Groq, Gemini, OpenRouter, SiliconFlow, local Ollama and DeepSeek). A device picker (or free-text model such as `Huawei S7700 V200R010`) keeps answers to that model's syntax. Only the input box is sent, after local redaction of IPs, MACs, serials, emails, secrets and account values (restored locally in the answer), a hard block on private keys, certificates, PuTTY key files and long blobs, and a send preview. Custom redaction words (for example customer or site names) replace user-defined text; the send preview also shows the receiving endpoint and where the data goes, and a safety notice explains the rules. Remote endpoints must be `https://`. API keys are DPAPI-encrypted per provider. Answers can be copied, filled into the Command Bar (never auto-sent) or saved as a note. The panel floats or docks right like Notes; settings collapse behind a one-line summary with a connection test.
-- Dual-mode logger (`raw` / `clean` / `both`) under `<dataDir>/logs/YYYY-MM-DD/`, anti-idle, on-screen per-line `[HH:mm:ss.SSS]` arrival timestamps, five built-in app-wide themes, and built-in script runner (`send`, `waitFor`, `readUntil`, `sleep`, `log`).
+- Dual-mode logger (`raw` / `clean` / `both`) under `<dataDir>/logs/YYYY-MM-DD/`, anti-idle, on-screen per-line `[HH:mm:ss.SSS]` arrival timestamps, five built-in app-wide themes, live Simplified Chinese / English UI switching (`Menu → View → 语言 / Language`, persisted in `config.json` as `language`), and built-in script runner (`send`, `waitFor`, `readUntil`, `sleep`, `log`).
 - A disconnected or failed tab shows `[Disconnected — press Enter to reconnect]`. Enter reconnects that tab, including when focus is not already inside the terminal.
 
 ## Architecture and size
@@ -34,7 +34,7 @@ The current version (`v0.5.8`) is shown in the top-left window title bar.
 |---|---|---|
 | Runtime | Chromium + Node.js | Native Rust, Win32 + GDI |
 | Typical idle RAM | 150–400 MB | Low-memory native Working Set (~5–20 MB) |
-| Binary | 80–200 MB unpacked | ~2.76 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.5.8) |
+| Binary | 80–200 MB unpacked | ~2.76 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.5.9) |
 | SSH | Native addon or JS | `russh` with the `ring` backend (no OpenSSL, no aws-lc) |
 
 Release profile: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols, `panic = "abort"`. SSH and Telnet share one lazily started Tokio thread (`net-io`). `scrollbackLines` in `config.json` defaults to 1500 and is clamped to 100–50000.

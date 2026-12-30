@@ -24,10 +24,13 @@ impl AiMode {
         }
     }
     pub fn label(self) -> &'static str {
-        match self {
-            AiMode::Search => "搜索命令",
-            AiMode::Parse => "解析输出",
-            AiMode::Ask => "自由提问",
+        match (self, crate::i18n::current()) {
+            (AiMode::Search, crate::i18n::Lang::Zh) => "搜索命令",
+            (AiMode::Parse, crate::i18n::Lang::Zh) => "解析输出",
+            (AiMode::Ask, crate::i18n::Lang::Zh) => "自由提问",
+            (AiMode::Search, crate::i18n::Lang::En) => "Search Cmds",
+            (AiMode::Parse, crate::i18n::Lang::En) => "Parse Output",
+            (AiMode::Ask, crate::i18n::Lang::En) => "Free Ask",
         }
     }
 }
@@ -111,6 +114,25 @@ pub const AI_DEVICES: &[&str] = &[
     "Linux / BusyBox",
 ];
 
+pub const AI_DEVICES_EN: &[&str] = &[
+    "Any (auto)",
+    "Huawei OLT (MA5600T/MA5800)",
+    "Huawei Switch (S-Series VRP)",
+    "Huawei Router (AR/NE VRP)",
+    "ZTE OLT (C300/C600 ZXAN)",
+    "FiberHome OLT (AN5516/AN6000)",
+    "Huawei ONT/ONU (Telnet)",
+    "ZTE ONT/ONU (Telnet)",
+    "H3C Switch/Router (Comware)",
+    "Ruijie (RGOS)",
+    "Cisco IOS/IOS-XE",
+    "Linux / BusyBox",
+];
+
+pub fn ai_devices() -> &'static [&'static str] {
+    if crate::i18n::is_zh() { AI_DEVICES } else { AI_DEVICES_EN }
+}
+
 /// Normalise the device text: drop the "any" entry, newlines and excess length.
 pub fn clean_device(device: &str) -> String {
     let d: String = device
@@ -120,7 +142,7 @@ pub fn clean_device(device: &str) -> String {
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    if d.is_empty() || d == AI_DEVICES[0] {
+    if d.is_empty() || d == AI_DEVICES[0] || d == AI_DEVICES_EN[0] {
         return String::new();
     }
     d.chars().take(60).collect()
@@ -159,13 +181,24 @@ pub enum Blocked {
 
 impl Blocked {
     pub fn message(&self) -> String {
-        match self {
-            Blocked::Empty => "输入为空".into(),
-            Blocked::TooLong { chars, max } => {
-                format!("输入 {chars} 字，超过单次上限 {max} 字，请删减后再发")
+        if crate::i18n::is_zh() {
+            match self {
+                Blocked::Empty => "输入为空".into(),
+                Blocked::TooLong { chars, max } => {
+                    format!("输入 {chars} 字，超过单次上限 {max} 字，请删减后再发")
+                }
+                Blocked::PrivateKey => "检测到私钥/证书内容，已拒绝发送".into(),
+                Blocked::LongBlob => "检测到超长编码串（疑似密钥、配置导出或固件数据），已拒绝发送".into(),
             }
-            Blocked::PrivateKey => "检测到私钥/证书内容，已拒绝发送".into(),
-            Blocked::LongBlob => "检测到超长编码串（疑似密钥、配置导出或固件数据），已拒绝发送".into(),
+        } else {
+            match self {
+                Blocked::Empty => "Input is empty".into(),
+                Blocked::TooLong { chars, max } => {
+                    format!("Input has {chars} chars, exceeding the {max}-char limit. Shorten it and try again.")
+                }
+                Blocked::PrivateKey => "Private key or certificate detected; sending blocked.".into(),
+                Blocked::LongBlob => "Very long encoded blob detected (possible key, config export, or firmware); sending blocked.".into(),
+            }
         }
     }
 }
@@ -798,114 +831,194 @@ fn is_local_host(h: &str) -> bool {
 #[derive(Debug, Clone, Copy)]
 pub struct AiPreset {
     pub label: &'static str,
+    pub label_en: &'static str,
     pub base: &'static str,
     pub model: &'static str,
     pub key_url: &'static str,
     pub note: &'static str,
+    pub note_en: &'static str,
+}
+
+impl AiPreset {
+    pub fn display_label(&self) -> &'static str {
+        if crate::i18n::is_zh() { self.label } else { self.label_en }
+    }
+    pub fn display_note(&self) -> &'static str {
+        if crate::i18n::is_zh() { self.note } else { self.note_en }
+    }
 }
 
 pub const AI_PRESETS: &[AiPreset] = &[
     AiPreset {
         label: "智谱 GLM（免费）",
+        label_en: "Zhipu GLM (Free)",
         base: "https://open.bigmodel.cn/api/paas/v4",
         model: "glm-4.7-flash",
         key_url: "https://open.bigmodel.cn/usercenter/apikeys",
         note: "GLM-4.7-Flash 免费，中文和网络设备命令表现好",
+        note_en: "GLM-4.7-Flash is free; strong on Chinese and network commands",
     },
     AiPreset {
         label: "Groq（免费额度）",
+        label_en: "Groq (Free tier)",
         base: "https://api.groq.com/openai/v1",
         model: "openai/gpt-oss-120b",
         key_url: "https://console.groq.com/keys",
         note: "免费档约每模型 10 次/分、100 次/天，速度很快",
+        note_en: "Free tier ~10 req/min, 100 req/day per model; very fast",
     },
     AiPreset {
         label: "Google Gemini（免费额度）",
+        label_en: "Google Gemini (Free tier)",
         base: "https://generativelanguage.googleapis.com/v1beta/openai/",
         model: "gemini-3.5-flash-lite",
         key_url: "https://aistudio.google.com/apikey",
         note: "免费档数据可能被用于训练，别贴敏感配置",
+        note_en: "Free tier may be used for training; avoid sensitive configs",
     },
     AiPreset {
         label: "OpenRouter（:free 模型）",
+        label_en: "OpenRouter (:free models)",
         base: "https://openrouter.ai/api/v1",
         model: "openrouter/free",
         key_url: "https://openrouter.ai/keys",
         note: "openrouter/free 自动挑免费模型；未充值每天约 50 次",
+        note_en: "openrouter/free picks free models automatically; ~50 req/day",
     },
     AiPreset {
         label: "硅基流动（免费小模型）",
+        label_en: "SiliconFlow (Free small models)",
         base: "https://api.siliconflow.cn/v1",
         model: "Qwen/Qwen3-8B",
         key_url: "https://cloud.siliconflow.cn/account/ak",
         note: "免费模型需实名；带 Pro/ 前缀的模型收费",
+        note_en: "Free models require verification; Pro/ models are paid",
     },
     AiPreset {
         label: "Ollama 本机（离线）",
+        label_en: "Ollama Local (Offline)",
         base: "http://127.0.0.1:11434/v1",
         model: "qwen2.5:7b",
         key_url: "https://ollama.com/download",
         note: "数据不出本机，Key 留空；先 ollama pull qwen2.5:7b",
+        note_en: "Data stays local, leave Key empty; run ollama pull qwen2.5:7b",
     },
     AiPreset {
         label: "DeepSeek（付费）",
+        label_en: "DeepSeek (Paid)",
         base: "https://api.deepseek.com/v1",
         model: "deepseek-chat",
         key_url: "https://platform.deepseek.com/api_keys",
         note: "按量付费，价格便宜",
+        note_en: "Pay-as-you-go, low cost",
     },
 ];
 
 /// Where data sent to `base` ends up, in one line for the UI.
 pub fn data_destination(base: &str) -> String {
+    let zh = crate::i18n::is_zh();
     let Ok(e) = parse_endpoint(base) else {
-        return "未配置接口".into();
+        return if zh { "未配置接口" } else { "Endpoint not configured" }.into();
     };
     if e.is_local() {
-        return "本机模型，数据不出这台电脑".into();
+        return if zh {
+            "本机模型，数据不出这台电脑"
+        } else {
+            "Local model; data never leaves this PC"
+        }
+        .into();
     }
     let h = e.host.to_ascii_lowercase();
-    let known: &[(&str, &str)] = &[
-        ("bigmodel.cn", "智谱 AI（国内云服务）"),
-        ("groq.com", "Groq（境外云服务）"),
-        ("googleapis.com", "Google Gemini（境外云服务；免费档数据可能被用于训练模型）"),
-        ("openrouter.ai", "OpenRouter（境外云服务，会转发给实际模型的提供方）"),
-        ("siliconflow.cn", "硅基流动（国内云服务）"),
-        ("deepseek.com", "DeepSeek（国内云服务）"),
+    let known: &[(&str, &str, &str)] = &[
+        ("bigmodel.cn", "智谱 AI（国内云服务）", "Zhipu AI (China cloud)"),
+        ("groq.com", "Groq（境外云服务）", "Groq (cloud service)"),
+        (
+            "googleapis.com",
+            "Google Gemini（境外云服务；免费档数据可能被用于训练模型）",
+            "Google Gemini (cloud; free tier data may be used for training)",
+        ),
+        (
+            "openrouter.ai",
+            "OpenRouter（境外云服务，会转发给实际模型的提供方）",
+            "OpenRouter (cloud; forwards requests to model providers)",
+        ),
+        ("siliconflow.cn", "硅基流动（国内云服务）", "SiliconFlow (China cloud)"),
+        ("deepseek.com", "DeepSeek（国内云服务）", "DeepSeek (China cloud)"),
     ];
-    for (suffix, label) in known {
+    for (suffix, label_zh, label_en) in known {
         if h == *suffix || h.ends_with(&format!(".{suffix}")) {
-            return (*label).to_string();
+            return if zh { *label_zh } else { *label_en }.to_string();
         }
     }
-    format!("自定义接口 {}，数据政策请自行确认", e.host)
+    if zh {
+        format!("自定义接口 {}，数据政策请自行确认", e.host)
+    } else {
+        format!("Custom endpoint {}; verify its data policy yourself", e.host)
+    }
 }
 
 /// Body of the in-app「安全说明」dialog.
 pub fn security_notice(base: &str, word_count: usize, max_chars: usize) -> String {
-    format!(
-        "【会发出去什么】\n\
-• 只发送 AI 输入框里的文字，不读取终端历史、会话日志、会话配置和密码。\n\
-• 从终端右键解析时，只发送你划选的那一段。\n\
-• 每次发送前都会弹出预览，预览里就是实际发出的全部内容。\n\n\
-【发送前在本机脱敏】\n\
-• 自动替换：IPv4/IPv6、MAC、GPON SN、邮箱、长十六进制串，以及 password、user、community、psk 等字段后面的值。\n\
-• 自定义脱敏词：当前 {word_count} 个（「设置」→「脱敏词」里维护客户名、站点名等）。\n\
-• 替换成 <IP_1>、<KW_1> 这样的占位符，回答回来后在本机还原，服务商只看到占位符。\n\n\
-【直接拦截，不会发送】\n\
-• 私钥、证书、PuTTY 密钥文件；超长编码串（疑似密钥、配置导出或固件）；超过 {max_chars} 字的内容。\n\n\
-【传输与存储】\n\
-• 远程接口强制 https，明文 http 只允许连本机模型（如 Ollama）。\n\
-• API Key 用 Windows DPAPI 加密保存，只有本机当前账户能解密；按服务商分开保存，不会发给别家。\n\
-• 每次请求记入本地 ai-audit.log，只记录脱敏后的内容，超过 1 MB 自动轮转。\n\
-• AI 回答只能复制、填入命令框或存为笔记，绝不会自动下发到设备。\n\n\
-【局限，请注意】\n\
-• 脱敏按规则匹配，认不出没加进脱敏词的客户名、站点名、description 描述、VLAN 命名等业务信息。\n\
-• 脱敏后的内容仍会到达服务商，各家对数据的保存和使用政策不同。\n\
-• 真正敏感的现网配置，请切换到「Ollama 本机」，数据不出这台电脑。\n\n\
-【当前数据去向】\n{}",
-        data_destination(base)
-    )
+    let dest = data_destination(base);
+    if crate::i18n::is_zh() {
+        format!(
+            "【会发出去什么】
+• 只发送 AI 输入框里的文字，不读取终端历史、会话日志、会话配置和密码。
+• 从终端右键解析时，只发送你划选的那一段。
+• 每次发送前都会弹出预览，预览里就是实际发出的全部内容。
+
+【发送前在本机脱敏】
+• 自动替换：IPv4/IPv6、MAC、GPON SN、邮箱、长十六进制串，以及 password、user、community、psk 等字段后面的值。
+• 自定义脱敏词：当前 {word_count} 个（「设置」→「脱敏词」里维护客户名、站点名等）。
+• 替换成 <IP_1>、<KW_1> 这样的占位符，回答回来后在本机还原，服务商只看到占位符。
+
+【直接拦截，不会发送】
+• 私钥、证书、PuTTY 密钥文件；超长编码串（疑似密钥、配置导出或固件）；超过 {max_chars} 字的内容。
+
+【传输与存储】
+• 远程接口强制 https，明文 http 只允许连本机模型（如 Ollama）。
+• API Key 用 Windows DPAPI 加密保存，只有本机当前账户能解密；按服务商分开保存，不会发给别家。
+• 每次请求记入本地 ai-audit.log，只记录脱敏后的内容，超过 1 MB 自动轮转。
+• AI 回答只能复制、填入命令框或存为笔记，绝不会自动下发到设备。
+
+【局限，请注意】
+• 脱敏按规则匹配，认不出没加进脱敏词的客户名、站点名、description 描述、VLAN 命名等业务信息。
+• 脱敏后的内容仍会到达服务商，各家对数据的保存和使用政策不同。
+• 真正敏感的现网配置，请切换到「Ollama 本机」，数据不出这台电脑。
+
+【当前数据去向】
+{dest}"
+        )
+    } else {
+        format!(
+            "[What Gets Sent]
+• Only the text in the AI input box is sent. Terminal history, session logs, session configs, and passwords are never read.
+• When parsing from the terminal context menu, only your highlighted selection is sent.
+• A preview dialog is shown before every request with the exact payload to be sent.
+
+[Local Redaction Before Sending]
+• Automatically replaces IPv4/IPv6, MAC, GPON SN, emails, long hex strings, and values after password, user, community, psk, etc.
+• Custom redaction words: {word_count} configured (manage customer/site names in Settings -> Redaction Words).
+• Replaced with placeholders like <IP_1>, <KW_1> and restored locally when the reply arrives; the provider only sees placeholders.
+
+[Blocked Automatically]
+• Private keys, certificates, PuTTY key files; very long encoded blobs (possible keys, config exports, or firmware); inputs over {max_chars} chars.
+
+[Transport & Storage]
+• Remote endpoints require https://; plain http:// is only allowed for local models (e.g. Ollama).
+• API keys are encrypted with Windows DPAPI per provider (only decryptable by the current Windows user on this PC).
+• Every request is logged to local ai-audit.log with redacted text only, rotating at 1 MB.
+• AI replies can only be copied, inserted into the Command Bar, or saved as a note; they are never auto-sent to devices.
+
+[Limitations]
+• Rule-based redaction cannot detect unlisted customer/site names, interface descriptions, or VLAN names.
+• Redacted text still reaches the provider under its own retention policy.
+• For truly sensitive production configs, switch to Ollama Local so data stays on this PC.
+
+[Current Data Destination]
+{dest}"
+        )
+    }
 }
 
 /// Index into [`AI_PRESETS`] whose host and port match `base`, if any.
@@ -931,27 +1044,33 @@ pub fn parse_endpoint(base: &str) -> Result<Endpoint, String> {
     } else if let Some(r) = base.strip_prefix("http://") {
         (false, r)
     } else {
-        return Err("接口地址需以 https:// 开头（本机模型可用 http://127.0.0.1）".into());
+        return Err(crate::i18n::pick(
+            "接口地址需以 https:// 开头（本机模型可用 http://127.0.0.1）",
+            "Endpoint URL must start with https:// (http://127.0.0.1 allowed for local models)",
+        ).into());
     };
     let (hostport, path) = match rest.find('/') {
         Some(i) => (&rest[..i], &rest[i..]),
         None => (rest, ""),
     };
     if hostport.is_empty() || hostport.contains('@') {
-        return Err("接口地址格式不正确".into());
+        return Err(crate::i18n::pick("接口地址格式不正确", "Invalid endpoint URL").into());
     }
     let (host, port) = if let Some(stripped) = hostport.strip_prefix('[') {
-        let end = stripped.find(']').ok_or("IPv6 地址格式不正确")?;
+        let end = stripped.find(']').ok_or(crate::i18n::pick("IPv6 地址格式不正确", "Invalid IPv6 address"))?;
         let h = &stripped[..end];
         let p = stripped[end + 1..].strip_prefix(':');
-        (h.to_string(), p.map(|s| s.parse::<u16>()).transpose().map_err(|_| "端口无效")?)
+        (h.to_string(), p.map(|s| s.parse::<u16>()).transpose().map_err(|_| crate::i18n::pick("端口无效", "Invalid port"))?)
     } else if let Some((h, p)) = hostport.rsplit_once(':') {
-        (h.to_string(), Some(p.parse::<u16>().map_err(|_| "端口无效")?))
+        (h.to_string(), Some(p.parse::<u16>().map_err(|_| crate::i18n::pick("端口无效", "Invalid port"))?))
     } else {
         (hostport.to_string(), None)
     };
     if !https && !is_local_host(&host) {
-        return Err("为防止明文泄露，远程接口必须使用 https://；http:// 仅允许本机模型".into());
+        return Err(crate::i18n::pick(
+            "为防止明文泄露，远程接口必须使用 https://；http:// 仅允许本机模型",
+            "Remote endpoints must use https://; http:// is only allowed for local models",
+        ).into());
     }
     let mut path = path.trim_end_matches('/').to_string();
     if !path.ends_with("/chat/completions") {
@@ -1007,7 +1126,11 @@ pub fn mask_key(key: &str) -> String {
 pub fn parse_response(status: u32, body: &str) -> Result<String, String> {
     let v: Value = serde_json::from_str(body).map_err(|_| {
         let snippet: String = body.chars().take(160).collect();
-        format!("HTTP {status}：返回内容无法解析 {snippet}")
+        if crate::i18n::is_zh() {
+            format!("HTTP {status}：返回内容无法解析 {snippet}")
+        } else {
+            format!("HTTP {status}: unparseable response {snippet}")
+        }
     })?;
     if let Some(msg) = v.pointer("/error/message").and_then(|m| m.as_str()) {
         return Err(format!("HTTP {status}：{msg}"));
@@ -1021,7 +1144,11 @@ pub fn parse_response(status: u32, body: &str) -> Result<String, String> {
     if let Some(c) = v.pointer("/message/content").and_then(|m| m.as_str()) {
         return Ok(c.trim().to_string());
     }
-    Err(format!("HTTP {status}：返回中没有回答内容"))
+    if crate::i18n::is_zh() {
+        Err(format!("HTTP {status}：返回中没有回答内容"))
+    } else {
+        Err(format!("HTTP {status}: response contained no answer"))
+    }
 }
 
 pub fn to_hex(bytes: &[u8]) -> String {

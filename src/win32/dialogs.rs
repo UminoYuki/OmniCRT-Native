@@ -195,6 +195,29 @@ fn d(v: i32) -> i32 {
     dp(DLG_DPI.load(Ordering::Relaxed), v)
 }
 
+/// Pixel width of text in the font of hwnd.
+unsafe fn text_px(hwnd: HWND, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let hdc = GetDC(hwnd);
+    let font = SendMessageW(hwnd, WM_GETFONT, 0, 0) as HFONT;
+    let old = if font.is_null() { null_mut() } else { SelectObject(hdc, font as HGDIOBJ) };
+    let wide = utf16(text);
+    let mut sz: SIZE = zeroed();
+    GetTextExtentPoint32W(hdc, wide.as_ptr(), wide.len() as i32, &mut sz);
+    if !old.is_null() {
+        SelectObject(hdc, old);
+    }
+    ReleaseDC(hwnd, hdc);
+    sz.cx.max(1)
+}
+
+unsafe fn fit_w(hwnd: HWND, pad: i32, min_w: i32) -> i32 {
+    (text_px(hwnd, &get_text(hwnd)) + pad).max(min_w)
+}
+
+
 struct Field {
     label: HWND,
     ctrl: HWND,
@@ -418,12 +441,13 @@ pub fn register(instance: HINSTANCE) {
 }
 
 pub fn session(owner: HWND, editing_id: Option<&str>, quick: bool) {
+    use omnicrt_native::i18n::{tr, Text};
     let title = if quick {
-        "Quick Connect / 快速连接"
+        tr(Text::DlgQuickConnect)
     } else if editing_id.is_some() {
-        "Edit Session / 编辑会话"
+        tr(Text::DlgEditSession)
     } else {
-        "New Session / 新建会话"
+        tr(Text::DlgNewSession)
     };
     let mut dlg = open_dialog(owner, title, 760, 640);
     let seed = seed_session(owner, editing_id, quick);
@@ -432,41 +456,41 @@ pub fn session(owner: HWND, editing_id: Option<&str>, quick: bool) {
 }
 
 pub fn folder(owner: HWND, editing_id: Option<&str>) {
-    let mut dlg = open_dialog(owner, "Folder / 文件夹", 420, 200);
+    let mut dlg = open_dialog(owner, omnicrt_native::i18n::tr(if editing_id.is_some() { omnicrt_native::i18n::Text::DlgEditFolder } else { omnicrt_native::i18n::Text::DlgNewFolder }), 420, 200);
     unsafe { build_folder(&mut dlg, editing_id) };
     pump(owner, &mut dlg);
 }
 
 pub fn cmd_item(owner: HWND, editing_id: Option<&str>, default_parent_id: &str) {
-    let title = if editing_id.is_some() {
-        "命令属性"
+    let title = omnicrt_native::i18n::tr(if editing_id.is_some() {
+        omnicrt_native::i18n::Text::DlgEditCmd
     } else {
-        "新建命令"
-    };
+        omnicrt_native::i18n::Text::DlgNewCmd
+    });
     let mut dlg = open_dialog(owner, title, 560, 410);
     unsafe { build_cmd_item(&mut dlg, editing_id, default_parent_id) };
     pump(owner, &mut dlg);
 }
 
 pub fn cmd_folder(owner: HWND, editing_id: Option<&str>, default_parent_id: &str) {
-    let title = if editing_id.is_some() {
-        "文件夹属性"
+    let title = omnicrt_native::i18n::tr(if editing_id.is_some() {
+        omnicrt_native::i18n::Text::DlgEditCmdFolder
     } else {
-        "新建文件夹"
-    };
+        omnicrt_native::i18n::Text::DlgNewCmdFolder
+    });
     let mut dlg = open_dialog(owner, title, 430, 195);
     unsafe { build_cmd_folder(&mut dlg, editing_id, default_parent_id) };
     pump(owner, &mut dlg);
 }
 
 pub fn cmd_rename(owner: HWND, node_id: &str) {
-    let mut dlg = open_dialog(owner, "重命名", 400, 155);
+    let mut dlg = open_dialog(owner, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgRename), 400, 155);
     unsafe { build_cmd_rename(&mut dlg, node_id) };
     pump(owner, &mut dlg);
 }
 
 pub fn mac_vault(owner: HWND) {
-    let mut dlg = open_dialog(owner, "ONU 密码管理", 760, 610);
+    let mut dlg = open_dialog(owner, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgOnuVault), 760, 610);
     unsafe {
         build_mac_vault(dlg.hwnd, &mut dlg);
     }
@@ -492,7 +516,7 @@ pub fn creds(owner: HWND) {
         DLG_DPI.store(dpi, Ordering::Relaxed);
         let width = dp(dpi, 520);
         let height = dp(dpi, 500);
-        let text = wide_z("提取 Telnet 密码 / Telnet Credentials");
+        let text = wide_z(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgCreds));
         let (x, y) = center_on_owner(owner, width, height);
         let hwnd = CreateWindowExW(
             0,
@@ -600,7 +624,7 @@ fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
             GetWindowRect(owner, &mut orc);
             let x = (orc.left + ((orc.right - orc.left) - width) / 2).max(20);
             let y = (orc.top + ((orc.bottom - orc.top) - height) / 2).max(20);
-            let text = wide_z("常用命令笔记 / Command Notes");
+            let text = wide_z(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgNotes));
             CreateWindowExW(
                 0,
                 w!("OmniCRTDialog"),
@@ -641,14 +665,14 @@ fn open_notes_window(owner: HWND, docked: bool, snap: Option<NotesSnapshot>) {
         } = &mut boxed.kind
         {
             *d_flag = docked;
-            set_text(*btn_dock, if docked { "浮动" } else { "靠右" });
+            set_text(*btn_dock, if docked { omnicrt_native::i18n::pick("浮动", "Float") } else { omnicrt_native::i18n::pick("靠右", "Dock") });
             if snap.is_some() {
                 set_text(
                     *status,
                     if docked {
-                        "已靠右停靠（拖左侧边线调宽）"
+                        omnicrt_native::i18n::pick("已靠右停靠（拖左侧边线调宽）", "Docked right (drag left edge to resize)")
                     } else {
-                        "已恢复为独立浮动窗口"
+                        omnicrt_native::i18n::pick("已恢复为独立浮动窗口", "Restored to floating window")
                     },
                 );
             }
@@ -719,7 +743,7 @@ pub fn ext_tools(owner: HWND) {
         DLG_DPI.store(dpi, Ordering::Relaxed);
         let width = dp(dpi, 580);
         let height = dp(dpi, 420);
-        let title = wide_z("外部工具 / External Tools");
+        let title = wide_z(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgExtTools));
         let mut or: RECT = zeroed();
         GetWindowRect(owner, &mut or);
         let x = or.left + ((or.right - or.left) - width) / 2;
@@ -794,18 +818,18 @@ pub fn notes(owner: HWND) {
 }
 
 pub fn button(owner: HWND, editing_id: Option<&str>) {
-    let title = if editing_id.is_some() {
-        "Edit Quick Button / 编辑快捷按钮"
+    let title = omnicrt_native::i18n::tr(if editing_id.is_some() {
+        omnicrt_native::i18n::Text::DlgEditBtn
     } else {
-        "New Quick Button / 新建快捷按钮"
-    };
+        omnicrt_native::i18n::Text::DlgNewBtn
+    });
     let mut dlg = open_dialog(owner, title, 560, 460);
     unsafe { build_button(&mut dlg, editing_id) };
     pump(owner, &mut dlg);
 }
 
 pub fn script(owner: HWND) {
-    let mut dlg = open_dialog(owner, "Script Runner / 脚本", 640, 520);
+    let mut dlg = open_dialog(owner, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgScript), 640, 520);
     unsafe { build_script(&mut dlg) };
     if let Kind::Script { log, .. } = dlg.kind {
         if let Some(app) = with_app(owner) {
@@ -822,7 +846,7 @@ pub fn script(owner: HWND) {
 }
 
 pub fn data_source(owner: HWND) {
-    let mut dlg = open_dialog(owner, "Data Source / 数据目录", 560, 180);
+    let mut dlg = open_dialog(owner, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgDataSource), 560, 180);
     unsafe { build_data(&mut dlg) };
     pump(owner, &mut dlg);
 }
@@ -842,7 +866,7 @@ pub fn tftp(owner: HWND) {
         DLG_DPI.store(dpi, Ordering::Relaxed);
         let width = dp(dpi, 640);
         let height = dp(dpi, 520);
-        let title = wide_z("TFTP Server / TFTP 服务器");
+        let title = wide_z(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgTftp));
         let mut or: RECT = zeroed();
         GetWindowRect(owner, &mut or);
         let x = or.left + ((or.right - or.left) - width) / 2;
@@ -908,7 +932,7 @@ pub fn tftp(owner: HWND) {
 }
 
 pub fn session_log(owner: HWND) {
-    let mut dlg = open_dialog(owner, "Session Log / 会话日志", 640, 340);
+    let mut dlg = open_dialog(owner, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgSessionLog), 640, 340);
     unsafe { build_session_log(&mut dlg) };
     pump(owner, &mut dlg);
 }
@@ -921,7 +945,7 @@ fn seed_session(owner: HWND, editing_id: Option<&str>, quick: bool) -> SessionCo
             }
         }
     }
-    let mut session = SessionConfig::new_named(if quick { "Quick" } else { "New session" });
+    let mut session = SessionConfig::new_named(if quick { "Quick" } else { omnicrt_native::i18n::pick("新会话", "New session") });
     if let Some(app) = with_app(owner) {
         session.theme = app.config.theme.clone();
         session.font_size = app.config.font_size;
@@ -1612,7 +1636,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
                     set_text(input, &clip);
                     refresh_creds(dlg);
                 } else {
-                    set_text(status, "剪贴板为空");
+                    set_text(status, omnicrt_native::i18n::pick("剪贴板为空", "Clipboard is empty"));
                 }
             }
         }
@@ -1631,7 +1655,7 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
                 for h in [input, l1_user, l1_pass, l2_user, l2_pass, p26_user, p26_pass] {
                     set_text(h, "");
                 }
-                set_text(status, "已清空");
+                set_text(status, omnicrt_native::i18n::pick("已清空", "Cleared"));
             }
         }
         D_CREDS_COPY23 => {
@@ -1639,10 +1663,10 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
                 let parsed = extract_telnet_creds(&get_text(input));
                 let text = parsed.port23_text();
                 if text.is_empty() {
-                    set_text(status, "未提取到 23 端口账号密码");
+                    set_text(status, omnicrt_native::i18n::pick("未提取到 23 端口账号密码", "No port 23 credentials found"));
                 } else {
                     clipboard_set(dlg.hwnd, &text);
-                    set_text(status, &format!("已复制 23 端口全部（{} 行）", parsed.port23.len()));
+                    set_text(status, &if omnicrt_native::i18n::is_zh() { format!("已复制 23 端口全部（{} 行）", parsed.port23.len()) } else { format!("Copied all port 23 credentials ({} lines)", parsed.port23.len()) });
                 }
             }
         }
@@ -1651,10 +1675,10 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
                 let parsed = extract_telnet_creds(&get_text(input));
                 let text = parsed.port26_text();
                 if text.is_empty() {
-                    set_text(status, "未提取到 26 端口账号密码");
+                    set_text(status, omnicrt_native::i18n::pick("未提取到 26 端口账号密码", "No port 26 credentials found"));
                 } else {
                     clipboard_set(dlg.hwnd, &text);
-                    set_text(status, &format!("已复制 26 端口全部（{} 行）", parsed.port26.len()));
+                    set_text(status, &if omnicrt_native::i18n::is_zh() { format!("已复制 26 端口全部（{} 行）", parsed.port26.len()) } else { format!("Copied all port 26 credentials ({} lines)", parsed.port26.len()) });
                 }
             }
         }
@@ -1676,19 +1700,19 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
             } = dlg.kind
             {
                 let (ctrl, name) = match id {
-                    D_CREDS_COPY_L1U => (l1_user, "23 端口 L1 账号"),
-                    D_CREDS_COPY_L1P => (l1_pass, "23 端口 L1 密码"),
-                    D_CREDS_COPY_L2U => (l2_user, "23 端口 L2 账号"),
-                    D_CREDS_COPY_L2P => (l2_pass, "23 端口 L2 密码"),
-                    D_CREDS_COPY_26U => (p26_user, "26 端口账号"),
-                    _ => (p26_pass, "26 端口密码"),
+                    D_CREDS_COPY_L1U => (l1_user, omnicrt_native::i18n::pick("23 端口 L1 账号", "Port 23 L1 user")),
+                    D_CREDS_COPY_L1P => (l1_pass, omnicrt_native::i18n::pick("23 端口 L1 密码", "Port 23 L1 pass")),
+                    D_CREDS_COPY_L2U => (l2_user, omnicrt_native::i18n::pick("23 端口 L2 账号", "Port 23 L2 user")),
+                    D_CREDS_COPY_L2P => (l2_pass, omnicrt_native::i18n::pick("23 端口 L2 密码", "Port 23 L2 pass")),
+                    D_CREDS_COPY_26U => (p26_user, omnicrt_native::i18n::pick("26 端口账号", "Port 26 user")),
+                    _ => (p26_pass, omnicrt_native::i18n::pick("26 端口密码", "Port 26 pass")),
                 };
                 let val = get_text(ctrl);
                 if val.trim().is_empty() {
-                    set_text(status, &format!("{name} 为空"));
+                    set_text(status, &if omnicrt_native::i18n::is_zh() { format!("{name} 为空") } else { format!("{name} is empty") });
                 } else {
                     clipboard_set(dlg.hwnd, val.trim());
-                    set_text(status, &format!("已复制 {name}"));
+                    set_text(status, &if omnicrt_native::i18n::is_zh() { format!("已复制 {name}") } else { format!("Copied {name}") });
                 }
             }
         }
@@ -2003,7 +2027,7 @@ fn commit(dlg: &mut Dialog, id: i32) {
                 app.config.data_dir = value;
                 let _ = app.config.save(&app.config_path);
                 app.reload_store();
-                app.set_status("Data source updated");
+                app.set_status(omnicrt_native::i18n::pick("数据源已更新", "Data source updated"));
             }
             dlg.done = true;
         }
@@ -2033,8 +2057,11 @@ fn uuid_fallback() -> String {
 }
 
 fn folder_parent_id(owner: HWND, combo: HWND) -> String {
+    if combo_index(combo) == 0 {
+        return String::new();
+    }
     let text = combo_text(combo);
-    if text == "(root)" || text.is_empty() {
+    if text == "(root)" || text == "(根目录)" || text.is_empty() {
         return String::new();
     }
     with_app(owner)
@@ -2126,7 +2153,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Name",
+        omnicrt_native::i18n::pick("名称", "Name"),
         w!("EDIT"),
         edit_style(),
         100,
@@ -2137,7 +2164,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Protocol",
+        omnicrt_native::i18n::pick("协议", "Protocol"),
         w!("COMBOBOX"),
         combo_style(),
         D_PROTO,
@@ -2148,7 +2175,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Host",
+        omnicrt_native::i18n::pick("主机", "Host"),
         w!("EDIT"),
         edit_style(),
         101,
@@ -2159,7 +2186,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Port",
+        omnicrt_native::i18n::pick("端口", "Port"),
         w!("EDIT"),
         edit_style(),
         102,
@@ -2170,7 +2197,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "User",
+        omnicrt_native::i18n::pick("用户名", "User"),
         w!("EDIT"),
         edit_style(),
         103,
@@ -2181,7 +2208,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Auth",
+        omnicrt_native::i18n::pick("认证方式", "Auth"),
         w!("COMBOBOX"),
         combo_style(),
         104,
@@ -2192,7 +2219,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Password",
+        omnicrt_native::i18n::pick("密码", "Password"),
         w!("EDIT"),
         edit_style() | ES_PASSWORD as u32,
         105,
@@ -2203,7 +2230,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Key",
+        omnicrt_native::i18n::pick("私钥路径", "Key"),
         w!("EDIT"),
         edit_style(),
         106,
@@ -2214,7 +2241,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Passphrase",
+        omnicrt_native::i18n::pick("私钥口令", "Passphrase"),
         w!("EDIT"),
         edit_style() | ES_PASSWORD as u32,
         107,
@@ -2225,7 +2252,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "COM",
+        omnicrt_native::i18n::pick("串口", "COM"),
         w!("COMBOBOX"),
         WS_VSCROLL | CBS_DROPDOWN as u32,
         108,
@@ -2236,7 +2263,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Baud",
+        omnicrt_native::i18n::pick("波特率", "Baud"),
         w!("COMBOBOX"),
         combo_style(),
         109,
@@ -2247,7 +2274,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_left,
         0,
-        "Data bits",
+        omnicrt_native::i18n::pick("数据位", "Data bits"),
         w!("EDIT"),
         edit_style(),
         110,
@@ -2259,7 +2286,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Stop bits",
+        omnicrt_native::i18n::pick("停止位", "Stop bits"),
         w!("EDIT"),
         edit_style(),
         111,
@@ -2270,7 +2297,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Parity",
+        omnicrt_native::i18n::pick("校验位", "Parity"),
         w!("COMBOBOX"),
         combo_style(),
         112,
@@ -2281,7 +2308,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Flow",
+        omnicrt_native::i18n::pick("流控", "Flow"),
         w!("COMBOBOX"),
         combo_style(),
         113,
@@ -2292,7 +2319,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Encoding",
+        omnicrt_native::i18n::pick("编码", "Encoding"),
         w!("COMBOBOX"),
         combo_style(),
         114,
@@ -2303,7 +2330,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Term",
+        omnicrt_native::i18n::pick("终端类型", "Term"),
         w!("EDIT"),
         edit_style(),
         115,
@@ -2314,7 +2341,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Keepalive",
+        omnicrt_native::i18n::pick("保活(秒)", "Keepalive"),
         w!("EDIT"),
         edit_style(),
         116,
@@ -2325,7 +2352,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Anti-idle",
+        omnicrt_native::i18n::pick("防空闲", "Anti-idle"),
         w!("BUTTON"),
         BS_AUTOCHECKBOX as u32,
         117,
@@ -2336,7 +2363,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Idle sec",
+        omnicrt_native::i18n::pick("空闲(秒)", "Idle sec"),
         w!("EDIT"),
         edit_style(),
         118,
@@ -2347,7 +2374,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Idle text",
+        omnicrt_native::i18n::pick("空闲发送", "Idle text"),
         w!("EDIT"),
         edit_style(),
         119,
@@ -2358,7 +2385,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Log mode",
+        omnicrt_native::i18n::pick("日志模式", "Log mode"),
         w!("COMBOBOX"),
         combo_style(),
         120,
@@ -2369,7 +2396,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Auto log",
+        omnicrt_native::i18n::pick("自动日志", "Auto log"),
         w!("BUTTON"),
         BS_AUTOCHECKBOX as u32,
         121,
@@ -2380,7 +2407,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Log time",
+        omnicrt_native::i18n::pick("日志时间", "Log time"),
         w!("BUTTON"),
         BS_AUTOCHECKBOX as u32,
         122,
@@ -2391,7 +2418,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Cursor",
+        omnicrt_native::i18n::pick("光标样式", "Cursor"),
         w!("COMBOBOX"),
         combo_style(),
         124,
@@ -2402,7 +2429,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Blink",
+        omnicrt_native::i18n::pick("光标闪烁", "Blink"),
         w!("BUTTON"),
         BS_AUTOCHECKBOX as u32,
         125,
@@ -2413,7 +2440,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Folder",
+        omnicrt_native::i18n::pick("文件夹", "Folder"),
         w!("COMBOBOX"),
         combo_style(),
         126,
@@ -2424,7 +2451,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Group",
+        omnicrt_native::i18n::pick("分组", "Group"),
         w!("EDIT"),
         edit_style(),
         127,
@@ -2435,7 +2462,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Timestamps",
+        omnicrt_native::i18n::pick("屏幕时间", "Timestamps"),
         w!("BUTTON"),
         BS_AUTOCHECKBOX as u32,
         128,
@@ -2446,7 +2473,7 @@ unsafe fn build_session(
         &mut fields,
         &mut y_right,
         1,
-        "Font px",
+        omnicrt_native::i18n::pick("字号(px)", "Font px"),
         w!("EDIT"),
         edit_style(),
         129,
@@ -2459,12 +2486,12 @@ unsafe fn build_session(
 
     let by = 540;
     if quick {
-        place_button(hwnd, D_CONNECT, "Connect", 12, by, 100);
+        place_button(hwnd, D_CONNECT, omnicrt_native::i18n::pick("连接", "Connect"), 12, by, 100);
     } else {
-        place_button(hwnd, D_OK, "Save", 12, by, 90);
-        place_button(hwnd, D_SAVE_CONNECT, "Save & Connect", 110, by, 130);
+        place_button(hwnd, D_OK, omnicrt_native::i18n::pick("保存", "Save"), 12, by, 90);
+        place_button(hwnd, D_SAVE_CONNECT, omnicrt_native::i18n::pick("保存并连接", "Save and Connect"), 110, by, 130);
     }
-    place_button(hwnd, D_CANCEL, "Cancel", 250, by, 90);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 250, by, 90);
     apply_font(dlg.owner, hwnd);
     SetFocus(fields.name);
     dlg.kind = Kind::Session {
@@ -2531,7 +2558,8 @@ fn fill_session_controls(dlg: &mut Dialog, fields: &SessionFields, seed: &Sessio
     }
     select_combo(fields.cursor, &seed.cursor_style);
     put_check(dlg, 125, seed.cursor_blink);
-    combo_add(fields.folder, "(root)");
+    let root_label = omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::RootFolder);
+    combo_add(fields.folder, root_label);
     if let Some(app) = with_app(owner) {
         for folder in &app.store.folders {
             combo_add(fields.folder, &folder.name);
@@ -2542,7 +2570,7 @@ fn fill_session_controls(dlg: &mut Dialog, fields: &SessionFields, seed: &Sessio
             .iter()
             .find(|f| f.id == seed.parent_id)
             .map(|f| f.name.clone())
-            .unwrap_or_else(|| "(root)".into());
+            .unwrap_or_else(|| root_label.into());
         select_combo(fields.folder, &parent_name);
     }
     set_text(fields.group, &seed.group);
@@ -2628,13 +2656,14 @@ unsafe fn build_folder(dlg: &mut Dialog, editing_id: Option<&str>) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         41,
     );
-    label(hwnd, "Name", 12, 16);
+    let root_label = omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::RootFolder);
+    label(hwnd, omnicrt_native::i18n::pick("名称", "Name"), 12, 16);
     MoveWindow(name, d(100), d(12), d(280), d(22), 1);
-    label(hwnd, "Parent", 12, 48);
+    label(hwnd, omnicrt_native::i18n::pick("上级目录", "Parent"), 12, 48);
     MoveWindow(parent, d(100), d(44), d(280), d(220), 1);
-    combo_add(parent, "(root)");
+    combo_add(parent, root_label);
     let mut current_name = String::new();
-    let mut current_parent = "(root)".to_string();
+    let mut current_parent = root_label.to_string();
     if let Some(app) = with_app(dlg.owner) {
         for folder in &app.store.folders {
             if editing_id != Some(folder.id.as_str()) {
@@ -2650,14 +2679,14 @@ unsafe fn build_folder(dlg: &mut Dialog, editing_id: Option<&str>) {
                     .iter()
                     .find(|f| f.id == folder.parent_id)
                     .map(|f| f.name.clone())
-                    .unwrap_or_else(|| "(root)".into());
+                    .unwrap_or_else(|| root_label.into());
             }
         }
     }
     set_text(name, &current_name);
     select_combo(parent, &current_parent);
-    place_button(hwnd, D_OK, "Save", 100, 100, 90);
-    place_button(hwnd, D_CANCEL, "Cancel", 200, 100, 90);
+    place_button(hwnd, D_OK, omnicrt_native::i18n::pick("保存", "Save"), 100, 100, 90);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 200, 100, 90);
     apply_font(dlg.owner, hwnd);
     SetFocus(name);
     dlg.kind = Kind::Folder {
@@ -2702,7 +2731,7 @@ unsafe fn build_cmd_item(dlg: &mut Dialog, editing_id: Option<&str>, default_par
         hwnd,
         inst(),
         w!("STATIC"),
-        "原样发送，需要回车请写 \\r；支持 \\r \\n \\t \\p(暂停1秒) \\e \\b \\\\",
+        omnicrt_native::i18n::pick("原样发送，需要回车请写 \\r；支持 \\r \\n \\t \\p(暂停1秒) \\e \\b \\\\", "Sent as-is; add \\r for Enter. Escapes: \\r \\n \\t \\p(1s) \\e \\b \\\\"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
@@ -2715,23 +2744,23 @@ unsafe fn build_cmd_item(dlg: &mut Dialog, editing_id: Option<&str>, default_par
         44,
     );
 
-    label(hwnd, "功能", 14, 16);
+    label(hwnd, omnicrt_native::i18n::pick("功能", "Action"), 14, 16);
     MoveWindow(action, d(100), d(12), d(426), d(160), 1);
-    label(hwnd, "名称", 14, 46);
+    label(hwnd, omnicrt_native::i18n::pick("名称", "Name"), 14, 46);
     MoveWindow(name, d(100), d(42), d(426), d(22), 1);
-    label(hwnd, "所在文件夹", 14, 76);
+    label(hwnd, omnicrt_native::i18n::pick("所在文件夹", "Folder"), 14, 76);
     MoveWindow(folder, d(100), d(72), d(426), d(220), 1);
-    label(hwnd, "命令内容", 14, 106);
+    label(hwnd, omnicrt_native::i18n::pick("命令内容", "Command"), 14, 106);
     MoveWindow(content, d(100), d(102), d(426), d(146), 1);
     MoveWindow(hint, d(100), d(252), d(426), d(20), 1);
-    label(hwnd, "描述 (可选)", 14, 282);
+    label(hwnd, omnicrt_native::i18n::pick("描述 (可选)", "Description"), 14, 282);
     MoveWindow(description, d(100), d(278), d(426), d(22), 1);
 
-    combo_add(action, "发送字符串");
-    combo_add(action, "运行脚本");
+    combo_add(action, omnicrt_native::i18n::pick("发送字符串", "Send String"));
+    combo_add(action, omnicrt_native::i18n::pick("运行脚本", "Run Script"));
 
     let mut folder_ids = vec![String::new()];
-    combo_add(folder, "(根目录)");
+    combo_add(folder, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::RootFolder));
     let mut cur_action = CommandAction::Send;
     let mut cur_name = String::new();
     let mut cur_content = String::new();
@@ -2778,8 +2807,8 @@ unsafe fn build_cmd_item(dlg: &mut Dialog, editing_id: Option<&str>, default_par
     set_text(content, &to_crlf(&cur_content));
     set_text(description, &cur_desc);
 
-    place_button(hwnd, D_OK, "保存", 100, 322, 96);
-    place_button(hwnd, D_CANCEL, "取消", 206, 322, 96);
+    place_button(hwnd, D_OK, omnicrt_native::i18n::pick("保存", "Save"), 100, 322, 96);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 206, 322, 96);
     apply_font(dlg.owner, hwnd);
     SetFocus(name);
 
@@ -2812,13 +2841,13 @@ unsafe fn build_cmd_folder(dlg: &mut Dialog, editing_id: Option<&str>, default_p
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
         46,
     );
-    label(hwnd, "名称", 14, 16);
+    label(hwnd, omnicrt_native::i18n::pick("名称", "Name"), 14, 16);
     MoveWindow(name, d(100), d(12), d(294), d(22), 1);
-    label(hwnd, "所在文件夹", 14, 48);
+    label(hwnd, omnicrt_native::i18n::pick("所在文件夹", "Folder"), 14, 48);
     MoveWindow(folder, d(100), d(44), d(294), d(220), 1);
 
     let mut folder_ids = vec![String::new()];
-    combo_add(folder, "(根目录)");
+    combo_add(folder, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::RootFolder));
     let mut cur_name = String::new();
     let mut cur_parent = default_parent_id.to_string();
 
@@ -2844,8 +2873,8 @@ unsafe fn build_cmd_folder(dlg: &mut Dialog, editing_id: Option<&str>, default_p
         .unwrap_or(0);
     SendMessageW(folder, CB_SETCURSEL, fidx, 0);
 
-    place_button(hwnd, D_OK, "保存", 100, 96, 96);
-    place_button(hwnd, D_CANCEL, "取消", 206, 96, 96);
+    place_button(hwnd, D_OK, omnicrt_native::i18n::pick("保存", "Save"), 100, 96, 96);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 206, 96, 96);
     apply_font(dlg.owner, hwnd);
     SetFocus(name);
 
@@ -2867,7 +2896,7 @@ unsafe fn build_cmd_rename(dlg: &mut Dialog, node_id: &str) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         47,
     );
-    label(hwnd, "名称", 14, 20);
+    label(hwnd, omnicrt_native::i18n::pick("名称", "Name"), 14, 20);
     MoveWindow(name, d(72), d(16), d(294), d(22), 1);
     let mut cur_name = String::new();
     if let Some(app) = with_app(dlg.owner) {
@@ -2876,8 +2905,8 @@ unsafe fn build_cmd_rename(dlg: &mut Dialog, node_id: &str) {
         }
     }
     set_text(name, &cur_name);
-    place_button(hwnd, D_OK, "确定", 72, 62, 92);
-    place_button(hwnd, D_CANCEL, "取消", 174, 62, 92);
+    place_button(hwnd, D_OK, omnicrt_native::i18n::pick("确定", "OK"), 72, 62, 92);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 174, 62, 92);
     apply_font(dlg.owner, hwnd);
     SetFocus(name);
     SendMessageW(name, EM_SETSEL, 0, -1);
@@ -2912,18 +2941,18 @@ fn refresh_creds(dlg: &Dialog) {
     set_text(p26_pass, &parsed.p26_pass);
     if parsed.is_empty() {
         if raw.trim().is_empty() {
-            set_text(status, "粘贴 Fault diagnosis 输出后自动提取，可边看边操作终端");
+            set_text(status, omnicrt_native::i18n::pick(omnicrt_native::i18n::pick(omnicrt_native::i18n::pick("粘贴 Fault diagnosis 输出后自动提取，可边看边操作终端", "Paste Fault diagnosis output to auto-extract credentials"), "Paste Fault diagnosis output to extract credentials automatically"), "Paste Fault diagnosis output to extract credentials automatically"));
         } else {
-            set_text(status, "未识别到 Level1/Level2 或 26 port 账号密码");
+            set_text(status, omnicrt_native::i18n::pick("未识别到 Level1/Level2 或 26 port 账号密码", "No Level1/Level2 or port 26 credentials found"));
         }
     } else {
         set_text(
             status,
-            &format!(
-                "已提取：23 端口 {} 项，26 端口 {} 项（点任意一项即可单独复制）",
-                parsed.port23.len(),
-                parsed.port26.len()
-            ),
+            &if omnicrt_native::i18n::is_zh() {
+                format!("已提取：23 端口 {} 项，26 端口 {} 项（点任意一项即可单独复制）", parsed.port23.len(), parsed.port26.len())
+            } else {
+                format!("Extracted: port 23 ({}), port 26 ({}) — click any Copy button", parsed.port23.len(), parsed.port26.len())
+            },
         );
     }
 }
@@ -2940,15 +2969,15 @@ unsafe fn cred_row(parent: HWND, title: &str, y: i32, copy_id: i32) -> HWND {
         0,
     );
     MoveWindow(box_h, d(104), d(y), d(318), d(24), 1);
-    place_button(parent, copy_id, "复制", 430, y - 1, 66);
+    place_button(parent, copy_id, omnicrt_native::i18n::pick("复制", "Copy"), 430, y - 1, 66);
     box_h
 }
 
 unsafe fn build_creds(dlg: &mut Dialog) {
     let hwnd = dlg.hwnd;
-    wide_label(hwnd, "粘贴诊断输出（实时提取，不锁主窗口）", 12, 14, 280);
-    place_button(hwnd, D_CREDS_PASTE, "从剪贴板粘贴", 318, 10, 106);
-    place_button(hwnd, D_CREDS_CLEAR, "清空", 430, 10, 66);
+    wide_label(hwnd, omnicrt_native::i18n::pick("粘贴诊断输出（实时提取，不锁主窗口）", "Paste diagnostic output"), 12, 14, 300);
+    place_button(hwnd, D_CREDS_PASTE, omnicrt_native::i18n::pick("从剪贴板粘贴", "Paste Clipboard"), 318, 10, 106);
+    place_button(hwnd, D_CREDS_CLEAR, omnicrt_native::i18n::pick("清空", "Clear"), 430, 10, 66);
     let input = child(
         hwnd,
         inst(),
@@ -2965,28 +2994,28 @@ unsafe fn build_creds(dlg: &mut Dialog) {
     );
     MoveWindow(input, d(12), d(40), d(484), d(108), 1);
 
-    wide_label(hwnd, "23 端口（Level1 / Level2）", 12, 160, 240);
-    place_button(hwnd, D_CREDS_COPY23, "复制 23 全部", 386, 156, 110);
-    let l1_user = cred_row(hwnd, "L1 账号", 188, D_CREDS_COPY_L1U);
-    let l1_pass = cred_row(hwnd, "L1 密码", 218, D_CREDS_COPY_L1P);
-    let l2_user = cred_row(hwnd, "L2 账号", 248, D_CREDS_COPY_L2U);
-    let l2_pass = cred_row(hwnd, "L2 密码", 278, D_CREDS_COPY_L2P);
+    wide_label(hwnd, omnicrt_native::i18n::pick("23 端口（Level1 / Level2）", "Port 23 (Level1 / Level2)"), 12, 160, 240);
+    place_button(hwnd, D_CREDS_COPY23, omnicrt_native::i18n::pick("复制 23 全部", "Copy Port 23"), 386, 156, 110);
+    let l1_user = cred_row(hwnd, omnicrt_native::i18n::pick("L1 账号", "L1 User"), 188, D_CREDS_COPY_L1U);
+    let l1_pass = cred_row(hwnd, omnicrt_native::i18n::pick("L1 密码", "L1 Pass"), 218, D_CREDS_COPY_L1P);
+    let l2_user = cred_row(hwnd, omnicrt_native::i18n::pick("L2 账号", "L2 User"), 248, D_CREDS_COPY_L2U);
+    let l2_pass = cred_row(hwnd, omnicrt_native::i18n::pick("L2 密码", "L2 Pass"), 278, D_CREDS_COPY_L2P);
 
-    wide_label(hwnd, "26 端口（26 port）", 12, 316, 240);
-    place_button(hwnd, D_CREDS_COPY26, "复制 26 全部", 386, 312, 110);
-    let p26_user = cred_row(hwnd, "26 账号", 344, D_CREDS_COPY_26U);
-    let p26_pass = cred_row(hwnd, "26 密码", 374, D_CREDS_COPY_26P);
+    wide_label(hwnd, omnicrt_native::i18n::pick("26 端口（26 port）", "Port 26"), 12, 316, 240);
+    place_button(hwnd, D_CREDS_COPY26, omnicrt_native::i18n::pick("复制 26 全部", "Copy Port 26"), 386, 312, 110);
+    let p26_user = cred_row(hwnd, omnicrt_native::i18n::pick("26 账号", "26 User"), 344, D_CREDS_COPY_26U);
+    let p26_pass = cred_row(hwnd, omnicrt_native::i18n::pick("26 密码", "26 Pass"), 374, D_CREDS_COPY_26P);
 
     let status = child(
         hwnd,
         inst(),
         w!("STATIC"),
-        "粘贴 Fault diagnosis 输出后自动提取，可边看边操作终端",
+        omnicrt_native::i18n::pick("粘贴 Fault diagnosis 输出后自动提取，可边看边操作终端", "Paste Fault diagnosis output to auto-extract credentials"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
     MoveWindow(status, d(12), d(414), d(404), d(22), 1);
-    place_button(hwnd, D_CANCEL, "关闭", 430, 410, 66);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("关闭", "Close"), 430, 410, 66);
 
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Creds {
@@ -3035,7 +3064,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         D_NOTES_TAG_FILTER,
     );
 
-    let lbl_search = child(hwnd, inst(), w!("STATIC"), "搜索", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_search = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("搜索", "Find"), WS_CHILD | WS_VISIBLE, 0);
     let search = child(
         hwnd,
         inst(),
@@ -3044,7 +3073,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_SEARCH,
     );
-    set_cue_banner(search, "搜索标题/标签/命令...");
+    set_cue_banner(search, omnicrt_native::i18n::pick("搜索标题/标签/命令...", "Filter title / tags / text..."));
 
     let list = child(
         hwnd,
@@ -3061,12 +3090,12 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         D_NOTES_LIST,
     );
 
-    place_button(hwnd, D_NOTES_NEW, "+ 新建笔记", 12, 410, 126);
-    place_button(hwnd, D_NOTES_DEL, "删除", 146, 410, 90);
+    place_button(hwnd, D_NOTES_NEW, omnicrt_native::i18n::pick("+ 新建笔记", "+ New Note"), 12, 410, 126);
+    place_button(hwnd, D_NOTES_DEL, omnicrt_native::i18n::pick("删除", "Delete"), 146, 410, 90);
     let btn_new = GetDlgItem(hwnd, D_NOTES_NEW);
     let btn_del = GetDlgItem(hwnd, D_NOTES_DEL);
 
-    let lbl_cat = child(hwnd, inst(), w!("STATIC"), "分类", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_cat = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("分类", "Cat"), WS_CHILD | WS_VISIBLE, 0);
     let cat_combo = child(
         hwnd,
         inst(),
@@ -3078,7 +3107,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
     place_button(hwnd, D_NOTES_ADD_CAT, "+", 380, 11, 28);
     let btn_add_cat = GetDlgItem(hwnd, D_NOTES_ADD_CAT);
 
-    let lbl_title = child(hwnd, inst(), w!("STATIC"), "标题", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_title = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("标题", "Title"), WS_CHILD | WS_VISIBLE, 0);
     let title = child(
         hwnd,
         inst(),
@@ -3087,9 +3116,9 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_TITLE,
     );
-    set_cue_banner(title, "如：抓取log / 查光功率");
+    set_cue_banner(title, omnicrt_native::i18n::pick("如：抓取log / 查光功率", "e.g., Capture log / Check optical power"));
 
-    let lbl_tags = child(hwnd, inst(), w!("STATIC"), "标签", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_tags = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("标签", "Tags"), WS_CHILD | WS_VISIBLE, 0);
     let tags_edit = child(
         hwnd,
         inst(),
@@ -3098,7 +3127,7 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_NOTES_TAGS,
     );
-    set_cue_banner(tags_edit, "如：博通, 海思, AN5516（逗号分隔）");
+    set_cue_banner(tags_edit, omnicrt_native::i18n::pick("如：博通, 海思, AN5516（逗号分隔）", "e.g., Broadcom, HiSilicon, AN5516 (comma-separated)"));
 
     let content = child(
         hwnd,
@@ -3132,17 +3161,17 @@ unsafe fn build_notes(dlg: &mut Dialog) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "右侧写好标题和命令后点「保存」；点「靠右」停靠到主窗口右侧",
+        omnicrt_native::i18n::pick("右侧写好标题和命令后点「保存」；点「靠右」停靠到主窗口右侧", "Fill in a note, then Save"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
-    place_button(hwnd, D_NOTES_IMPORT, "导入", 12, 410, 52);
-    place_button(hwnd, D_NOTES_EXPORT, "导出", 68, 410, 52);
+    place_button(hwnd, D_NOTES_IMPORT, omnicrt_native::i18n::pick("导入", "Import"), 12, 410, 52);
+    place_button(hwnd, D_NOTES_EXPORT, omnicrt_native::i18n::pick("导出", "Export"), 68, 410, 52);
     place_button(hwnd, D_NOTES_FONT_DEC, "A-", 124, 410, 30);
     place_button(hwnd, D_NOTES_FONT_INC, "A+", 158, 410, 30);
-    place_button(hwnd, D_NOTES_DOCK, "靠右", 482, 410, 62);
-    place_button(hwnd, D_NOTES_COPY, "复制", 550, 410, 68);
-    place_button(hwnd, D_NOTES_SAVE, "保存", 624, 410, 72);
+    place_button(hwnd, D_NOTES_DOCK, omnicrt_native::i18n::pick("靠右", "Dock"), 482, 410, 62);
+    place_button(hwnd, D_NOTES_COPY, omnicrt_native::i18n::pick("复制", "Copy"), 550, 410, 68);
+    place_button(hwnd, D_NOTES_SAVE, omnicrt_native::i18n::pick("保存", "Save"), 624, 410, 72);
     let btn_import = GetDlgItem(hwnd, D_NOTES_IMPORT);
     let btn_export = GetDlgItem(hwnd, D_NOTES_EXPORT);
     let btn_font_dec = GetDlgItem(hwnd, D_NOTES_FONT_DEC);
@@ -3189,8 +3218,8 @@ unsafe fn build_notes(dlg: &mut Dialog) {
     };
 
     layout_notes(dlg);
-    populate_note_categories(dlg, Some("全部"));
-    populate_note_tags(dlg, Some("全部标签"));
+    populate_note_categories(dlg, Some(notes_all_cat()));
+    populate_note_tags(dlg, Some(notes_all_tag()));
     refresh_notes_list(dlg, true);
 }
 
@@ -3244,7 +3273,7 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*tag_filter_combo, pad + filter_w + gap, top_pad, tag_filter_w, d(220), 1);
 
         let search_y = top_pad + row_h + gap;
-        let slbl_w = d(32);
+        let slbl_w = fit_w(*lbl_search, d(6), d(32));
         let search_w = (inner_w - slbl_w - gap).max(d(60));
         MoveWindow(*lbl_search, pad, search_y + d(4), slbl_w, d(20), 1);
         MoveWindow(*search, pad + slbl_w + gap, search_y, search_w, row_h, 1);
@@ -3256,15 +3285,15 @@ unsafe fn layout_notes(dlg: &Dialog) {
         let row3_y = list_y + list_h + gap;
         let fbtn_w = d(30);
         let fgap = d(4);
-        let del_w = d(48);
-        let new_w = (inner_w - del_w - fbtn_w * 2 - gap - fgap * 2).max(d(60));
+        let del_w = fit_w(*btn_del, d(14), d(48));
+        let new_w = (inner_w - del_w - fbtn_w * 2 - gap - fgap * 2).max(d(40));
         MoveWindow(*btn_new, pad, row3_y, new_w, btn_h, 1);
         MoveWindow(*btn_del, pad + new_w + gap, row3_y, del_w, btn_h, 1);
         MoveWindow(*btn_font_dec, pad + inner_w - fbtn_w * 2 - fgap, row3_y, fbtn_w, btn_h, 1);
         MoveWindow(*btn_font_inc, pad + inner_w - fbtn_w, row3_y, fbtn_w, btn_h, 1);
 
         let row4_y = row3_y + btn_h + d(8);
-        let lbl_w = d(32);
+        let lbl_w = fit_w(*lbl_cat, d(6), d(32)).max(fit_w(*lbl_title, d(6), d(32))).max(fit_w(*lbl_tags, d(6), d(32)));
         let plus_w = d(28);
         let cat_w = (inner_w - lbl_w - plus_w - gap * 2).max(d(60));
         MoveWindow(*lbl_cat, pad, row4_y + d(4), lbl_w, d(20), 1);
@@ -3300,7 +3329,13 @@ unsafe fn layout_notes(dlg: &Dialog) {
         MoveWindow(*btn_copy, pad + inner_w - save_w - copy_w - bgap, bottom_y, copy_w, btn_h, 1);
         MoveWindow(*btn_save, pad + inner_w - save_w, bottom_y, save_w, btn_h, 1);
     } else {
-        let left_w = d(256).min((cw - pad * 3) / 3).max(d(220));
+        let btn_pad = d(16);
+        let need_left = fit_w(*btn_new, btn_pad, d(58))
+            + fit_w(*btn_del, btn_pad, d(48))
+            + fit_w(*btn_import, btn_pad, d(48))
+            + fit_w(*btn_export, btn_pad, d(48))
+            + d(4) * 3;
+        let left_w = d(256).max(need_left).min((cw - pad * 3) / 2).max(d(220));
         let right_x = pad + left_w + d(12);
         let right_w = (cw - right_x - pad).max(d(240));
         let bottom_y = ch - pad - btn_h;
@@ -3312,23 +3347,23 @@ unsafe fn layout_notes(dlg: &Dialog) {
         let tag_filter_w = (left_w - filter_w - gap).max(d(84));
         MoveWindow(*filter_combo, pad, pad, filter_w, d(220), 1);
         MoveWindow(*tag_filter_combo, pad + filter_w + gap, pad, tag_filter_w, d(220), 1);
-        let slbl_w = d(32);
+        let slbl_w = fit_w(*lbl_search, d(6), d(32));
         let search_w = (left_w - slbl_w - d(4)).max(d(60));
         MoveWindow(*lbl_search, pad, row2_y + d(4), slbl_w, d(20), 1);
         MoveWindow(*search, pad + slbl_w + d(4), row2_y, search_w, row_h, 1);
         MoveWindow(*list, pad, body_y, left_w, body_h, 1);
 
         let bgap = d(4);
-        let exp_w = d(48);
-        let imp_w = d(48);
-        let del_w = d(48);
-        let new_w = (left_w - del_w - imp_w - exp_w - bgap * 3).max(d(58));
+        let exp_w = fit_w(*btn_export, d(16), d(48));
+        let imp_w = fit_w(*btn_import, d(16), d(48));
+        let del_w = fit_w(*btn_del, d(16), d(48));
+        let new_w = (left_w - del_w - imp_w - exp_w - bgap * 3).max(fit_w(*btn_new, d(16), d(58)));
         MoveWindow(*btn_new, pad, bottom_y, new_w, btn_h, 1);
         MoveWindow(*btn_del, pad + new_w + bgap, bottom_y, del_w, btn_h, 1);
         MoveWindow(*btn_import, pad + new_w + bgap + del_w + bgap, bottom_y, imp_w, btn_h, 1);
         MoveWindow(*btn_export, pad + left_w - exp_w, bottom_y, exp_w, btn_h, 1);
 
-        let lbl_w = d(32);
+        let lbl_w = fit_w(*lbl_cat, d(6), d(32)).max(fit_w(*lbl_title, d(6), d(32))).max(fit_w(*lbl_tags, d(6), d(32)));
         let cat_w = d(92);
         let plus_w = d(28);
         let mut rx = right_x;
@@ -3481,7 +3516,7 @@ fn notes_zoom_font(dlg: &mut Dialog, mode: usize) {
         _ => NOTES_FONT_DEFAULT,
     };
     if next == *content_font_size && !content_font.is_null() {
-        set_text(*status, &format!("正文字号：{next}px（已到边界）"));
+        set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("正文字号：{next}px（已到边界）") } else { format!("Font size: {next}px (limit reached)") });
         return;
     }
     unsafe {
@@ -3496,7 +3531,7 @@ fn notes_zoom_font(dlg: &mut Dialog, mode: usize) {
         }
     }
     save_notes_font_size(owner, next);
-    set_text(*status, &format!("正文字号：{next}px（Ctrl+滚轮缩放，Ctrl+0 复位）"));
+    set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("正文字号：{next}px（Ctrl+滚轮缩放，Ctrl+0 复位）") } else { format!("Font size: {next}px (Ctrl+Wheel zoom, Ctrl+0 reset)") });
 }
 
 unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
@@ -3513,7 +3548,7 @@ unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "已配置的外部工具（双击列表项可直接启动，也可从顶部 Tools 按钮一键打开）",
+        omnicrt_native::i18n::pick("已配置的外部工具（双击列表项可直接启动，也可从顶部工具按钮一键打开）", "Configured tools (double-click to launch)"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
@@ -3530,15 +3565,15 @@ unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
     MoveWindow(list, pad, pad + d(22), inner_w, list_h, 1);
 
     let row_btn_y = pad + d(22) + list_h + gap;
-    place_button(hwnd, D_TOOLS_NEW, "+ 新建工具", 12, 190, 96);
-    place_button(hwnd, D_TOOLS_DEL, "删除", 116, 190, 62);
+    place_button(hwnd, D_TOOLS_NEW, omnicrt_native::i18n::pick("+ 新建工具", "+ New Tool"), 12, 190, 96);
+    place_button(hwnd, D_TOOLS_DEL, omnicrt_native::i18n::pick("删除", "Delete"), 116, 190, 62);
     MoveWindow(GetDlgItem(hwnd, D_TOOLS_NEW), pad, row_btn_y, d(96), d(28), 1);
     MoveWindow(GetDlgItem(hwnd, D_TOOLS_DEL), pad + d(104), row_btn_y, d(62), d(28), 1);
 
     let lbl_w = d(44);
     let row_h = d(24);
     let y1 = row_btn_y + d(36);
-    let lbl_name = child(hwnd, inst(), w!("STATIC"), "名称", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_name = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("名称", "Name"), WS_CHILD | WS_VISIBLE, 0);
     let name = child(
         hwnd,
         inst(),
@@ -3547,13 +3582,13 @@ unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_TOOLS_NAME,
     );
-    set_cue_banner(name, "例如：Telnet 密码获取工具");
+    set_cue_banner(name, omnicrt_native::i18n::pick("例如：Telnet 密码获取工具", "e.g., Wireshark / PuttyGen"));
     MoveWindow(lbl_name, pad, y1 + d(4), lbl_w, d(20), 1);
     MoveWindow(name, pad + lbl_w + gap, y1, inner_w - lbl_w - gap, row_h, 1);
 
     let y2 = y1 + row_h + gap;
     let browse_w = d(72);
-    let lbl_path = child(hwnd, inst(), w!("STATIC"), "路径", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_path = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("路径", "Path"), WS_CHILD | WS_VISIBLE, 0);
     let path = child(
         hwnd,
         inst(),
@@ -3562,14 +3597,14 @@ unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_TOOLS_PATH,
     );
-    set_cue_banner(path, "点右侧「浏览...」选择 .exe / .bat / .lnk 文件");
-    place_button(hwnd, D_TOOLS_BROWSE, "浏览...", 460, 260, 72);
+    set_cue_banner(path, omnicrt_native::i18n::pick("点右侧「浏览...」选择 .exe / .bat / .lnk 文件", "Click Browse... to select .exe / .bat / .lnk"));
+    place_button(hwnd, D_TOOLS_BROWSE, omnicrt_native::i18n::pick("浏览...", "Browse..."), 460, 260, 72);
     MoveWindow(lbl_path, pad, y2 + d(4), lbl_w, d(20), 1);
     MoveWindow(path, pad + lbl_w + gap, y2, inner_w - lbl_w - browse_w - gap * 2, row_h, 1);
     MoveWindow(GetDlgItem(hwnd, D_TOOLS_BROWSE), pad + inner_w - browse_w, y2 - d(1), browse_w, d(26), 1);
 
     let y3 = y2 + row_h + gap;
-    let lbl_args = child(hwnd, inst(), w!("STATIC"), "参数", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_args = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("参数", "Args"), WS_CHILD | WS_VISIBLE, 0);
     let args = child(
         hwnd,
         inst(),
@@ -3578,7 +3613,7 @@ unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_TOOLS_ARGS,
     );
-    set_cue_banner(args, "可选，启动参数（留空即可）");
+    set_cue_banner(args, omnicrt_native::i18n::pick("可选，启动参数（留空即可）", "Optional launch arguments"));
     MoveWindow(lbl_args, pad, y3 + d(4), lbl_w, d(20), 1);
     MoveWindow(args, pad + lbl_w + gap, y3, inner_w - lbl_w - gap, row_h, 1);
 
@@ -3589,12 +3624,12 @@ unsafe fn build_ext_tools(hwnd: HWND, dlg: &mut Dialog) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "选择路径并保存后，可直接点「启动」或从顶部 Tools 按钮打开",
+        omnicrt_native::i18n::pick("选择路径并保存后，可直接点「启动」或从顶部工具按钮打开", "Choose a path and Save, then Launch here or from Tools"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
-    place_button(hwnd, D_TOOLS_LAUNCH, "启动", 380, 340, 76);
-    place_button(hwnd, D_TOOLS_SAVE, "保存", 464, 340, 76);
+    place_button(hwnd, D_TOOLS_LAUNCH, omnicrt_native::i18n::pick("启动", "Launch"), 380, 340, 76);
+    place_button(hwnd, D_TOOLS_SAVE, omnicrt_native::i18n::pick("保存", "Save"), 464, 340, 76);
     MoveWindow(status, pad, bottom_y + d(5), inner_w - save_w - launch_w - gap * 2, d(20), 1);
     MoveWindow(GetDlgItem(hwnd, D_TOOLS_LAUNCH), pad + inner_w - save_w - launch_w - gap, bottom_y, launch_w, d(28), 1);
     MoveWindow(GetDlgItem(hwnd, D_TOOLS_SAVE), pad + inner_w - save_w, bottom_y, save_w, d(28), 1);
@@ -3692,7 +3727,7 @@ fn load_selected_ext_tool(dlg: &mut Dialog) {
         set_text(*name, &t.name);
         set_text(*path, &t.path);
         set_text(*args, &t.args);
-        set_text(*status, &format!("已选中：{}", t.name));
+        set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("已选中：{}", t.name) } else { format!("Selected: {}", t.name) });
     }
 }
 
@@ -3716,7 +3751,7 @@ fn ext_tools_new(dlg: &mut Dialog) {
     set_text(*name, "");
     set_text(*path, "");
     set_text(*args, "");
-    set_text(*status, "新建模式：点「浏览...」选工具路径后点「保存」");
+    set_text(*status, omnicrt_native::i18n::pick("新建模式：点「浏览...」选工具路径后点「保存」", "New tool: click Browse... to choose a path, then Save"));
 }
 
 fn ext_tools_browse(dlg: &mut Dialog) {
@@ -3726,11 +3761,11 @@ fn ext_tools_browse(dlg: &mut Dialog) {
     else {
         return;
     };
-    let filter: Vec<u16> = "可执行文件 (*.exe;*.bat;*.cmd;*.lnk;*.ps1)\0*.exe;*.bat;*.cmd;*.lnk;*.ps1\0所有文件 (*.*)\0*.*\0\0"
+    let filter: Vec<u16> = omnicrt_native::i18n::pick("可执行文件 (*.exe;*.bat;*.cmd;*.lnk;*.ps1)\0*.exe;*.bat;*.cmd;*.lnk;*.ps1\0所有文件 (*.*)\0*.*\0\0", "Executables (*.exe;*.bat;*.cmd;*.lnk;*.ps1)\0*.exe;*.bat;*.cmd;*.lnk;*.ps1\0All Files (*.*)\0*.*\0\0")
         .encode_utf16()
         .collect();
     let mut buf = vec![0u16; 4096];
-    let title_w = wide_z("选择外部工具");
+    let title_w = wide_z(omnicrt_native::i18n::pick("选择外部工具", "Select External Tool"));
     let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.hwndOwner = dlg.hwnd;
@@ -3754,7 +3789,7 @@ fn ext_tools_browse(dlg: &mut Dialog) {
             set_text(*name, &stem.to_string_lossy());
         }
     }
-    set_text(*status, "已选定路径，点「保存」即可加入 Tools 菜单");
+    set_text(*status, omnicrt_native::i18n::pick("已选定路径，点「保存」即可加入 Tools 菜单", "Path selected; click Save to add to Tools menu"));
 }
 
 fn ext_tools_save(dlg: &mut Dialog) {
@@ -3776,14 +3811,14 @@ fn ext_tools_save(dlg: &mut Dialog) {
         _ => return,
     };
     if path_s.is_empty() {
-        set_text(status_h, "请先选择或填写工具路径");
+        set_text(status_h, omnicrt_native::i18n::pick("请先选择或填写工具路径", "Please select or enter a tool path"));
         return;
     }
     let display_name = if name_s.is_empty() {
         std::path::Path::new(&path_s)
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "外部工具".into())
+            .unwrap_or_else(|| omnicrt_native::i18n::pick("外部工具", "External Tool").into())
     } else {
         name_s
     };
@@ -3809,8 +3844,8 @@ fn ext_tools_save(dlg: &mut Dialog) {
     }
     refresh_ext_tools_list(dlg, true);
     match res {
-        Some(Ok(())) => set_text(status_h, &format!("已保存：{display_name}")),
-        Some(Err(e)) => set_text(status_h, &format!("保存失败：{e}")),
+        Some(Ok(())) => set_text(status_h, &if omnicrt_native::i18n::is_zh() { format!("已保存：{display_name}") } else { format!("Saved: {display_name}") }),
+        Some(Err(e)) => set_text(status_h, &if omnicrt_native::i18n::is_zh() { format!("保存失败：{e}") } else { format!("Save failed: {e}") }),
         None => {}
     }
 }
@@ -3823,7 +3858,7 @@ fn ext_tools_delete(dlg: &mut Dialog) {
         _ => return,
     };
     let Some(id) = target_id else {
-        set_text(status_h, "请先在列表中选中一个工具");
+        set_text(status_h, omnicrt_native::i18n::pick("请先在列表中选中一个工具", "Select a tool from the list first"));
         return;
     };
     if let Some(app) = with_app(dlg.owner) {
@@ -3834,7 +3869,7 @@ fn ext_tools_delete(dlg: &mut Dialog) {
         *selected_id = None;
     }
     refresh_ext_tools_list(dlg, true);
-    set_text(status_h, "已删除");
+    set_text(status_h, omnicrt_native::i18n::pick("已删除", "Deleted"));
 }
 
 fn launch_current_ext_tool(dlg: &mut Dialog) {
@@ -3865,10 +3900,15 @@ fn launch_current_ext_tool(dlg: &mut Dialog) {
         extra: serde_json::Map::new(),
     };
     match launch_external_tool(dlg.hwnd, &tool) {
-        Ok(()) => set_text(status_h, &format!("已启动：{}", tool.name)),
+        Ok(()) => set_text(status_h, &if omnicrt_native::i18n::is_zh() { format!("已启动：{}", tool.name) } else { format!("Launched: {}", tool.name) }),
         Err(e) => set_text(status_h, &e),
     }
 }
+
+fn notes_all_cat() -> &'static str { omnicrt_native::i18n::pick("全部", "All") }
+fn notes_all_tag() -> &'static str { omnicrt_native::i18n::pick("全部标签", "All Tags") }
+fn is_all_cat(s: &str) -> bool { s.is_empty() || s == "全部" || s == "All" }
+fn is_all_tag(s: &str) -> bool { s.is_empty() || s == "全部标签" || s == "All Tags" }
 
 fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
     let Kind::Notes {
@@ -3896,7 +3936,7 @@ fn populate_note_categories(dlg: &Dialog, keep_filter: Option<&str>) {
 
     unsafe {
         SendMessageW(*filter_combo, CB_RESETCONTENT, 0, 0);
-        let all_w = wide_z("全部");
+        let all_w = wide_z(notes_all_cat());
         SendMessageW(*filter_combo, CB_ADDSTRING, 0, all_w.as_ptr() as isize);
         let mut filter_idx: usize = 0;
         for (i, c) in cats.iter().enumerate() {
@@ -3936,7 +3976,7 @@ fn populate_note_tags(dlg: &Dialog, keep_filter: Option<&str>) {
         .unwrap_or_else(|| combo_text(*tag_filter_combo));
     unsafe {
         SendMessageW(*tag_filter_combo, CB_RESETCONTENT, 0, 0);
-        let all_w = wide_z("全部标签");
+        let all_w = wide_z(notes_all_tag());
         SendMessageW(*tag_filter_combo, CB_ADDSTRING, 0, all_w.as_ptr() as isize);
         let mut sel_idx: usize = 0;
         for (i, t) in tags.iter().enumerate() {
@@ -3981,13 +4021,13 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
                 .iter()
                 .filter(|n| {
                     let cat_ok = filter.is_empty()
-                        || filter == "全部"
+                        || is_all_cat(&filter)
                         || n.category.eq_ignore_ascii_case(&filter);
                     if !cat_ok {
                         return false;
                     }
                     let tag_ok = tag_filter.is_empty()
-                        || tag_filter == "全部标签"
+                        || is_all_tag(&tag_filter)
                         || n.tags.iter().any(|t| t.eq_ignore_ascii_case(&tag_filter));
                     if !tag_ok {
                         return false;
@@ -4002,7 +4042,7 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
                 })
                 .map(|n| {
                     let t = if n.title.trim().is_empty() {
-                        "(无标题)"
+                        omnicrt_native::i18n::pick("(无标题)", "(Untitled)")
                     } else {
                         n.title.trim()
                     };
@@ -4036,7 +4076,7 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
     if filtered_ids.is_empty() {
         *selected_id = None;
         if sync_editor {
-            let def_cat = if filter != "全部" && !filter.is_empty() {
+            let def_cat = if !is_all_cat(&filter) {
                 filter.as_str()
             } else {
                 "OLT"
@@ -4047,9 +4087,9 @@ fn refresh_notes_list(dlg: &mut Dialog, sync_editor: bool) {
             set_text(*content, "");
             let total = with_app(dlg.owner).map(|a| a.store.notes.len()).unwrap_or(0);
             if total == 0 {
-                set_text(*status, "还没有笔记，填好分类、标题和命令后点「保存」");
+                set_text(*status, omnicrt_native::i18n::pick("还没有笔记，填好分类、标题和命令后点「保存」", "No notes yet"));
             } else {
-                set_text(*status, "当前筛选条件下没有匹配笔记");
+                set_text(*status, omnicrt_native::i18n::pick("当前筛选条件下没有匹配笔记", "No notes match the current filter"));
             }
         }
         return;
@@ -4096,7 +4136,7 @@ fn load_selected_note(dlg: &mut Dialog) {
         set_text(*tags_edit, &omnicrt_native::data::format_tags(&note.tags));
         let display_content = note.content.replace("\r\n", "\n").replace('\n', "\r\n");
         set_text(*content, &display_content);
-        set_text(*status, &format!("已加载：[{}] {}", note.category, note.title));
+        set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("已加载：[{}] {}", note.category, note.title) } else { format!("Loaded: [{}] {}", note.category, note.title) });
     }
 }
 
@@ -4121,13 +4161,13 @@ fn notes_start_new(dlg: &mut Dialog) {
         SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
     }
     let filter = combo_text(*filter_combo);
-    let def_cat = if filter != "全部" && !filter.is_empty() {
+    let def_cat = if !is_all_cat(&filter) {
         filter
     } else {
         "OLT".to_string()
     };
     let tag_filter = combo_text(*tag_filter_combo);
-    let def_tag = if tag_filter != "全部标签" && !tag_filter.is_empty() {
+    let def_tag = if !is_all_tag(&tag_filter) {
         tag_filter
     } else {
         String::new()
@@ -4136,7 +4176,7 @@ fn notes_start_new(dlg: &mut Dialog) {
     set_text(*title, "");
     set_text(*tags_edit, &def_tag);
     set_text(*content, "");
-    set_text(*status, "新建笔记：填好分类、标题、标签和命令后点「保存」");
+    set_text(*status, omnicrt_native::i18n::pick("新建笔记：填好分类、标题、标签和命令后点「保存」", "New note"));
     unsafe {
         SetFocus(*title);
     }
@@ -4183,7 +4223,7 @@ fn notes_save_current(dlg: &mut Dialog) {
     let content_s = content_raw.replace("\r\n", "\n");
 
     if title_s.is_empty() && content_s.trim().is_empty() {
-        set_text(status_hwnd, "标题和命令内容不能同时为空");
+        set_text(status_hwnd, omnicrt_native::i18n::pick("标题和命令内容不能同时为空", "Title and content cannot both be empty"));
         return;
     }
     let final_title = if title_s.is_empty() {
@@ -4191,7 +4231,7 @@ fn notes_save_current(dlg: &mut Dialog) {
             .lines()
             .find(|l| !l.trim().is_empty())
             .map(|l| l.trim().chars().take(24).collect::<String>())
-            .unwrap_or_else(|| "未命名命令".to_string())
+            .unwrap_or_else(|| omnicrt_native::i18n::pick("未命名命令", "Untitled").to_string())
     } else {
         title_s
     };
@@ -4223,26 +4263,30 @@ fn notes_save_current(dlg: &mut Dialog) {
                 *selected_id = saved_id;
             }
             let cur_filter = combo_text(filter_hwnd);
-            let next_filter = if cur_filter != "全部" && !cur_filter.eq_ignore_ascii_case(&cat) {
-                "全部"
+            let next_filter = if !is_all_cat(&cur_filter) && !cur_filter.eq_ignore_ascii_case(&cat) {
+                notes_all_cat()
+            } else if is_all_cat(&cur_filter) {
+                notes_all_cat()
             } else {
                 cur_filter.as_str()
             };
             let cur_tag_filter = combo_text(tag_filter_hwnd);
-            let next_tag_filter = if cur_tag_filter != "全部标签"
+            let next_tag_filter = if !is_all_tag(&cur_tag_filter)
                 && !tags.iter().any(|t| t.eq_ignore_ascii_case(&cur_tag_filter))
             {
-                "全部标签"
+                notes_all_tag()
+            } else if is_all_tag(&cur_tag_filter) {
+                notes_all_tag()
             } else {
                 cur_tag_filter.as_str()
             };
             populate_note_categories(dlg, Some(next_filter));
             populate_note_tags(dlg, Some(next_tag_filter));
             refresh_notes_list(dlg, true);
-            set_text(status_hwnd, &format!("已保存：[{}] {}", cat, final_title));
+            set_text(status_hwnd, &if omnicrt_native::i18n::is_zh() { format!("已保存：[{}] {}", cat, final_title) } else { format!("Saved: [{}] {}", cat, final_title) });
         }
         Some(Err(e)) => {
-            set_text(status_hwnd, &format!("保存失败：{}", e));
+            set_text(status_hwnd, &if omnicrt_native::i18n::is_zh() { format!("保存失败：{}", e) } else { format!("Save failed: {}", e) });
         }
         None => {}
     }
@@ -4261,7 +4305,7 @@ fn notes_delete_current(dlg: &mut Dialog) {
         (selected_id.clone(), *status)
     };
     let Some(id) = target_id else {
-        set_text(status_hwnd, "请先在左侧选中要删除的笔记");
+        set_text(status_hwnd, omnicrt_native::i18n::pick("请先在左侧选中要删除的笔记", "Select a note to delete first"));
         return;
     };
     let res = with_app(dlg.owner).map(|app| {
@@ -4276,10 +4320,10 @@ fn notes_delete_current(dlg: &mut Dialog) {
             populate_note_categories(dlg, None);
             populate_note_tags(dlg, None);
             refresh_notes_list(dlg, true);
-            set_text(status_hwnd, "已删除该条笔记");
+            set_text(status_hwnd, omnicrt_native::i18n::pick("已删除该条笔记", "Note deleted"));
         }
         Some(Err(e)) => {
-            set_text(status_hwnd, &format!("删除失败：{}", e));
+            set_text(status_hwnd, &if omnicrt_native::i18n::is_zh() { format!("删除失败：{}", e) } else { format!("Delete failed: {}", e) });
         }
         None => {}
     }
@@ -4294,7 +4338,7 @@ fn notes_copy_current(dlg: &Dialog) {
     };
     let full = get_text(*content);
     if full.is_empty() {
-        set_text(*status, "当前命令内容为空");
+        set_text(*status, omnicrt_native::i18n::pick("当前命令内容为空", "Note content is empty"));
         return;
     }
     let mut start: u32 = 0;
@@ -4314,16 +4358,16 @@ fn notes_copy_current(dlg: &Dialog) {
         if e > s {
             let sel = String::from_utf16_lossy(&utf16[s..e]);
             clipboard_set(dlg.hwnd, &sel);
-            set_text(*status, "已复制选中命令");
+            set_text(*status, omnicrt_native::i18n::pick("已复制选中命令", "Copied selection"));
             return;
         }
     }
     clipboard_set(dlg.hwnd, &full);
-    set_text(*status, "已复制全部命令");
+    set_text(*status, omnicrt_native::i18n::pick("已复制全部命令", "Copied full note"));
 }
 fn pick_json_file(owner: HWND, save: bool, default_name: &str) -> Option<std::path::PathBuf> {
     let mut filter: Vec<u16> = Vec::new();
-    for part in ["JSON 文件 (*.json)", "*.json", "所有文件 (*.*)", "*.*"] {
+    for part in [omnicrt_native::i18n::pick("JSON 文件 (*.json)", "JSON Files (*.json)"), "*.json", omnicrt_native::i18n::pick("所有文件 (*.*)", "All Files (*.*)"), "*.*"] {
         filter.extend(part.encode_utf16());
         filter.push(0);
     }
@@ -4335,9 +4379,9 @@ fn pick_json_file(owner: HWND, save: bool, default_name: &str) -> Option<std::pa
     }
     let def_ext = wide_z("json");
     let title = wide_z(if save {
-        "导出全部笔记 / Export Notes"
+        omnicrt_native::i18n::pick("导出全部笔记", "Export Notes")
     } else {
-        "导入笔记 / Import Notes"
+        omnicrt_native::i18n::pick("导入笔记", "Import Notes")
     });
     let mut ofn: OPENFILENAMEW = unsafe { zeroed() };
     ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
@@ -4398,10 +4442,10 @@ fn notes_export_json(dlg: &mut Dialog) {
     let count = app.store.notes.len();
     match app.store.export_notes_json(&extra_cats) {
         Ok(json) => match std::fs::write(&path, json) {
-            Ok(()) => set_text(status, &format!("已导出 {count} 条笔记")),
-            Err(e) => set_text(status, &format!("导出失败: {e}")),
+            Ok(()) => set_text(status, &if omnicrt_native::i18n::is_zh() { format!("已导出 {count} 条笔记") } else { format!("Exported {count} note(s)") }),
+            Err(e) => set_text(status, &if omnicrt_native::i18n::is_zh() { format!("导出失败: {e}") } else { format!("Export failed: {e}") }),
         },
-        Err(e) => set_text(status, &format!("序列化失败: {e}")),
+        Err(e) => set_text(status, &if omnicrt_native::i18n::is_zh() { format!("序列化失败: {e}") } else { format!("Serialize failed: {e}") }),
     }
 }
 
@@ -4416,7 +4460,7 @@ fn notes_import_json(dlg: &mut Dialog) {
     let raw = match std::fs::read_to_string(&path) {
         Ok(s) => s,
         Err(e) => {
-            set_text(status, &format!("读取失败: {e}"));
+            set_text(status, &if omnicrt_native::i18n::is_zh() { format!("读取失败: {e}") } else { format!("Read failed: {e}") });
             return;
         }
     };
@@ -4460,19 +4504,19 @@ fn notes_import_json(dlg: &mut Dialog) {
             populate_note_categories(dlg, None);
             populate_note_tags(dlg, None);
             refresh_notes_list(dlg, true);
-            set_text(status, &format!("导入完成：新增 {added} 条，更新 {updated} 条"));
+            set_text(status, &if omnicrt_native::i18n::is_zh() { format!("导入完成：新增 {added} 条，更新 {updated} 条") } else { format!("Import complete: added {added}, updated {updated}") });
         }
-        Err(e) => set_text(status, &format!("导入失败: {e}")),
+        Err(e) => set_text(status, &if omnicrt_native::i18n::is_zh() { format!("导入失败: {e}") } else { format!("Import failed: {e}") }),
     }
 }
 
 fn notes_add_category(dlg: &mut Dialog) {
     let mut picked: Option<String> = None;
     let res_ptr: *mut Option<String> = &mut picked;
-    let mut modal = open_dialog(dlg.owner, "新建自定义分类 / New Category", 340, 136);
+    let mut modal = open_dialog(dlg.owner, omnicrt_native::i18n::pick("新建自定义分类", "New Category"), 340, 136);
     unsafe {
         let hwnd = modal.hwnd;
-        wide_label(hwnd, "分类名", 12, 20, 56);
+        wide_label(hwnd, omnicrt_native::i18n::pick("分类名", "Name"), 12, 20, 56);
         let name = child(
             hwnd,
             inst(),
@@ -4482,8 +4526,8 @@ fn notes_add_category(dlg: &mut Dialog) {
             0,
         );
         MoveWindow(name, d(72), d(16), d(244), d(24), 1);
-        place_button(hwnd, D_OK, "确定", 164, 58, 72);
-        place_button(hwnd, D_CANCEL, "取消", 244, 58, 72);
+        place_button(hwnd, D_OK, omnicrt_native::i18n::pick("确定", "OK"), 164, 58, 72);
+        place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 244, 58, 72);
         apply_font(modal.owner, hwnd);
         modal.kind = Kind::NoteCategory {
             name,
@@ -4506,7 +4550,7 @@ fn notes_add_category(dlg: &mut Dialog) {
         {
             set_text(*cat_combo, &new_cat);
             if added {
-                set_text(*status, &format!("已添加自定义分类：{}", new_cat));
+                set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("已添加自定义分类：{}", new_cat) } else { format!("Added category: {}", new_cat) });
             } else {
                 set_text(*status, &format!("已切换到分类：{}", new_cat));
             }
@@ -4535,7 +4579,7 @@ unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "send 转义: \\r 回车  \\n 换行  \\t Tab  \\p 暂停1秒(可连写)  \\e ESC\n\\b 退格  \\0 空字节  \\xNN 十六进制  \\\\ 反斜杠",
+        omnicrt_native::i18n::pick("send 转义: \\r 回车  \\n 换行  \\t Tab  \\p 暂停1秒(可连写)  \\e ESC\n\\b 退格  \\0 空字节  \\xNN 十六进制  \\\\ 反斜杠", "send escapes: \\r Enter  \\n LF  \\t Tab  \\p 1s pause  \\e ESC\n\\b BS  \\0 NUL  \\xNN hex  \\\\ backslash"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
@@ -4552,14 +4596,14 @@ unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
         70,
     );
     super::chrome::subclass_button(send_enter);
-    label(hwnd, "Label", 12, 16);
-    label(hwnd, "Action", 12, 46);
-    label(hwnd, "Command", 12, 76);
+    label(hwnd, omnicrt_native::i18n::pick("名称", "Label"), 12, 16);
+    label(hwnd, omnicrt_native::i18n::pick("类型", "Action"), 12, 46);
+    label(hwnd, omnicrt_native::i18n::pick("命令内容", "Command"), 12, 76);
     MoveWindow(content, d(110), d(72), d(410), d(84), 1);
-    label(hwnd, "Group", 12, 206);
-    label(hwnd, "Color", 12, 236);
-    label(hwnd, "Description", 12, 266);
-    label(hwnd, "Send Enter", 12, 296);
+    label(hwnd, omnicrt_native::i18n::pick("分组", "Group"), 12, 206);
+    label(hwnd, omnicrt_native::i18n::pick("颜色", "Color"), 12, 236);
+    label(hwnd, omnicrt_native::i18n::pick("描述", "Description"), 12, 266);
+    label(hwnd, omnicrt_native::i18n::pick("附加回车", "Send Enter"), 12, 296);
     MoveWindow(send_enter, d(110), d(292), d(22), d(22), 1);
     for item in ["send", "hex", "script"] {
         combo_add(action, item);
@@ -4590,8 +4634,8 @@ unsafe fn build_button(dlg: &mut Dialog, editing_id: Option<&str>) {
             .and_then(|v| v.as_bool())
             .unwrap_or(false),
     );
-    place_button(hwnd, D_OK, "Save", 110, 334, 90);
-    place_button(hwnd, D_CANCEL, "Cancel", 210, 334, 90);
+    place_button(hwnd, D_OK, omnicrt_native::i18n::pick("保存", "Save"), 110, 334, 90);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 210, 334, 90);
     apply_font(dlg.owner, hwnd);
     SetFocus(label_edit);
     dlg.kind = Kind::Button {
@@ -4642,30 +4686,30 @@ unsafe fn build_script(dlg: &mut Dialog) {
     );
     MoveWindow(source, d(12), d(42), d(600), d(220), 1);
     MoveWindow(log, d(12), d(272), d(600), d(160), 1);
-    place_button(hwnd, D_RUN, "Run", 12, 444, 80);
-    place_button(hwnd, D_STOP, "Stop", 100, 444, 80);
-    place_button(hwnd, D_CANCEL, "Close", 188, 444, 80);
+    place_button(hwnd, D_RUN, omnicrt_native::i18n::pick("运行", "Run"), 12, 444, 80);
+    place_button(hwnd, D_STOP, omnicrt_native::i18n::pick("停止", "Stop"), 100, 444, 80);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("关闭", "Close"), 188, 444, 80);
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Script { source, log };
 }
 
 unsafe fn build_data(dlg: &mut Dialog) {
     let hwnd = dlg.hwnd;
-    label(hwnd, "config.json dataDir", 12, 16);
+    wide_label(hwnd, omnicrt_native::i18n::pick("数据目录 (dataDir)", "Data Dir (dataDir)"), 12, 16, 160);
     let path = edit(hwnd, 12, 40);
     MoveWindow(path, d(12), d(40), d(520), d(22), 1);
     if let Some(app) = with_app(dlg.owner) {
         set_text(path, &app.config.data_dir);
     }
-    place_button(hwnd, D_APPLY, "Apply", 12, 80, 90);
-    place_button(hwnd, D_CANCEL, "Cancel", 112, 80, 90);
+    place_button(hwnd, D_APPLY, omnicrt_native::i18n::pick("应用", "Apply"), 12, 80, 90);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("取消", "Cancel"), 112, 80, 90);
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::Data { path };
 }
 
 unsafe fn build_tftp(dlg: &mut Dialog) {
     let hwnd = dlg.hwnd;
-    wide_label(hwnd, "Bind IP / 绑定地址", 12, 14, 180);
+    wide_label(hwnd, omnicrt_native::i18n::pick("绑定地址", "Bind IP"), 12, 14, 180);
     let bind = child(
         hwnd,
         inst(),
@@ -4675,28 +4719,28 @@ unsafe fn build_tftp(dlg: &mut Dialog) {
         80,
     );
     MoveWindow(bind, d(200), d(12), d(220), d(220), 1);
-    wide_label(hwnd, "Port / 端口", 440, 14, 80);
+    wide_label(hwnd, omnicrt_native::i18n::pick("端口", "Port"), 440, 14, 80);
     let port = edit(hwnd, 520, 12);
     MoveWindow(port, d(520), d(12), d(80), d(22), 1);
 
-    wide_label(hwnd, "Root Dir / 根目录", 12, 48, 180);
+    wide_label(hwnd, omnicrt_native::i18n::pick("根目录", "Root Dir"), 12, 48, 180);
     let root = edit(hwnd, 200, 46);
     MoveWindow(root, d(200), d(46), d(300), d(22), 1);
-    place_button(hwnd, D_TFTP_OPEN, "Open Folder", 510, 42, 100);
+    place_button(hwnd, D_TFTP_OPEN, omnicrt_native::i18n::pick("打开目录", "Open Folder"), 510, 42, 100);
 
     let upload = tftp_check(hwnd, 71, 12, 84);
-    wide_label(hwnd, "Allow Upload (WRQ)", 40, 86, 180);
+    wide_label(hwnd, omnicrt_native::i18n::pick("允许上传 (WRQ)", "Allow Upload (WRQ)"), 40, 86, 180);
     let download = tftp_check(hwnd, 72, 230, 84);
-    wide_label(hwnd, "Allow Download (RRQ)", 258, 86, 190);
+    wide_label(hwnd, omnicrt_native::i18n::pick("允许下载 (RRQ)", "Allow Download (RRQ)"), 258, 86, 190);
     let overwrite = tftp_check(hwnd, 73, 460, 84);
-    wide_label(hwnd, "Overwrite existing", 488, 86, 140);
+    wide_label(hwnd, omnicrt_native::i18n::pick("允许覆盖已有文件", "Overwrite existing"), 488, 86, 140);
     let _ = (upload, download, overwrite);
 
     let toggle = child(
         hwnd,
         inst(),
         w!("BUTTON"),
-        "Start",
+        omnicrt_native::i18n::pick("启动", "Start"),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
         D_TFTP_TOGGLE,
     );
@@ -4706,13 +4750,13 @@ unsafe fn build_tftp(dlg: &mut Dialog) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "Stopped",
+        omnicrt_native::i18n::pick("已停止", "Stopped"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
     MoveWindow(status, d(116), d(124), d(480), d(20), 1);
 
-    wide_label(hwnd, "Transfer Log / 传输日志", 12, 156, 220);
+    wide_label(hwnd, omnicrt_native::i18n::pick("传输日志", "Transfer Log"), 12, 156, 220);
     let log = child(
         hwnd,
         inst(),
@@ -4728,9 +4772,9 @@ unsafe fn build_tftp(dlg: &mut Dialog) {
         81,
     );
     MoveWindow(log, d(12), d(178), d(600), d(250), 1);
-    place_button(hwnd, D_TFTP_REFRESH, "Refresh", 12, 442, 90);
-    place_button(hwnd, D_TFTP_CLEAR, "Clear", 110, 442, 90);
-    place_button(hwnd, D_CANCEL, "Close", 210, 442, 90);
+    place_button(hwnd, D_TFTP_REFRESH, omnicrt_native::i18n::pick("刷新", "Refresh"), 12, 442, 90);
+    place_button(hwnd, D_TFTP_CLEAR, omnicrt_native::i18n::pick("清空", "Clear"), 110, 442, 90);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("关闭", "Close"), 210, 442, 90);
 
     let mut bind_text = "0.0.0.0".to_string();
     let mut port_text = "69".to_string();
@@ -4819,12 +4863,12 @@ fn tftp_toggle(dlg: &mut Dialog) {
     if was_running {
         app.stop_tftp();
         app.refresh_tftp_dialog();
-        set_text(status, "Stopped");
+        set_text(status, omnicrt_native::i18n::pick("已停止", "Stopped"));
         return;
     }
     if port_num == 0 {
         app.refresh_tftp_dialog();
-        set_text(status, "Port must be 1-65535");
+        set_text(status, omnicrt_native::i18n::pick("端口必须是 1-65535", "Port must be 1-65535"));
         return;
     }
     match app.start_tftp() {
@@ -4848,16 +4892,16 @@ unsafe fn build_session_log(dlg: &mut Dialog) {
     );
     MoveWindow(status, d(12), d(12), d(600), d(20), 1);
 
-    wide_label(hwnd, "Log Dir / 日志目录", 12, 42, 180);
+    wide_label(hwnd, omnicrt_native::i18n::pick("日志目录", "Log Dir"), 12, 42, 180);
     let dir = edit(hwnd, 200, 40);
     MoveWindow(dir, d(200), d(40), d(300), d(22), 1);
-    place_button(hwnd, D_LOG_OPEN_DIR, "Open Folder", 510, 36, 100);
+    place_button(hwnd, D_LOG_OPEN_DIR, omnicrt_native::i18n::pick("打开目录", "Open Folder"), 510, 36, 100);
 
-    wide_label(hwnd, "File Name / 日志文件名", 12, 76, 180);
+    wide_label(hwnd, omnicrt_native::i18n::pick("日志文件名", "File Name"), 12, 76, 180);
     let file_name = edit(hwnd, 200, 74);
     MoveWindow(file_name, d(200), d(74), d(410), d(22), 1);
 
-    wide_label(hwnd, "Log Mode / 日志模式", 12, 110, 180);
+    wide_label(hwnd, omnicrt_native::i18n::pick("日志模式", "Log Mode"), 12, 110, 180);
     let mode = child(
         hwnd,
         inst(),
@@ -4872,29 +4916,29 @@ unsafe fn build_session_log(dlg: &mut Dialog) {
     }
 
     let timestamps = tftp_check(hwnd, 74, 200, 144);
-    wide_label(hwnd, "Include Timestamps / 包含时间戳", 228, 146, 240);
+    wide_label(hwnd, omnicrt_native::i18n::pick("包含时间戳", "Include Timestamps"), 228, 146, 240);
     let _ = timestamps;
 
     let toggle = child(
         hwnd,
         inst(),
         w!("BUTTON"),
-        "Start Logging",
+        omnicrt_native::i18n::pick("开始记录", "Start Logging"),
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
         D_LOG_TOGGLE,
     );
     super::chrome::subclass_button(toggle);
     MoveWindow(toggle, d(12), d(184), d(130), d(28), 1);
-    place_button(hwnd, D_LOG_SAVE, "Save Defaults", 150, 184, 120);
-    place_button(hwnd, D_LOG_OPEN_FILE, "Open Log File", 280, 184, 120);
-    place_button(hwnd, D_CANCEL, "Close", 410, 184, 90);
+    place_button(hwnd, D_LOG_SAVE, omnicrt_native::i18n::pick("保存默认设置", "Save Defaults"), 150, 184, 120);
+    place_button(hwnd, D_LOG_OPEN_FILE, omnicrt_native::i18n::pick("打开日志文件", "Open Log File"), 280, 184, 120);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::pick("关闭", "Close"), 410, 184, 90);
 
     let mut dir_text = String::new();
     let mut file_text = String::new();
     let mut mode_text = "clean".to_string();
     let mut stamps = false;
     let mut logging = false;
-    let mut status_text = "No active session — default settings only".to_string();
+    let mut status_text = omnicrt_native::i18n::pick("无活动会话 — 仅修改默认设置", "No active session — default settings only").to_string();
     if let Some(app) = with_app(dlg.owner) {
         dir_text = if app.config.log_dir.trim().is_empty() {
             app.default_log_dir().display().to_string()
@@ -4935,7 +4979,7 @@ unsafe fn build_session_log(dlg: &mut Dialog) {
     put_check(dlg, 74, stamps);
     set_text(status, &status_text);
     if logging {
-        set_text(toggle, "Stop Logging");
+        set_text(toggle, omnicrt_native::i18n::pick("停止记录", "Stop Logging"));
     }
     apply_font(dlg.owner, hwnd);
     dlg.kind = Kind::SessionLog {
@@ -4975,7 +5019,7 @@ fn session_log_save_defaults(dlg: &Dialog) {
         app.save_log_defaults(dir, mode, stamps);
         let line = app.log_status_line();
         set_text(status, &line);
-        app.set_status("Log defaults saved");
+        app.set_status(omnicrt_native::i18n::pick("已保存日志默认设置", "Log defaults saved"));
     }
 }
 
@@ -4992,15 +5036,15 @@ fn session_log_toggle(dlg: &mut Dialog) {
         app.stop_session_log();
         set_text(status, &app.log_status_line());
         if let Kind::SessionLog { toggle, .. } = dlg.kind {
-            set_text(toggle, "Start Logging");
+            set_text(toggle, omnicrt_native::i18n::pick("开始记录", "Start Logging"));
         }
         return;
     }
     match app.start_session_log(&dir, &file_name, &mode, stamps) {
         Ok(path) => {
-            set_text(status, &format!("Logging to: {}", path.display()));
+            set_text(status, &if omnicrt_native::i18n::is_zh() { format!("正在记录：{}", path.display()) } else { format!("Logging to: {}", path.display()) });
             if let Kind::SessionLog { toggle, .. } = dlg.kind {
-                set_text(toggle, "Stop Logging");
+                set_text(toggle, omnicrt_native::i18n::pick("停止记录", "Stop Logging"));
             }
         }
         Err(err) => {
@@ -5382,7 +5426,12 @@ fn commit_default(dlg: &mut Dialog) {
 
 // ───────────────────────── AI assistant window ─────────────────────────
 
-const AI_DEFAULT_TIP: &str = "仅发送下方输入框内容 · 发送前本地脱敏并预览 · 回答只复制/填入命令框，绝不直接下发";
+fn ai_default_tip() -> &'static str {
+    omnicrt_native::i18n::pick(
+        "仅发送下方输入框内容 · 发送前本地脱敏并预览 · 回答只复制/填入命令框，绝不直接下发",
+        "Only sends the input below · Local redaction and preview · Answers are never auto-sent",
+    )
+}
 
 pub fn is_ai_open() -> bool {
     hwnd_alive(&AI_HWND)
@@ -5527,7 +5576,7 @@ fn ai_snapshot(dlg: &Dialog) -> Option<(HWND, bool, AiSnapshot)> {
         return None;
     };
     if pending.is_some() {
-        ai_set_status(dlg, "请求进行中，回答回来后再切换停靠");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("请求进行中，回答回来后再切换停靠", "Request in progress; wait before toggling dock"));
         return None;
     }
     Some((
@@ -5599,7 +5648,7 @@ fn open_ai_window(owner: HWND, docked: bool, snap: Option<AiSnapshot>) {
         } else {
             let width = dp(dpi, 660);
             let height = dp(dpi, 640);
-            let title = wide_z("AI 助手 / AI Assistant（本地脱敏）");
+            let title = wide_z(omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::DlgAi));
             let mut or: RECT = zeroed();
             GetWindowRect(owner, &mut or);
             let x = or.left + ((or.right - or.left) - width) / 2;
@@ -5677,7 +5726,11 @@ fn open_ai_window(owner: HWND, docked: bool, snap: Option<AiSnapshot>) {
             ai_refresh_key_cue(&boxed);
             ai_set_status(
                 &boxed,
-                if docked { "已靠右停靠（拖左侧边线调宽）" } else { "已恢复为独立浮动窗口" },
+                if docked {
+                omnicrt_native::i18n::pick("已靠右停靠（拖左侧边线调宽）", "Docked right (drag left edge to resize)")
+            } else {
+                omnicrt_native::i18n::pick("已恢复为独立浮动窗口", "Restored to floating window")
+            },
             );
         }
         let raw = Box::into_raw(boxed);
@@ -5718,7 +5771,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
             id,
         )
     };
-    let lbl_preset = st("服务商");
+    let lbl_preset = st(omnicrt_native::i18n::pick("服务商", "Provider"));
     let preset = child(
         hwnd,
         inst(),
@@ -5728,27 +5781,30 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
         D_AI_PRESET,
     );
     for p in omnicrt_native::ai::AI_PRESETS {
-        combo_add(preset, p.label);
+        combo_add(preset, p.display_label());
     }
-    combo_add(preset, "自定义");
-    place_button(hwnd, D_AI_GETKEY, "申请 Key", 0, 0, 84);
-    let lbl_base = st("接口");
+    combo_add(preset, omnicrt_native::i18n::pick("自定义", "Custom"));
+    place_button(hwnd, D_AI_GETKEY, omnicrt_native::i18n::pick("申请 Key", "Get Key"), 0, 0, 84);
+    let lbl_base = st(omnicrt_native::i18n::pick("接口", "Endpoint"));
     let base = ed(D_AI_BASE, ES_AUTOHSCROLL as u32);
-    set_cue_banner(base, "https://api.deepseek.com/v1  或本机 http://127.0.0.1:11434/v1");
+    set_cue_banner(base, omnicrt_native::i18n::pick(
+        "https://api.deepseek.com/v1  或本机 http://127.0.0.1:11434/v1",
+        "https://api.deepseek.com/v1  or local http://127.0.0.1:11434/v1",
+    ));
     set_text(base, &ai_cfg_str(owner, "aiBaseUrl"));
 
-    let lbl_model = st("模型");
+    let lbl_model = st(omnicrt_native::i18n::pick("模型", "Model"));
     let model = ed(D_AI_MODEL, ES_AUTOHSCROLL as u32);
     set_cue_banner(model, "deepseek-chat / qwen2.5:7b");
     set_text(model, &ai_cfg_str(owner, "aiModel"));
     let lbl_key = st("Key");
     let key = ed(D_AI_KEY, ES_AUTOHSCROLL as u32 | ES_PASSWORD as u32);
-    place_button(hwnd, D_AI_TEST, "测试连接", 0, 0, 84);
-    place_button(hwnd, D_AI_CFG, "设置", 0, 0, 72);
+    place_button(hwnd, D_AI_TEST, omnicrt_native::i18n::pick("测试连接", "Test"), 0, 0, 84);
+    place_button(hwnd, D_AI_CFG, omnicrt_native::i18n::pick("设置", "Settings"), 0, 0, 72);
     let summary = st("");
-    place_button(hwnd, D_AI_SAVE_CFG, "保存配置", 0, 0, 84);
+    place_button(hwnd, D_AI_SAVE_CFG, omnicrt_native::i18n::pick("保存配置", "Save"), 0, 0, 84);
 
-    let lbl_mode = st("模式");
+    let lbl_mode = st(omnicrt_native::i18n::pick("模式", "Mode"));
     let mode = child(
         hwnd,
         inst(),
@@ -5761,8 +5817,8 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
         combo_add(mode, m.label());
     }
     SendMessageW(mode, CB_SETCURSEL, 0, 0);
-    let tip = st(AI_DEFAULT_TIP);
-    let lbl_device = st("设备");
+    let tip = st(ai_default_tip());
+    let lbl_device = st(omnicrt_native::i18n::pick("设备", "Device"));
     let device = child(
         hwnd,
         inst(),
@@ -5771,7 +5827,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWN as u32 | CBS_AUTOHSCROLL as u32,
         D_AI_DEVICE,
     );
-    for dname in omnicrt_native::ai::AI_DEVICES {
+    for dname in omnicrt_native::ai::ai_devices() {
         combo_add(device, dname);
     }
     let saved_dev = ai_cfg_str(owner, "aiDevice");
@@ -5785,25 +5841,28 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
         D_AI_INPUT,
         ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_WANTRETURN as u32 | WS_VSCROLL,
     );
-    set_cue_banner(input, "例如：华为 OLT 查看 0/1 口下 ONT 的光功率；或粘贴一段报错让 AI 解析");
+    set_cue_banner(input, omnicrt_native::i18n::pick(
+        "例如：华为 OLT 查看 0/1 口下 ONT 的光功率；或粘贴一段报错让 AI 解析",
+        "e.g. Huawei OLT show ONT optical power on 0/1; or paste an error log to explain",
+    ));
     SendMessageW(input, EM_SETLIMITTEXT, omnicrt_native::ai::MAX_CHARS_LIMIT * 2, 0);
     let counter = st("");
-    place_button(hwnd, D_AI_PASTE, "粘贴", 0, 0, 60);
-    place_button(hwnd, D_AI_CLEAR, "清空", 0, 0, 60);
-    place_button(hwnd, D_AI_SEND, "预览并发送", 0, 0, 110);
-    place_button(hwnd, D_AI_SAFETY, "安全说明", 0, 0, 76);
-    place_button(hwnd, D_AI_WORDS, "脱敏词", 0, 0, 84);
+    place_button(hwnd, D_AI_PASTE, omnicrt_native::i18n::pick("粘贴", "Paste"), 0, 0, 60);
+    place_button(hwnd, D_AI_CLEAR, omnicrt_native::i18n::pick("清空", "Clear"), 0, 0, 60);
+    place_button(hwnd, D_AI_SEND, omnicrt_native::i18n::pick("预览并发送", "Preview and Send"), 0, 0, 114);
+    place_button(hwnd, D_AI_SAFETY, omnicrt_native::i18n::pick("安全说明", "Safety"), 0, 0, 76);
+    place_button(hwnd, D_AI_WORDS, omnicrt_native::i18n::pick("脱敏词", "Redact"), 0, 0, 84);
 
-    let lbl_out = st("AI 回答（占位符已在本地还原）");
+    let lbl_out = st(omnicrt_native::i18n::pick("AI 回答（占位符已在本地还原）", "AI Response (placeholders restored locally)"));
     let output = ed(
         D_AI_OUTPUT,
         ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32 | ES_READONLY as u32 | WS_VSCROLL,
     );
     let status = st("");
-    place_button(hwnd, D_AI_DOCK, if docked { "浮动" } else { "靠右" }, 0, 0, 62);
-    place_button(hwnd, D_AI_NOTE, "存为笔记", 0, 0, 84);
-    place_button(hwnd, D_AI_FILL, "填入命令框", 0, 0, 96);
-    place_button(hwnd, D_AI_COPY, "复制", 0, 0, 64);
+    place_button(hwnd, D_AI_DOCK, if docked { omnicrt_native::i18n::pick("浮动", "Float") } else { omnicrt_native::i18n::pick("靠右", "Dock") }, 0, 0, 62);
+    place_button(hwnd, D_AI_NOTE, omnicrt_native::i18n::pick("存为笔记", "Save Note"), 0, 0, 84);
+    place_button(hwnd, D_AI_FILL, omnicrt_native::i18n::pick("填入命令框", "Fill Input"), 0, 0, 96);
+    place_button(hwnd, D_AI_COPY, omnicrt_native::i18n::pick("复制", "Copy"), 0, 0, 64);
 
     apply_font(owner, hwnd);
     dlg.kind = Kind::Ai {
@@ -5833,7 +5892,7 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
 fn ai_set_cfg_open(dlg: &Dialog, open: bool) {
     AI_CFG_OPEN.store(open, Ordering::Relaxed);
     unsafe {
-        set_text(GetDlgItem(dlg.hwnd, D_AI_CFG), if open { "收起" } else { "设置" });
+        set_text(GetDlgItem(dlg.hwnd, D_AI_CFG), if open { omnicrt_native::i18n::pick("收起", "Hide") } else { omnicrt_native::i18n::pick("设置", "Settings") });
         layout_ai(dlg);
     }
 }
@@ -5856,26 +5915,30 @@ fn ai_refresh_key_cue(dlg: &Dialog) {
     let local = omnicrt_native::ai::parse_endpoint(&b).map(|e| e.is_local()).unwrap_or(false);
     let saved = ai_saved_key(dlg.owner, &b);
     let cue = if !saved.is_empty() {
-        format!("已保存 {}（留空则沿用，输入新 Key 可替换）", omnicrt_native::ai::mask_key(&saved))
+        if omnicrt_native::i18n::is_zh() {
+            format!("已保存 {}（留空则沿用，输入新 Key 可替换）", omnicrt_native::ai::mask_key(&saved))
+        } else {
+            format!("Saved {} (leave blank to keep, or enter new key)", omnicrt_native::ai::mask_key(&saved))
+        }
     } else if ai_has_saved_key(dlg.owner, &b) {
-        "已保存，但本机账户无法解密，请重新填写".to_string()
+        omnicrt_native::i18n::pick("已保存，但本机账户无法解密，请重新填写", "Saved, but cannot decrypt under this account; re-enter").to_string()
     } else if local {
-        "本机模型无需 Key".to_string()
+        omnicrt_native::i18n::pick("本机模型无需 Key", "No API key needed for local model").to_string()
     } else {
-        "API Key（按服务商分别 DPAPI 加密保存）".to_string()
+        omnicrt_native::i18n::pick("API Key（按服务商分别 DPAPI 加密保存）", "API Key (encrypted per provider with DPAPI)").to_string()
     };
     let model_s = match &dlg.kind {
         Kind::Ai { model, .. } => get_text(*model).trim().to_string(),
         _ => String::new(),
     };
     let summary = if b.trim().is_empty() {
-        "未配置接口，点「设置」".to_string()
+        omnicrt_native::i18n::pick("未配置接口，点「设置」", "No endpoint set").to_string()
     } else if local {
-        format!("{model_s} · 本机模型")
+        format!("{model_s} · {}", omnicrt_native::i18n::pick("本机模型", "Local model"))
     } else if !saved.is_empty() {
-        format!("{model_s} · Key 已保存 {}", omnicrt_native::ai::mask_key(&saved))
+        format!("{model_s} · {} {}", omnicrt_native::i18n::pick("Key 已保存", "Key saved"), omnicrt_native::ai::mask_key(&saved))
     } else {
-        format!("{model_s} · 未配置 Key")
+        format!("{model_s} · {}", omnicrt_native::i18n::pick("未配置 Key", "No API key"))
     };
     drop(saved);
     unsafe {
@@ -5885,14 +5948,14 @@ fn ai_refresh_key_cue(dlg: &Dialog) {
                 set_text(*h, &summary);
             }
         }
-        set_text(GetDlgItem(dlg.hwnd, D_AI_CFG), if AI_CFG_OPEN.load(Ordering::Relaxed) { "收起" } else { "设置" });
+        set_text(GetDlgItem(dlg.hwnd, D_AI_CFG), if AI_CFG_OPEN.load(Ordering::Relaxed) { omnicrt_native::i18n::pick("收起", "Hide") } else { omnicrt_native::i18n::pick("设置", "Settings") });
     }
 }
 
 fn ai_on_preset_change(dlg: &mut Dialog) {
     let idx = combo_index(ai_preset_combo(dlg));
     let Some(p) = omnicrt_native::ai::AI_PRESETS.get(idx).copied() else {
-        ai_set_status(dlg, "自定义：手动填写任意 OpenAI 兼容接口");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("自定义：手动填写任意 OpenAI 兼容接口", "Custom: enter any OpenAI-compatible endpoint"));
         return;
     };
     if let Kind::Ai { base, model, key, .. } = &dlg.kind {
@@ -5904,17 +5967,21 @@ fn ai_on_preset_change(dlg: &mut Dialog) {
     ai_refresh_key_cue(dlg);
     let has = ai_has_saved_key(dlg.owner, p.base);
     let local = omnicrt_native::ai::parse_endpoint(p.base).map(|e| e.is_local()).unwrap_or(false);
-    let tail = if has || local { "" } else { " · 点「申请 Key」获取后填入并保存" };
+    let tail = if has || local {
+        ""
+    } else {
+        omnicrt_native::i18n::pick(" · 点「申请 Key」获取后填入并保存", " · Click Get Key, paste and Save")
+    };
     if !has && !local {
         ai_set_cfg_open(dlg, true);
     }
-    ai_set_status(dlg, &format!("{}{}", p.note, tail));
+    ai_set_status(dlg, &format!("{}{}", p.display_note(), tail));
 }
 
 fn ai_open_key_page(dlg: &Dialog) {
     let idx = combo_index(ai_preset_combo(dlg));
     let Some(p) = omnicrt_native::ai::AI_PRESETS.get(idx) else {
-        ai_set_status(dlg, "自定义接口请到对应服务商官网申请 Key");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("自定义接口请到对应服务商官网申请 Key", "Get an API key from your custom provider's website"));
         return;
     };
     let url = wide_z(p.key_url);
@@ -5958,7 +6025,13 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let narrow = cw < d(560);
     let pad = if narrow { d(8) } else { d(12) };
     let gap = if narrow { d(6) } else { d(8) };
-    let lbl_w = d(44);
+    let lbl_w = [
+        ctrls[6], ctrls[0], ctrls[1], ctrls[2], ctrls[3],
+    ]
+    .into_iter()
+    .map(|h| fit_w(h, d(8), d(44)))
+    .max()
+    .unwrap_or(d(44));
     let row_h = d(24);
     let btn_h = d(28);
     let inner_w = cw - pad * 2;
@@ -6029,7 +6102,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     mv(*mode, field_x, y, mode_w, d(200));
     ShowWindow(ctrls[4], SW_HIDE);
     let dev_lbl_x = field_x + mode_w + gap * 2;
-    let dev_lbl_w = d(32);
+    let dev_lbl_w = fit_w(ctrls[9], d(8), d(32));
     mv(ctrls[9], dev_lbl_x, y + d(4), dev_lbl_w, d(20));
     let dev_x = dev_lbl_x + dev_lbl_w + gap;
     mv(ctrls[10], dev_x, y, pad + inner_w - dev_x, d(320));
@@ -6057,7 +6130,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
     let output_h = (flex - input_h).max(d(60));
     mv(*input, pad, y, inner_w, input_h);
     let y5 = y + input_h + gap;
-    let send_w = if narrow { d(96) } else { d(110) };
+    let send_w = fit_w(GetDlgItem(hwnd, D_AI_SEND), d(20), if narrow { d(96) } else { d(110) });
     let small = d(52);
     btn(D_AI_SEND, pad + inner_w - send_w, y5, send_w);
     btn(D_AI_CLEAR, pad + inner_w - send_w - gap - small, y5, small);
@@ -6093,8 +6166,12 @@ fn ai_update_counter(dlg: &Dialog) {
     };
     let max = ai_max_chars(dlg.owner);
     let n = get_text(*input).trim().chars().count();
-    let warn = if n > max { "（超出上限，无法发送）" } else { "" };
-    set_text(*counter, &format!("{n} / {max} 字{warn}"));
+    let warn = if n > max { omnicrt_native::i18n::pick("（超出上限，无法发送）", " (over limit)") } else { "" };
+    if omnicrt_native::i18n::is_zh() {
+        set_text(*counter, &format!("{n} / {max} 字{warn}"));
+    } else {
+        set_text(*counter, &format!("{n} / {max} chars{warn}"));
+    }
 }
 
 fn ai_set_status(dlg: &Dialog, text: &str) {
@@ -6122,7 +6199,7 @@ fn ai_save_config(dlg: &mut Dialog) {
         let k = key_s.trim();
         if !k.is_empty() {
             let Some(slot) = omnicrt_native::ai::key_slot(&base_s) else {
-                ai_set_status(dlg, "请先填写正确的接口地址，再保存 Key");
+                ai_set_status(dlg, omnicrt_native::i18n::pick("请先填写正确的接口地址，再保存 Key", "Enter a valid endpoint URL before saving the key"));
                 return;
             };
             match super::ai_net::protect(k.as_bytes()) {
@@ -6141,7 +6218,7 @@ fn ai_save_config(dlg: &mut Dialog) {
                     key_saved = true;
                 }
                 None => {
-                    ai_set_status(dlg, "Key 加密失败，未保存");
+                    ai_set_status(dlg, omnicrt_native::i18n::pick("Key 加密失败，未保存", "Failed to encrypt API key; not saved"));
                     return;
                 }
             }
@@ -6158,9 +6235,9 @@ fn ai_save_config(dlg: &mut Dialog) {
     ai_set_status(
         dlg,
         if key_saved {
-            "配置已保存，Key 已用 Windows DPAPI 加密（仅本机本账户可解密）"
+            omnicrt_native::i18n::pick("配置已保存，Key 已用 Windows DPAPI 加密（仅本机本账户可解密）", "Settings saved; key encrypted with Windows DPAPI (current user only)")
         } else {
-            "配置已保存"
+            omnicrt_native::i18n::pick("配置已保存", "Settings saved")
         },
     );
 }
@@ -6192,23 +6269,23 @@ fn ai_send(dlg: &mut Dialog) {
         _ => return,
     };
     if busy {
-        ai_set_status(dlg, "上一条请求还在进行中");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("上一条请求还在进行中", "A request is already in progress"));
         return;
     }
     let endpoint = match omnicrt_native::ai::parse_endpoint(&base_s) {
         Ok(e) => e,
         Err(e) => {
-            ai_set_status(dlg, if base_s.is_empty() { "请先填写接口地址" } else { &e });
+            ai_set_status(dlg, if base_s.is_empty() { omnicrt_native::i18n::pick("请先填写接口地址", "Enter an endpoint URL first") } else { &e });
             return;
         }
     };
     if model_s.is_empty() {
-        ai_set_status(dlg, "请先填写模型名称");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("请先填写模型名称", "Enter a model name first"));
         return;
     }
     let key = if key_typed.is_empty() { ai_saved_key(dlg.owner, &base_s) } else { key_typed };
     if key.is_empty() && !endpoint.is_local() {
-        ai_set_status(dlg, "远程接口需要 API Key，填好后点「保存配置」");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("远程接口需要 API Key，填好后点「保存配置」", "Remote endpoint requires an API key; enter it and click Save"));
         return;
     }
     let max = ai_max_chars(dlg.owner);
@@ -6219,8 +6296,11 @@ fn ai_send(dlg: &mut Dialog) {
         Err(b) => {
             let msg = b.message();
             ai_set_status(dlg, &msg);
-            let body = wide_z(&format!("{msg}\n\n本次内容不会发送到任何地方。"));
-            let title = wide_z("AI 助手 · 已拦截");
+            let body = wide_z(&format!(
+                "{msg}\n\n{}",
+                omnicrt_native::i18n::pick("本次内容不会发送到任何地方。", "Nothing was sent.")
+            ));
+            let title = wide_z(omnicrt_native::i18n::pick("AI 助手 · 已拦截", "AI Assistant · Blocked"));
             unsafe { MessageBoxW(dlg.hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONWARNING) };
             return;
         }
@@ -6232,19 +6312,21 @@ fn ai_send(dlg: &mut Dialog) {
             "IP" | "IP6" => "IP",
             "MAC" => "MAC",
             "SN" => "SN",
-            "EMAIL" => "邮箱",
-            "KW" => "自定义词",
-            "ID" => "账号/标识",
-            _ => "密码/密钥",
+            "EMAIL" => omnicrt_native::i18n::pick("邮箱", "Email"),
+            "KW" => omnicrt_native::i18n::pick("自定义词", "Custom word"),
+            "ID" => omnicrt_native::i18n::pick("账号/标识", "Account/ID"),
+            _ => omnicrt_native::i18n::pick("密码/密钥", "Password/Secret"),
         };
         if !kinds.contains(&label) {
             kinds.push(label);
         }
     }
     let red_summary = if red.count() == 0 {
-        "未发现敏感字段".to_string()
-    } else {
+        omnicrt_native::i18n::pick("未发现敏感字段", "No sensitive fields detected").to_string()
+    } else if omnicrt_native::i18n::is_zh() {
         format!("已脱敏 {} 处（{}）", red.count(), kinds.join("、"))
+    } else {
+        format!("Redacted {} item(s) ({})", red.count(), kinds.join(", "))
     };
     let where_ = format!(
         "{}://{}{}{}",
@@ -6257,19 +6339,30 @@ fn ai_send(dlg: &mut Dialog) {
         },
         endpoint.path
     );
-    let preview = format!(
-        "将发送到：{where_}{}\n数据去向：{}\n模型：{model_s}　模式：{}\n设备：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
-        if endpoint.is_local() { "（本机模型，不出网）" } else { "" },
-        omnicrt_native::ai::data_destination(&base_s),
-        mode.label(),
-        if device_s.is_empty() { "不限".to_string() } else { device_s.clone() },
-        red.text
-    );
+    let preview = if omnicrt_native::i18n::is_zh() {
+        format!(
+            "将发送到：{where_}{}\n数据去向：{}\n模型：{model_s}　模式：{}\n设备：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
+            if endpoint.is_local() { "（本机模型，不出网）" } else { "" },
+            omnicrt_native::ai::data_destination(&base_s),
+            mode.label(),
+            if device_s.is_empty() { "不限".to_string() } else { device_s.clone() },
+            red.text
+        )
+    } else {
+        format!(
+            "Send to: {where_}{}\nData destination: {}\nModel: {model_s}  Mode: {}\nDevice: {}\n{red_summary}\n\n---- Payload to be sent ----\n{}\n\nSend now?",
+            if endpoint.is_local() { " (local, offline)" } else { "" },
+            omnicrt_native::ai::data_destination(&base_s),
+            mode.label(),
+            if device_s.is_empty() { "Any".to_string() } else { device_s.clone() },
+            red.text
+        )
+    };
     let body_w = wide_z(&preview);
-    let title_w = wide_z("AI 助手 · 发送前预览");
+    let title_w = wide_z(omnicrt_native::i18n::pick("AI 助手 · 发送前预览", "AI Assistant · Send Preview"));
     let yes = unsafe { MessageBoxW(dlg.hwnd, body_w.as_ptr(), title_w.as_ptr(), MB_YESNO | MB_ICONQUESTION) } == IDYES;
     if !yes {
-        ai_set_status(dlg, "已取消，未发送任何内容");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("已取消，未发送任何内容", "Cancelled; nothing was sent"));
         return;
     }
     let audit_path = with_app(dlg.owner)
@@ -6294,7 +6387,7 @@ fn ai_send(dlg: &mut Dialog) {
         set_text(*output, "");
     }
     unsafe { EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 0) };
-    ai_set_status(dlg, &format!("正在请求 {} …", job.endpoint.host));
+    ai_set_status(dlg, &if omnicrt_native::i18n::is_zh() { format!("正在请求 {} …", job.endpoint.host) } else { format!("Requesting {} ...", job.endpoint.host) });
     let target = dlg.hwnd as isize;
     std::thread::spawn(move || {
         let outcome = super::ai_net::post_json(&job.endpoint, &job.key, &job.body)
@@ -6344,23 +6437,23 @@ fn ai_test_connection(dlg: &mut Dialog) {
         _ => return,
     };
     if busy {
-        ai_set_status(dlg, "上一条请求还在进行中");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("上一条请求还在进行中", "A request is already in progress"));
         return;
     }
     let endpoint = match omnicrt_native::ai::parse_endpoint(&base_s) {
         Ok(e) => e,
         Err(e) => {
-            ai_set_status(dlg, if base_s.is_empty() { "请先填写接口地址" } else { &e });
+            ai_set_status(dlg, if base_s.is_empty() { omnicrt_native::i18n::pick("请先填写接口地址", "Enter an endpoint URL first") } else { &e });
             return;
         }
     };
     if model_s.is_empty() {
-        ai_set_status(dlg, "请先填写模型名称");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("请先填写模型名称", "Enter a model name first"));
         return;
     }
     let key = if key_typed.is_empty() { ai_saved_key(dlg.owner, &base_s) } else { key_typed };
     if key.is_empty() && !endpoint.is_local() {
-        ai_set_status(dlg, "还没有这个服务商的 Key，填好后再测试");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("还没有这个服务商的 Key，填好后再测试", "No API key for this provider yet; enter one before testing"));
         return;
     }
     let audit_path = with_app(dlg.owner)
@@ -6381,7 +6474,7 @@ fn ai_test_connection(dlg: &mut Dialog) {
         EnableWindow(GetDlgItem(dlg.hwnd, D_AI_SEND), 0);
         EnableWindow(GetDlgItem(dlg.hwnd, D_AI_TEST), 0);
     }
-    ai_set_status(dlg, &format!("正在测试 {} …（只发送 \"ping\"）", endpoint.host));
+    ai_set_status(dlg, &if omnicrt_native::i18n::is_zh() { format!("正在测试 {} …（只发送 \"ping\"）", endpoint.host) } else { format!("Testing {} ... (sends only \"ping\")", endpoint.host) });
     let target = dlg.hwnd as isize;
     std::thread::spawn(move || {
         let t0 = std::time::Instant::now();
@@ -6410,10 +6503,10 @@ fn ai_on_done(dlg: &mut Dialog, result: AiResult) {
             *pending = None;
         }
         let msg = match &result.outcome {
-            Ok(_) => format!("✔ 连接成功 · {model} · {ms} ms"),
+            Ok(_) => if omnicrt_native::i18n::is_zh() { format!("✔ 连接成功 · {model} · {ms} ms") } else { format!("✔ Connected · {model} · {ms} ms") },
             Err(e) => {
                 let short: String = e.chars().take(90).collect();
-                format!("✘ 连接失败：{short}")
+                if omnicrt_native::i18n::is_zh() { format!("✘ 连接失败：{short}") } else { format!("✘ Connection failed: {short}") }
             }
         };
         ai_set_status(dlg, &msg);
@@ -6432,16 +6525,18 @@ fn ai_on_done(dlg: &mut Dialog, result: AiResult) {
             ai_set_status(
                 dlg,
                 &if n == 0 {
-                    "完成".to_string()
-                } else {
+                    omnicrt_native::i18n::pick("完成", "Done").to_string()
+                } else if omnicrt_native::i18n::is_zh() {
                     format!("完成 · 已在本地还原 {n} 处占位符")
+                } else {
+                    format!("Done · restored {n} placeholder(s) locally")
                 },
             );
         }
         Err(e) => {
-            set_text(*output, &crlf(&format!("请求失败：{e}")));
+            set_text(*output, &crlf(&if omnicrt_native::i18n::is_zh() { format!("请求失败：{e}") } else { format!("Request failed: {e}") }));
             last_answer.clear();
-            ai_set_status(dlg, "请求失败，详情见回答框");
+            ai_set_status(dlg, omnicrt_native::i18n::pick("请求失败，详情见回答框", "Request failed; see response box"));
         }
     }
 }
@@ -6512,7 +6607,13 @@ fn ai_save_device(dlg: &Dialog, from_list: bool) {
             let _ = app.config.save(&app.config_path);
             ai_set_status(
                 dlg,
-                &if dev.is_empty() { "设备：不限，AI 会给出多家厂商写法".to_string() } else { format!("设备已设为：{dev}") },
+                &if dev.is_empty() {
+            omnicrt_native::i18n::pick("设备：不限，AI 会给出多家厂商写法", "Device: Any (AI will show multiple vendors)").to_string()
+        } else if omnicrt_native::i18n::is_zh() {
+            format!("设备已设为：{dev}")
+        } else {
+            format!("Device set to: {dev}")
+        },
             );
         }
     }
@@ -6524,11 +6625,11 @@ fn ai_copy(dlg: &Dialog) {
     };
     let text = ai_selected_or_all(*output);
     if text.trim().is_empty() {
-        ai_set_status(dlg, "还没有回答可复制");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("还没有回答可复制", "No response to copy yet"));
         return;
     }
     clipboard_set(dlg.hwnd, &text);
-    ai_set_status(dlg, "已复制到剪贴板");
+    ai_set_status(dlg, omnicrt_native::i18n::pick("已复制到剪贴板", "Copied to clipboard"));
 }
 
 fn ai_fill_cmd_bar(dlg: &Dialog) {
@@ -6536,7 +6637,7 @@ fn ai_fill_cmd_bar(dlg: &Dialog) {
         return;
     };
     if last_answer.trim().is_empty() {
-        ai_set_status(dlg, "还没有回答可填入");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("还没有回答可填入", "No response to fill yet"));
         return;
     }
     let cmds = omnicrt_native::ai::extract_commands(last_answer);
@@ -6548,7 +6649,7 @@ fn ai_fill_cmd_bar(dlg: &Dialog) {
             app.sync_term_grid(false);
         }
     }
-    ai_set_status(dlg, "已填入底部命令框（未发送，核对后自己点 Send）");
+    ai_set_status(dlg, omnicrt_native::i18n::pick("已填入底部命令框（未发送，核对后自己点 Send）", "Filled command input (not sent; review and click Send)"));
 }
 
 fn ai_save_note(dlg: &Dialog) {
@@ -6556,11 +6657,11 @@ fn ai_save_note(dlg: &Dialog) {
         return;
     };
     if last_answer.trim().is_empty() {
-        ai_set_status(dlg, "还没有回答可保存");
+        ai_set_status(dlg, omnicrt_native::i18n::pick("还没有回答可保存", "No response to save yet"));
         return;
     }
     let first: String = last_question.lines().next().unwrap_or("").chars().take(30).collect();
-    let title = if first.is_empty() { "AI 回答".to_string() } else { format!("AI：{first}") };
+    let title = if first.is_empty() { omnicrt_native::i18n::pick("AI 回答", "AI Answer").to_string() } else { format!("AI: {first}") };
     let mut note = NoteEntry::new("AI", title, last_answer.clone());
     note.tags = vec!["AI".into()];
     note.updated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
@@ -6580,7 +6681,7 @@ fn ai_save_note(dlg: &Dialog) {
             }
         }
     }
-    ai_set_status(dlg, if saved { "已存入命令笔记（分类 AI）" } else { "保存笔记失败" });
+    ai_set_status(dlg, if saved { omnicrt_native::i18n::pick("已存入命令笔记（分类 AI）", "Saved to Command Notes (category: AI)") } else { omnicrt_native::i18n::pick("保存笔记失败", "Failed to save note") });
 }
 
 
@@ -6616,6 +6717,197 @@ pub fn reapply_ui_font(old: HFONT, new: HFONT) {
 
 /// Rebuild brushes and control themes of open modeless windows after the
 /// app theme changed, so text background and field fill stay in sync.
+/// Recreate or relabel any open modeless/docked dialogs after a UI language switch.
+pub fn relang_open_dialogs(owner: HWND) {
+    unsafe {
+        // 1. Notes (floating or docked)
+        let nh = NOTES_HWND.load(Ordering::Relaxed) as HWND;
+        if !nh.is_null() && IsWindow(nh) != 0 {
+            let ptr = GetWindowLongPtrW(nh, GWLP_USERDATA) as *mut Dialog;
+            let state = if ptr.is_null() {
+                None
+            } else {
+                let dlg = &*ptr;
+                match &dlg.kind {
+                    Kind::Notes {
+                        filter_combo,
+                        tag_filter_combo,
+                        search,
+                        selected_id,
+                        cat_combo,
+                        title,
+                        tags_edit,
+                        content,
+                        docked,
+                        ..
+                    } => {
+                        let f = combo_text(*filter_combo);
+                        let tf = combo_text(*tag_filter_combo);
+                        Some((
+                            *docked,
+                            NotesSnapshot {
+                                filter: if is_all_cat(&f) { notes_all_cat().into() } else { f },
+                                tag_filter: if is_all_tag(&tf) { notes_all_tag().into() } else { tf },
+                                search: get_text(*search),
+                                selected_id: selected_id.clone(),
+                                cat: get_text(*cat_combo),
+                                title: get_text(*title),
+                                tags: get_text(*tags_edit),
+                                content: get_text(*content),
+                            },
+                        ))
+                    }
+                    _ => None,
+                }
+            };
+            if let Some((docked, snap)) = state {
+                NOTES_HWND.store(0, Ordering::Relaxed);
+                DestroyWindow(nh);
+                open_notes_window(owner, docked, Some(snap));
+            }
+        }
+
+        // 2. AI Assistant (floating or docked; skip if request is in flight)
+        let ah = AI_HWND.load(Ordering::Relaxed) as HWND;
+        if !ah.is_null() && IsWindow(ah) != 0 {
+            let ptr = GetWindowLongPtrW(ah, GWLP_USERDATA) as *mut Dialog;
+            let state = if ptr.is_null() {
+                None
+            } else {
+                let dlg = &*ptr;
+                match &dlg.kind {
+                    Kind::Ai {
+                        base,
+                        model,
+                        key,
+                        mode,
+                        input,
+                        output,
+                        pending,
+                        last_question,
+                        last_answer,
+                        docked,
+                        ..
+                    } if pending.is_none() => Some((
+                        *docked,
+                        AiSnapshot {
+                            base: get_text(*base),
+                            model: get_text(*model),
+                            key: get_text(*key),
+                            mode: combo_index(*mode),
+                            input: get_text(*input),
+                            output: get_text(*output),
+                            last_question: last_question.clone(),
+                            last_answer: last_answer.clone(),
+                        },
+                    )),
+                    _ => None,
+                }
+            };
+            if let Some((docked, snap)) = state {
+                AI_HWND.store(0, Ordering::Relaxed);
+                DestroyWindow(ah);
+                open_ai_window(owner, docked, Some(snap));
+            }
+        }
+
+        // 3. TFTP server window
+        let th = TFTP_HWND.load(Ordering::Relaxed) as HWND;
+        if !th.is_null() && IsWindow(th) != 0 {
+            let ptr = GetWindowLongPtrW(th, GWLP_USERDATA) as *mut Dialog;
+            let saved = if ptr.is_null() {
+                None
+            } else {
+                match &(*ptr).kind {
+                    Kind::Tftp { root, port, bind, log, .. } => Some((
+                        get_text(*root),
+                        get_text(*port),
+                        get_text(*bind),
+                        get_text(*log),
+                    )),
+                    _ => None,
+                }
+            };
+            TFTP_HWND.store(0, Ordering::Relaxed);
+            DestroyWindow(th);
+            tftp(owner);
+            let nh = TFTP_HWND.load(Ordering::Relaxed) as HWND;
+            if let (Some((d_s, p_s, b_s, l_s)), false) = (saved, nh.is_null()) {
+                let np = GetWindowLongPtrW(nh, GWLP_USERDATA) as *mut Dialog;
+                if !np.is_null() {
+                    if let Kind::Tftp { root, port, bind, log, .. } = &(*np).kind {
+                        set_text(*root, &d_s);
+                        set_text(*port, &p_s);
+                        set_text(*bind, &b_s);
+                        set_text(*log, &l_s);
+                    }
+                }
+            }
+        }
+
+        // 4. Credentials window
+        let ch = CREDS_HWND.load(Ordering::Relaxed) as HWND;
+        if !ch.is_null() && IsWindow(ch) != 0 {
+            let ptr = GetWindowLongPtrW(ch, GWLP_USERDATA) as *mut Dialog;
+            let saved = if ptr.is_null() {
+                None
+            } else {
+                match &(*ptr).kind {
+                    Kind::Creds { input, .. } => Some(get_text(*input)),
+                    _ => None,
+                }
+            };
+            CREDS_HWND.store(0, Ordering::Relaxed);
+            DestroyWindow(ch);
+            creds(owner);
+            let nh = CREDS_HWND.load(Ordering::Relaxed) as HWND;
+            if let (Some(inp), false) = (saved, nh.is_null()) {
+                let np = GetWindowLongPtrW(nh, GWLP_USERDATA) as *mut Dialog;
+                if !np.is_null() {
+                    if let Kind::Creds { input, .. } = &(*np).kind {
+                        set_text(*input, &inp);
+                    }
+                    refresh_creds(&*np);
+                }
+            }
+        }
+
+        // 5. External Tools window
+        let eh = TOOLS_HWND.load(Ordering::Relaxed) as HWND;
+        if !eh.is_null() && IsWindow(eh) != 0 {
+            let ptr = GetWindowLongPtrW(eh, GWLP_USERDATA) as *mut Dialog;
+            let saved = if ptr.is_null() {
+                None
+            } else {
+                match &(*ptr).kind {
+                    Kind::ExtTools { name, path, args, selected_id, .. } => Some((
+                        get_text(*name),
+                        get_text(*path),
+                        get_text(*args),
+                        selected_id.clone(),
+                    )),
+                    _ => None,
+                }
+            };
+            TOOLS_HWND.store(0, Ordering::Relaxed);
+            DestroyWindow(eh);
+            ext_tools(owner);
+            let nh = TOOLS_HWND.load(Ordering::Relaxed) as HWND;
+            if let (Some((nm, pt, ar, sid)), false) = (saved, nh.is_null()) {
+                let np = GetWindowLongPtrW(nh, GWLP_USERDATA) as *mut Dialog;
+                if !np.is_null() {
+                    if let Kind::ExtTools { name, path, args, selected_id, .. } = &mut (*np).kind {
+                        set_text(*name, &nm);
+                        set_text(*path, &pt);
+                        set_text(*args, &ar);
+                        *selected_id = sid;
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn retheme_open_dialogs() {
     for hwnd in open_modeless_hwnds() {
         unsafe {
@@ -6669,7 +6961,7 @@ pub fn ai_with_text(owner: HWND, text: &str, mode: Option<usize>, send: bool) {
             return;
         };
         if pending.is_some() {
-            ai_set_status(dlg, "上一条请求还在进行中，稍后再试");
+            ai_set_status(dlg, omnicrt_native::i18n::pick("上一条请求还在进行中，稍后再试", "Request in progress; try again shortly"));
             return;
         }
         if let Some(i) = mode {
@@ -6689,7 +6981,7 @@ pub fn ai_with_text(owner: HWND, text: &str, mode: Option<usize>, send: bool) {
         if send {
             ai_send(dlg);
         } else {
-            ai_set_status(dlg, "已填入终端选中内容，可在后面补充问题再发送");
+            ai_set_status(dlg, omnicrt_native::i18n::pick("已填入终端选中内容，可在后面补充问题再发送", "Inserted terminal selection; add your question and send"));
         }
     }
 }
@@ -6709,7 +7001,7 @@ fn ai_show_safety(dlg: &Dialog) {
     };
     let text = omnicrt_native::ai::security_notice(&base_s, ai_redact_words(dlg.owner).len(), ai_max_chars(dlg.owner));
     let body = wide_z(&text);
-    let title = wide_z("AI 助手 · 数据安全说明");
+    let title = wide_z(omnicrt_native::i18n::pick("AI 助手 · 数据安全说明", "AI Assistant · Data Safety"));
     unsafe { MessageBoxW(dlg.hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
 }
 
@@ -6717,12 +7009,12 @@ fn ai_edit_words(dlg: &mut Dialog) {
     let current = ai_redact_words(dlg.owner);
     let mut picked: Option<String> = None;
     let res_ptr: *mut Option<String> = &mut picked;
-    let mut modal = open_dialog(dlg.owner, "自定义脱敏词 / Redaction Words", 420, 400);
+    let mut modal = open_dialog(dlg.owner, omnicrt_native::i18n::pick("自定义脱敏词", "Redaction Words"), 420, 400);
     unsafe {
         let hwnd = modal.hwnd;
-        wide_label(hwnd, "一行一个，也可用逗号分隔，不区分大小写。", 12, 10, 390);
-        wide_label(hwnd, "发送前替换为 <KW_n>，回答回来后在本机还原。", 12, 30, 390);
-        wide_label(hwnd, "适合客户名、站点名；英文至少 3 字符，中文至少 2 字。", 12, 50, 390);
+        wide_label(hwnd, omnicrt_native::i18n::pick("一行一个，也可用逗号分隔，不区分大小写。", "One per line or comma-separated (case-insensitive)."), 12, 10, 390);
+        wide_label(hwnd, omnicrt_native::i18n::pick("发送前替换为 <KW_n>，回答回来后在本机还原。", "Replaced with <KW_n> before sending, restored locally."), 12, 30, 390);
+        wide_label(hwnd, omnicrt_native::i18n::pick("适合客户名、站点名；英文至少 3 字符，中文至少 2 字。", "For customer/site names; min 3 Latin chars or 2 CJK chars."), 12, 50, 390);
         let edit = child(
             hwnd,
             inst(),
@@ -6740,8 +7032,8 @@ fn ai_edit_words(dlg: &mut Dialog) {
         );
         MoveWindow(edit, d(12), d(76), d(380), d(234), 1);
         set_text(edit, &current.join("\r\n"));
-        place_button(hwnd, D_OK, "保存", 240, 322, 72);
-        place_button(hwnd, D_CANCEL, "取消", 320, 322, 72);
+        place_button(hwnd, D_OK, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::BtnSave), 240, 322, 72);
+        place_button(hwnd, D_CANCEL, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::BtnCancel), 320, 322, 72);
         apply_font(modal.owner, hwnd);
         modal.kind = Kind::AiWords { edit, result: res_ptr };
         SetFocus(edit);
@@ -6759,12 +7051,20 @@ fn ai_edit_words(dlg: &mut Dialog) {
         app.config.extra.insert("aiRedactWords".into(), words.into());
         let _ = app.config.save(&app.config_path);
     }
-    let mut msg = format!("已保存 {n} 个脱敏词");
+    let mut msg = if omnicrt_native::i18n::is_zh() { format!("已保存 {n} 个脱敏词") } else { format!("Saved {n} redaction word(s)") };
     if short > 0 {
-        msg.push_str(&format!("，忽略 {short} 个过短的词"));
+        if omnicrt_native::i18n::is_zh() {
+            msg.push_str(&format!("，忽略 {short} 个过短的词"));
+        } else {
+            msg.push_str(&format!(", ignored {short} too-short"));
+        }
     }
     if n >= omnicrt_native::ai::MAX_REDACT_WORDS {
-        msg.push_str(&format!("（最多 {} 个）", omnicrt_native::ai::MAX_REDACT_WORDS));
+        if omnicrt_native::i18n::is_zh() {
+            msg.push_str(&format!("（最多 {} 个）", omnicrt_native::ai::MAX_REDACT_WORDS));
+        } else {
+            msg.push_str(&format!(" (max {})", omnicrt_native::ai::MAX_REDACT_WORDS));
+        }
     }
     ai_set_status(dlg, &msg);
 }
@@ -6794,7 +7094,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
 
     // Row 1: Search box + Auto-save/fill toggle
     let y0 = pad + d(72) + gap;
-    let lbl_search = child(hwnd, inst(), w!("STATIC"), "搜索", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_search = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("搜索", "Search"), WS_CHILD | WS_VISIBLE, 0);
     let search = child(
         hwnd,
         inst(),
@@ -6803,7 +7103,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_MV_SEARCH,
     );
-    set_cue_banner(search, "按 MAC、用户名、端口或备注筛选");
+    set_cue_banner(search, omnicrt_native::i18n::pick("按 MAC、用户名、端口或备注筛选", "Filter by MAC, username, port, or note"));
     let auto_chk = child(
         hwnd,
         inst(),
@@ -6817,12 +7117,12 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "自动保存并填充 (Telnet 23/26)",
+        omnicrt_native::i18n::pick("自动保存并填充 (Telnet 23/26)", "Auto-save and fill (Telnet 23/26)"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
     let auto_lbl_w = d(205);
-    let search_lbl_w = d(34);
+    let search_lbl_w = fit_w(lbl_search, d(8), d(34));
     let search_w = (inner_w - search_lbl_w - gap - cb_px - d(6) - auto_lbl_w - d(12)).max(d(180));
     MoveWindow(lbl_search, pad, y0 + d(4), search_lbl_w, d(18), 1);
     MoveWindow(search, pad + search_lbl_w + gap, y0, search_w, row_h, 1);
@@ -6857,18 +7157,18 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
     // Row 3: Action buttons + Show plaintext toggle
     let btn_y = list_y + list_h + gap;
     let btn_h = d(26);
-    place_button(hwnd, D_MV_NEW, "+ 新增", 0, 0, 74);
-    place_button(hwnd, D_MV_DEL, "删除", 0, 0, 60);
-    place_button(hwnd, D_MV_COPY_L1, "复制一级密码", 0, 0, 104);
-    place_button(hwnd, D_MV_COPY_L2, "复制二级密码", 0, 0, 104);
+    place_button(hwnd, D_MV_NEW, omnicrt_native::i18n::pick("+ 新增", "+ New"), 0, 0, 74);
+    place_button(hwnd, D_MV_DEL, omnicrt_native::i18n::pick("删除", "Delete"), 0, 0, 62);
+    place_button(hwnd, D_MV_COPY_L1, omnicrt_native::i18n::pick("复制一级密码", "Copy L1 Pass"), 0, 0, 104);
+    place_button(hwnd, D_MV_COPY_L2, omnicrt_native::i18n::pick("复制二级密码", "Copy L2 Pass"), 0, 0, 104);
     MoveWindow(GetDlgItem(hwnd, D_MV_NEW), pad, btn_y, d(74), btn_h, 1);
-    MoveWindow(GetDlgItem(hwnd, D_MV_DEL), pad + d(82), btn_y, d(60), btn_h, 1);
-    MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L1), pad + d(150), btn_y, d(104), btn_h, 1);
-    MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L2), pad + d(262), btn_y, d(104), btn_h, 1);
-    place_button(hwnd, D_MV_IMPORT, "导入…", 0, 0, 72);
-    place_button(hwnd, D_MV_EXPORT, "导出…", 0, 0, 72);
-    MoveWindow(GetDlgItem(hwnd, D_MV_IMPORT), pad + d(374), btn_y, d(72), btn_h, 1);
-    MoveWindow(GetDlgItem(hwnd, D_MV_EXPORT), pad + d(454), btn_y, d(72), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_DEL), pad + d(82), btn_y, d(62), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L1), pad + d(152), btn_y, d(104), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L2), pad + d(264), btn_y, d(104), btn_h, 1);
+    place_button(hwnd, D_MV_IMPORT, omnicrt_native::i18n::pick("导入…", "Import..."), 0, 0, 72);
+    place_button(hwnd, D_MV_EXPORT, omnicrt_native::i18n::pick("导出…", "Export..."), 0, 0, 72);
+    MoveWindow(GetDlgItem(hwnd, D_MV_IMPORT), pad + d(376), btn_y, d(72), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_EXPORT), pad + d(456), btn_y, d(72), btn_h, 1);
 
     let show_chk = child(
         hwnd,
@@ -6879,7 +7179,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         D_MV_SHOW_PW,
     );
     super::chrome::subclass_button(show_chk);
-    let show_lbl = child(hwnd, inst(), w!("STATIC"), "显示明文密码", WS_CHILD | WS_VISIBLE, 0);
+    let show_lbl = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("显示明文密码", "Show passwords"), WS_CHILD | WS_VISIBLE, 0);
     let show_lbl_w = d(96);
     let show_x = pad + inner_w - show_lbl_w - d(6) - cb_px;
     MoveWindow(show_chk, show_x, btn_y + (btn_h - cb_px) / 2, cb_px, cb_px, 1);
@@ -6889,7 +7189,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
     // Row 4: MAC + Port + Username
     let y1 = btn_y + btn_h + d(10);
     let lbl_w = d(68);
-    let lbl_mac = child(hwnd, inst(), w!("STATIC"), "MAC 地址", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_mac = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("MAC 地址", "MAC"), WS_CHILD | WS_VISIBLE, 0);
     let mac = child(
         hwnd,
         inst(),
@@ -6899,7 +7199,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         D_MV_MAC,
     );
     set_cue_banner(mac, "00:11:22:AA:BB:CC");
-    let lbl_port = child(hwnd, inst(), w!("STATIC"), "端口", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_port = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("端口", "Port"), WS_CHILD | WS_VISIBLE, 0);
     let port = child(
         hwnd,
         inst(),
@@ -6908,7 +7208,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_MV_PORT,
     );
-    let lbl_user = child(hwnd, inst(), w!("STATIC"), "用户名", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_user = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("用户名", "User"), WS_CHILD | WS_VISIBLE, 0);
     let user = child(
         hwnd,
         inst(),
@@ -6936,7 +7236,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
 
     // Row 5: L1 Password + L2 Password (both masked by default)
     let y2 = y1 + row_h + gap;
-    let lbl_pw1 = child(hwnd, inst(), w!("STATIC"), "一级密码", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_pw1 = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("一级密码", "L1 Pass"), WS_CHILD | WS_VISIBLE, 0);
     let pw1 = child(
         hwnd,
         inst(),
@@ -6950,7 +7250,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
             | ES_PASSWORD as u32,
         D_MV_PW1,
     );
-    let lbl_pw2 = child(hwnd, inst(), w!("STATIC"), "二级密码", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_pw2 = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("二级密码", "L2 Pass"), WS_CHILD | WS_VISIBLE, 0);
     let pw2 = child(
         hwnd,
         inst(),
@@ -6964,7 +7264,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
             | ES_PASSWORD as u32,
         D_MV_PW2,
     );
-    set_cue_banner(pw2, "可选，en / enable 密码");
+    set_cue_banner(pw2, omnicrt_native::i18n::pick("可选，en / enable 密码", "Optional, en / enable password"));
     let half_w = (inner_w - d(12)) / 2;
     let pw1_w = (half_w - lbl_w - d(6)).max(d(100));
     MoveWindow(lbl_pw1, pad, y2 + d(4), lbl_w, d(18), 1);
@@ -6976,8 +7276,8 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
     // Per-record automatic input, saved together with the record.
     let auto_y = y2 + row_h + gap;
     for (id, label, x) in [
-        (D_MV_AUTO_LOGIN, "自动登录", pad + lbl_w + d(6)),
-        (D_MV_AUTO_ENABLE, "自动提权", rx + lbl_w + d(6)),
+        (D_MV_AUTO_LOGIN, omnicrt_native::i18n::pick("自动登录", "Auto-login"), pad + lbl_w + d(6)),
+        (D_MV_AUTO_ENABLE, omnicrt_native::i18n::pick("自动提权", "Auto-enable"), rx + lbl_w + d(6)),
     ] {
         let chk = child(
             hwnd,
@@ -6996,7 +7296,7 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
 
     // Row 6: Note
     let y3 = auto_y + cb_px + gap;
-    let lbl_note = child(hwnd, inst(), w!("STATIC"), "备注", WS_CHILD | WS_VISIBLE, 0);
+    let lbl_note = child(hwnd, inst(), w!("STATIC"), omnicrt_native::i18n::pick("备注", "Note"), WS_CHILD | WS_VISIBLE, 0);
     let note = child(
         hwnd,
         inst(),
@@ -7005,14 +7305,14 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
         D_MV_NOTE,
     );
-    set_cue_banner(note, "可选，设备型号或备注");
+    set_cue_banner(note, omnicrt_native::i18n::pick("可选，设备型号或备注", "Optional, device model or note"));
     MoveWindow(lbl_note, pad, y3 + d(4), lbl_w, d(18), 1);
     MoveWindow(note, pad + lbl_w + d(6), y3, inner_w - lbl_w - d(6), row_h, 1);
 
     // Row 7: Vault file hint
     let y4 = y3 + row_h + gap;
     let path_hint = with_app(dlg.owner)
-        .map(|a| format!("DPAPI 本机用户加密存储：{}", a.vault_path().display()))
+        .map(|a| format!("{}{}", omnicrt_native::i18n::pick("DPAPI 本机用户加密存储：", "DPAPI encrypted (current user): "), a.vault_path().display()))
         .unwrap_or_default();
     let lbl_path = child(hwnd, inst(), w!("STATIC"), &path_hint, WS_CHILD | WS_VISIBLE, 0);
     MoveWindow(lbl_path, pad, y4, inner_w, d(18), 1);
@@ -7025,12 +7325,12 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         hwnd,
         inst(),
         w!("STATIC"),
-        "选择记录可编辑、复制或删除；点「+ 新增」手动录入",
+        omnicrt_native::i18n::pick("选择记录可编辑、复制或删除；点「+ 新增」手动录入", "Select a record to edit, copy, or delete; click + New to add"),
         WS_CHILD | WS_VISIBLE,
         0,
     );
-    place_button(hwnd, D_MV_SAVE, "保存", 0, 0, 80);
-    place_button(hwnd, D_CANCEL, "关闭", 0, 0, 76);
+    place_button(hwnd, D_MV_SAVE, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::BtnSave), 0, 0, 80);
+    place_button(hwnd, D_CANCEL, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::BtnClose), 0, 0, 76);
     MoveWindow(status, pad, bottom_y + d(5), inner_w - save_w - close_w - gap * 2, d(20), 1);
     MoveWindow(GetDlgItem(hwnd, D_MV_SAVE), pad + inner_w - save_w - close_w - gap, bottom_y, save_w, d(28), 1);
     MoveWindow(GetDlgItem(hwnd, D_CANCEL), pad + inner_w - close_w, bottom_y, close_w, d(28), 1);
@@ -7110,7 +7410,7 @@ fn mac_vault_show_tab_status(dlg: &mut Dialog, conn: HWND, preselect: bool) {
             }
             load_selected_mac_vault(dlg);
         }
-        set_text(status, &format!("已选中当前连接设备 {}（端口 {}）的记录", mac, port));
+        set_text(status, &if omnicrt_native::i18n::is_zh() { format!("已选中当前连接设备 {}（端口 {}）的记录", mac, port) } else { format!("Selected record for active device {} (port {})", mac, port) });
     } else {
         *selected_key = None;
         unsafe {
@@ -7124,7 +7424,7 @@ fn mac_vault_show_tab_status(dlg: &mut Dialog, conn: HWND, preselect: bool) {
         set_text(*note, "");
         set_text(
             *status,
-            &format!("当前连接设备 {}（端口 {}）还没有记录，可手动填写后保存", mac, port),
+            &if omnicrt_native::i18n::is_zh() { format!("当前连接设备 {}（端口 {}）还没有记录，可手动填写后保存", mac, port) } else { format!("No record yet for active device {} (port {}); fill in and Save", mac, port) },
         );
         set_mac_vault_auto(dlg, true, true);
     }
@@ -7205,7 +7505,7 @@ fn refresh_mac_vault_list(dlg: &mut Dialog, sync_editor: bool) {
         }
         Err(err) => {
             *broken = true;
-            set_text(*status, &format!("密码库损坏或无法解密（原文件已保留）：{err}"));
+            set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("密码库损坏或无法解密（原文件已保留）：{err}") } else { format!("Vault corrupted or unreadable (file kept): {err}") });
             unsafe {
                 EnableWindow(GetDlgItem(dlg.hwnd, D_MV_SAVE), 0);
                 EnableWindow(GetDlgItem(dlg.hwnd, D_MV_DEL), 0);
@@ -7296,7 +7596,7 @@ fn mac_vault_new(dlg: &mut Dialog) {
     set_text(*pw1, "");
     set_text(*pw2, "");
     set_text(*note, "");
-    set_text(*status, "请输入 MAC、端口、用户名和密码后点「保存」");
+    set_text(*status, omnicrt_native::i18n::pick("请输入 MAC、端口、用户名和密码后点「保存」", "Enter MAC, port, username, and password, then click Save"));
     unsafe {
         SetFocus(*mac);
     }
@@ -7332,11 +7632,11 @@ fn mac_vault_save(dlg: &mut Dialog) {
     let note_raw = get_text(*note);
 
     let Ok(port_num) = port_raw.trim().parse::<u16>() else {
-        set_text(*status, "端口必须是 1~65535 的数字");
+        set_text(*status, omnicrt_native::i18n::pick("端口必须是 1~65535 的数字", "Port must be a number between 1 and 65535"));
         return;
     };
     if port_num == 0 {
-        set_text(*status, "端口必须是 1~65535 的数字");
+        set_text(*status, omnicrt_native::i18n::pick("端口必须是 1~65535 的数字", "Port must be a number between 1 and 65535"));
         return;
     }
     let Ok(mut rec) = omnicrt_native::macvault::Record::new(
@@ -7345,7 +7645,7 @@ fn mac_vault_save(dlg: &mut Dialog) {
         user_raw.trim(),
         pw1_raw.as_str(),
     ) else {
-        set_text(*status, "请填写合法的 MAC 地址、用户名和一级密码");
+        set_text(*status, omnicrt_native::i18n::pick("请填写合法的 MAC 地址、用户名和一级密码", "Enter a valid MAC address, username, and L1 password"));
         return;
     };
     if !pw2_raw.is_empty() {
@@ -7361,15 +7661,15 @@ fn mac_vault_save(dlg: &mut Dialog) {
     let new_key = (rec.mac.clone(), rec.port);
     let res = with_app(dlg.owner)
         .map(|a| a.vault_upsert_record(old_key, rec))
-        .unwrap_or_else(|| Err("无法访问主窗口".into()));
+        .unwrap_or_else(|| Err(omnicrt_native::i18n::pick("无法访问主窗口", "Cannot access main window").into()));
     match res {
         Ok(()) => {
             *selected_key = Some(new_key.clone());
-            set_text(*status, &format!("已保存 {}（端口 {}）", new_key.0, new_key.1));
+            set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("已保存 {}（端口 {}）", new_key.0, new_key.1) } else { format!("Saved {} (port {})", new_key.0, new_key.1) });
             refresh_mac_vault_list(dlg, true);
         }
         Err(e) => {
-            set_text(*status, &format!("保存失败：{e}"));
+            set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("保存失败：{e}") } else { format!("Save failed: {e}") });
         }
     }
 }
@@ -7388,16 +7688,16 @@ fn mac_vault_delete(dlg: &mut Dialog) {
         return;
     }
     let Some((mac, port)) = key else {
-        set_text(status_hwnd, "请先在列表中选择一条记录");
+        set_text(status_hwnd, omnicrt_native::i18n::pick("请先在列表中选择一条记录", "Select a record in the list first"));
         return;
     };
-    let msg = format!("确定删除 {}（端口 {}）的密码记录？", mac, port);
+    let msg = if omnicrt_native::i18n::is_zh() { format!("确定删除 {}（端口 {}）的密码记录？", mac, port) } else { format!("Delete password record for {} (port {})?", mac, port) };
     if !confirm(dlg.hwnd, &msg) {
         return;
     }
     let res = with_app(dlg.owner)
         .map(|a| a.vault_delete_record(&mac, port))
-        .unwrap_or_else(|| Err("无法访问主窗口".into()));
+        .unwrap_or_else(|| Err(omnicrt_native::i18n::pick("无法访问主窗口", "Cannot access main window").into()));
     match res {
         Ok(()) => {
             if let Kind::MacVault {
@@ -7419,11 +7719,11 @@ fn mac_vault_delete(dlg: &mut Dialog) {
                 set_text(*pw2, "");
                 set_text(*note, "");
             }
-            set_text(status_hwnd, &format!("已删除 {}（端口 {}）", mac, port));
+            set_text(status_hwnd, &if omnicrt_native::i18n::is_zh() { format!("已删除 {}（端口 {}）", mac, port) } else { format!("Deleted {} (port {})", mac, port) });
             refresh_mac_vault_list(dlg, true);
         }
         Err(e) => {
-            set_text(status_hwnd, &format!("删除失败：{e}"));
+            set_text(status_hwnd, &if omnicrt_native::i18n::is_zh() { format!("删除失败：{e}") } else { format!("Delete failed: {e}") });
         }
     }
 }
@@ -7436,16 +7736,16 @@ fn mac_vault_copy(dlg: &Dialog, enable_pw: bool) {
         return;
     };
     let (ctrl, label) = if enable_pw {
-        (*pw2, "二级密码")
+        (*pw2, omnicrt_native::i18n::pick("二级密码", "L2 password"))
     } else {
-        (*pw1, "一级密码")
+        (*pw1, omnicrt_native::i18n::pick("一级密码", "L1 password"))
     };
     let val = get_text(ctrl);
     if val.is_empty() {
-        set_text(*status, &format!("{label}为空"));
+        set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("{label}为空") } else { format!("{label} is empty") });
     } else {
         clipboard_set(dlg.hwnd, &val);
-        set_text(*status, &format!("已复制{label}到剪贴板"));
+        set_text(*status, &if omnicrt_native::i18n::is_zh() { format!("已复制{label}到剪贴板") } else { format!("Copied {label} to clipboard") });
     }
 }
 
@@ -7457,9 +7757,9 @@ fn mac_vault_toggle_auto(dlg: &Dialog, on: bool) {
         set_text(
             *status,
             if on {
-                "已开启自动保存并填充（下次连接生效）"
+                omnicrt_native::i18n::pick("已开启自动保存并填充（下次连接生效）", "Auto-save and fill enabled (effective on next connect)")
             } else {
-                "已关闭自动保存并填充（已保存记录保留）"
+                omnicrt_native::i18n::pick("已关闭自动保存并填充（已保存记录保留）", "Auto-save and fill disabled (saved records kept)")
             },
         );
     }

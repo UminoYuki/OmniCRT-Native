@@ -12,6 +12,8 @@ pub struct AppConfig {
     pub data_dir: String,
     #[serde(default = "default_theme")]
     pub theme: String,
+    #[serde(default = "default_language")]
+    pub language: String,
     #[serde(default = "default_font_size")]
     pub font_size: f32,
     #[serde(default)]
@@ -49,6 +51,9 @@ fn default_data_dir() -> String {
 fn default_theme() -> String {
     "dark".into()
 }
+fn default_language() -> String {
+    "auto".into()
+}
 fn default_font_size() -> f32 {
     14.0
 }
@@ -76,6 +81,7 @@ impl Default for AppConfig {
         Self {
             data_dir: default_data_dir(),
             theme: default_theme(),
+            language: default_language(),
             font_size: default_font_size(),
             sidebar_collapsed: false,
             quick_button_group: default_button_group(),
