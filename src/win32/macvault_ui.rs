@@ -45,7 +45,21 @@ pub(super) struct TabVault {
     pub skip: Option<String>,
     /// A lookup thread is running and its result has not arrived yet.
     pub lookup_pending: bool,
+    /// Recent completed output lines, kept only for stuck diagnostics.
+    pub diag_lines: std::collections::VecDeque<String>,
+    pub diag_partial: String,
+    /// Recently typed input lines, used only to mask echoes in the log.
+    pub diag_typed: std::collections::VecDeque<String>,
+    pub diag_typed_partial: String,
+    /// When the login flow entered a state that waits for the device.
+    pub diag_wait_since: Option<std::time::Instant>,
+    pub diag_wait_state: &'static str,
+    pub diag_stuck_logged: bool,
 }
+
+const DIAG_LINES: usize = 6;
+const DIAG_LINE_CAP: usize = 240;
+
 
 impl TabVault {
     pub fn new(encoding: &str) -> Self {
@@ -60,6 +74,13 @@ impl TabVault {
             lookup: None,
             skip: None,
             lookup_pending: false,
+            diag_lines: std::collections::VecDeque::new(),
+            diag_partial: String::new(),
+            diag_typed: std::collections::VecDeque::new(),
+            diag_typed_partial: String::new(),
+            diag_wait_since: None,
+            diag_wait_state: "",
+            diag_stuck_logged: false,
         }
     }
 
@@ -84,7 +105,56 @@ impl TabVault {
         self.lookup = lookup;
     }
 
+    fn remember_output(&mut self, text: &str) {
+        if !omnicrt_native::applog::enabled() {
+            return;
+        }
+        for c in text.chars() {
+            if c == '\n' || c == '\r' {
+                if !self.diag_partial.trim().is_empty() {
+                    if self.diag_lines.len() >= DIAG_LINES {
+                        self.diag_lines.pop_front();
+                    }
+                    self.diag_lines.push_back(std::mem::take(&mut self.diag_partial));
+                } else {
+                    self.diag_partial.clear();
+                }
+            } else if self.diag_partial.len() < DIAG_LINE_CAP {
+                self.diag_partial.push(c);
+            }
+        }
+    }
+
+    fn remember_input(&mut self, text: &str) {
+        if !omnicrt_native::applog::enabled() {
+            return;
+        }
+        for c in text.chars() {
+            if c == '\r' || c == '\n' {
+                let line = std::mem::take(&mut self.diag_typed_partial);
+                if line.chars().count() >= 2 {
+                    if self.diag_typed.len() >= 4 {
+                        self.diag_typed.pop_front();
+                    }
+                    self.diag_typed.push_back(line);
+                }
+            } else if !c.is_control() && self.diag_typed_partial.len() < 128 {
+                self.diag_typed_partial.push(c);
+            }
+        }
+    }
+
+    /// Known credentials of the stored record plus recently typed input.
+    pub fn diag_secrets(&self) -> Vec<String> {
+        let mut out: Vec<String> = self.diag_typed.iter().cloned().collect();
+        if self.diag_typed_partial.chars().count() >= 2 {
+            out.push(self.diag_typed_partial.clone());
+        }
+        out
+    }
+
     pub fn feed_output(&mut self, text: &str) -> Vec<Action> {
+        self.remember_output(text);
         if let Some(buf) = self.startup.as_mut() {
             buf.feed_output(text);
             Vec::new()
@@ -101,6 +171,7 @@ impl TabVault {
         if text.is_empty() {
             return Vec::new();
         }
+        self.remember_input(&text);
         if let Some(buf) = self.startup.as_mut() {
             buf.feed_input(&text);
             Vec::new()

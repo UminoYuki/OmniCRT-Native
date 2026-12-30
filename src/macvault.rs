@@ -594,6 +594,14 @@ impl Vault {
                 fs::create_dir_all(parent)?;
             }
         }
+        let result = self.save_inner(path, json);
+        if let Err(e) = &result {
+            crate::applog::error(&format!("onu-credentials.json save failed: {e}"));
+        }
+        result
+    }
+
+    fn save_inner(&self, path: &Path, json: String) -> Result<()> {
         let tmp = path.with_extension("json.tmp");
         let result = (|| -> io::Result<()> {
             use io::Write;
@@ -634,6 +642,36 @@ impl fmt::Debug for Action {
                 .finish(),
             Action::Notify(m) => f.debug_tuple("Notify").field(m).finish(),
         }
+    }
+}
+
+/// Diagnostic event for the application log. Carries only kinds and states.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagEvent {
+    Prompt { kind: &'static str, from: &'static str, to: &'static str },
+    State { from: &'static str, to: &'static str },
+    AutoSent(&'static str),
+    Stopped(&'static str),
+}
+
+const MAX_DIAG: usize = 64;
+
+fn state_name(s: State) -> &'static str {
+    match s {
+        State::Inactive => "inactive",
+        State::Initial => "initial",
+        State::Username => "username",
+        State::AwaitPassword => "await-password",
+        State::Password => "password",
+        State::VerifyLogin => "verify-login",
+        State::LoginFailed => "login-failed",
+        State::Shell => "shell",
+        State::CommandResult => "command-result",
+        State::EnableWait => "enable-wait",
+        State::EnablePassword => "enable-password",
+        State::VerifyEnable => "verify-enable",
+        State::EnableFailed => "enable-failed",
+        State::IgnoredInput => "ignored-input",
     }
 }
 
@@ -772,6 +810,33 @@ fn shell_prompt(s: &str) -> Option<Prompt> {
     })
 }
 
+/// Password prompt with other text glued in front, e.g.
+/// "factorymode, root login!Password: ". Only consulted while a password is
+/// expected (right after the username, or right after enable), and never for
+/// prompts that ask to change, confirm or repeat a password.
+fn glued_password_prompt(line: &str) -> bool {
+    let lower = line.trim().to_lowercase().replace('：', ":");
+    let Some(label) = lower.strip_suffix(':') else {
+        return false;
+    };
+    let label = label.trim_end();
+    let Some(prefix) = label
+        .strip_suffix("password")
+        .or_else(|| label.strip_suffix("密码"))
+    else {
+        return false;
+    };
+    if prefix.trim().is_empty() {
+        return false;
+    }
+    const CHANGE_WORDS: [&str; 18] = [
+        "new", "old", "confirm", "retype", "re-enter", "reenter", "repeat", "verify",
+        "current", "again", "change", "changing", "新", "旧", "确认", "再次", "原密码",
+        "当前",
+    ];
+    !CHANGE_WORDS.iter().any(|w| label.contains(w))
+}
+
 fn is_failure(line: &str) -> bool {
     let s = line.trim().to_lowercase();
     [
@@ -868,6 +933,9 @@ pub struct LoginSession {
     verified_login: Option<(String, Secret)>,
     /// Why capture stopped, kept across `disable` so the UI can explain it.
     stop_reason: Option<&'static str>,
+    /// Diagnostic events since the last drain (never contains secrets).
+    diag: Vec<DiagEvent>,
+    diag_overflow: bool,
     saved_login: bool,
     saved_enable: bool,
 }
@@ -927,6 +995,8 @@ impl LoginSession {
             stop_reason: None,
             saved_login: false,
             saved_enable: false,
+            diag: Vec::new(),
+            diag_overflow: false,
         }
     }
 
@@ -948,8 +1018,16 @@ impl LoginSession {
 
     fn stop(&mut self, reason: &'static str) {
         let (saved_login, saved_enable) = (self.saved_login, self.saved_enable);
+        let was_active = self.is_active();
+        let mut diag = std::mem::take(&mut self.diag);
+        let overflow = self.diag_overflow;
         wipe(&mut self.out_line);
         *self = Self::inactive();
+        if was_active {
+            push_diag(&mut diag, &mut self.diag_overflow, DiagEvent::Stopped(reason));
+        }
+        self.diag_overflow |= overflow;
+        self.diag = diag;
         self.stop_reason = Some(reason);
         self.saved_login = saved_login;
         self.saved_enable = saved_enable;
@@ -1088,17 +1166,20 @@ impl LoginSession {
         if !self.is_active() {
             return out;
         }
+        let before = self.state;
         for c in text.chars() {
             if !self.is_active() {
                 break;
             }
             self.input_char(c, &mut out);
         }
+        self.note_state_change(before);
         out
     }
 
     pub fn feed_output(&mut self, text: &str) -> Vec<Action> {
         let mut out = Vec::new();
+        let before = self.state;
         for (i, c) in text.char_indices() {
             if !self.is_active() {
                 break;
@@ -1130,7 +1211,72 @@ impl LoginSession {
         if self.is_active() && self.bare_prompt_pending() {
             self.accept_bare_prompt(&mut out);
         }
+        self.note_state_change(before);
         out
+    }
+
+    fn note(&mut self, ev: DiagEvent) {
+        let mut diag = std::mem::take(&mut self.diag);
+        push_diag(&mut diag, &mut self.diag_overflow, ev);
+        self.diag = diag;
+    }
+
+    fn note_state_change(&mut self, before: State) {
+        if before != self.state {
+            self.note(DiagEvent::State {
+                from: state_name(before),
+                to: state_name(self.state),
+            });
+        }
+    }
+
+    /// Take diagnostic events collected since the last call.
+    pub fn take_diag(&mut self) -> Vec<DiagEvent> {
+        self.diag_overflow = false;
+        std::mem::take(&mut self.diag)
+    }
+
+    pub fn diag_state(&self) -> &'static str {
+        state_name(self.state)
+    }
+
+    /// Waiting for the device while a login or enable step is in progress.
+    pub fn diag_waiting_on_device(&self) -> bool {
+        matches!(
+            self.state,
+            State::AwaitPassword | State::VerifyLogin | State::EnableWait | State::VerifyEnable
+        )
+    }
+
+    /// Login or enable flow still in progress (used when the connection drops).
+    pub fn diag_in_login_flow(&self) -> bool {
+        matches!(
+            self.state,
+            State::Initial
+                | State::Username
+                | State::AwaitPassword
+                | State::Password
+                | State::VerifyLogin
+                | State::LoginFailed
+                | State::EnableWait
+                | State::EnablePassword
+                | State::VerifyEnable
+                | State::EnableFailed
+        )
+    }
+
+    /// Current unfinished output line (may contain echoed input; scrub before logging).
+    pub fn diag_pending_line(&self) -> &str {
+        &self.out_line
+    }
+
+    pub fn diag_stop_reason(&self) -> Option<&'static str> {
+        self.stop_reason
+    }
+
+    /// (auto login, auto enable) of the stored record, if any.
+    pub fn diag_record(&self) -> Option<(bool, bool)> {
+        self.base.as_ref().map(|r| (r.auto_login, r.auto_enable))
     }
 
     fn bare_prompt_pending(&self) -> bool {
@@ -1164,7 +1310,13 @@ impl LoginSession {
     fn accept_bare_prompt(&mut self, out: &mut Vec<Action>) {
         let privileged = self.out_line == "#";
         self.out_consumed = true;
+        let from = state_name(self.state);
         self.on_prompt(Prompt::Shell { privileged }, out);
+        self.note(DiagEvent::Prompt {
+            kind: if privileged { "shell #" } else { "shell $" },
+            from,
+            to: state_name(self.state),
+        });
     }
 
     fn abort(&mut self, out: &mut Vec<Action>, message: &str) {
@@ -1404,9 +1556,25 @@ impl LoginSession {
                 if !self.out_consumed && !self.out_overflow {
                     // Detect prompts immediately; most prompts have no trailing newline.
                     if matches!(c, ':' | '：') {
-                        if let Some(p) = classify(&self.out_line) {
+                        let glued = matches!(self.state, State::AwaitPassword | State::EnableWait)
+                            && glued_password_prompt(&self.out_line);
+                        if let Some(p) = classify(&self.out_line)
+                            .or_else(|| glued.then_some(Prompt::Password))
+                        {
                             self.out_consumed = true;
+                            let kind = match p {
+                                Prompt::Username => "username",
+                                Prompt::Password => "password",
+                                Prompt::OtherPassword => "change-password",
+                                Prompt::Shell { .. } => "shell",
+                            };
+                            let from = state_name(self.state);
                             self.on_prompt(p, out);
+                            self.note(DiagEvent::Prompt {
+                                kind,
+                                from,
+                                to: state_name(self.state),
+                            });
                         }
                     } else if matches!(c, '>' | '#' | '$') {
                         // Fiberhome prompts are immediate. Recognize both spaced
@@ -1466,7 +1634,8 @@ impl LoginSession {
         }
     }
 
-    fn send_auto(&mut self, secret: &str, out: &mut Vec<Action>) {
+    fn send_auto(&mut self, kind: &'static str, secret: &str, out: &mut Vec<Action>) {
+        self.note(DiagEvent::AutoSent(kind));
         let mut s = String::with_capacity(secret.len() + 1);
         s.push_str(secret);
         s.push('\r');
@@ -1512,7 +1681,7 @@ impl LoginSession {
                             text: Secret::new(user.clone()),
                             valid: true,
                         });
-                        self.send_auto(&user, out);
+                        self.send_auto("username", &user, out);
                         self.state = State::AwaitPassword;
                     }
                 } else if self.suppress_auto {
@@ -1529,7 +1698,7 @@ impl LoginSession {
                         && !self.suppress_auto
                     {
                         if let Some(pw) = self.base.as_ref().filter(|r| r.auto_login).map(|r| r.password.clone()) {
-                            self.send_auto(pw.expose(), out);
+                            self.send_auto("password", pw.expose(), out);
                             self.attempt = Some(Attempt {
                                 password: pw,
                                 valid: true,
@@ -1573,7 +1742,7 @@ impl LoginSession {
                             .filter(|r| r.auto_enable)
                             .and_then(|r| r.enable_password.clone())
                         {
-                            self.send_auto(pw.expose(), out);
+                            self.send_auto("enable password", pw.expose(), out);
                             self.attempt = Some(Attempt {
                                 password: pw,
                                 valid: true,
@@ -1639,7 +1808,7 @@ impl LoginSession {
                             self.auto_enable_sent = true;
                             self.auto_enable_waiting = true;
                             self.state = State::EnableWait;
-                            self.send_auto("enable", out);
+                            self.send_auto("enable", "enable", out);
                         }
                     }
                 }
@@ -1846,6 +2015,14 @@ impl LoginSession {
             }
         }
     }
+}
+
+fn push_diag(diag: &mut Vec<DiagEvent>, overflow: &mut bool, ev: DiagEvent) {
+    if diag.len() >= MAX_DIAG {
+        *overflow = true;
+        return;
+    }
+    diag.push(ev);
 }
 
 fn normalize_candidate(mac: &str, port: u16, username: &str, password: &Secret) -> Option<Record> {

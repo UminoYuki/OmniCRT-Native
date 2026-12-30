@@ -494,7 +494,11 @@ impl Store {
 
     pub fn save_commands(&self) -> std::io::Result<()> {
         let text = self.commands.to_json_pretty();
-        atomic_write(&self.data_dir.join("commands.json"), text.as_bytes())
+        let result = atomic_write(&self.data_dir.join("commands.json"), text.as_bytes());
+        if let Err(e) = &result {
+            crate::applog::error(&format!("commands.json save failed: {e}"));
+        }
+        result
     }
 
     pub fn note_tags(&self) -> Vec<String> {
@@ -632,7 +636,12 @@ fn read_json_vec<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<Vec<T>> {
 
 fn write_json_vec<T: Serialize>(path: &Path, value: &Vec<T>) -> std::io::Result<()> {
     let text = serde_json::to_string_pretty(value).unwrap_or_else(|_| "[]".into());
-    atomic_write(path, text.as_bytes())
+    let result = atomic_write(path, text.as_bytes());
+    if let Err(e) = &result {
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        crate::applog::error(&format!("{name} save failed: {e}"));
+    }
+    result
 }
 
 #[cfg(test)]

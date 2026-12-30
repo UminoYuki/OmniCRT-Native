@@ -103,6 +103,14 @@ impl AppConfig {
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        let result = self.save_inner(path);
+        if let Err(e) = &result {
+            crate::applog::error(&format!("config.json save failed: {e}"));
+        }
+        result
+    }
+
+    fn save_inner(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }

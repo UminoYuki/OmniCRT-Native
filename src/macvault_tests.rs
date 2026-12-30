@@ -2034,3 +2034,71 @@ fn auto_input_flags_round_trip_through_exports_and_legacy_imports() {
     ]);
     assert_eq!(imported.import_json(&json.to_string()).unwrap().skipped, 1);
 }
+
+#[test]
+fn glued_password_prompt_after_username_is_accepted() {
+    let mut s = known();
+    assert_eq!(s.feed_output("HG6143F3 login: "), vec![send("gpon")]);
+    assert_eq!(
+        s.feed_output("root
+factorymode, root login!Password: "),
+        vec![send("level-one")]
+    );
+    assert_eq!(s.diag_state(), "verify-login");
+    // Split across chunks, full-width colon, and no trailing space.
+    let mut s = known();
+    assert_eq!(s.feed_output("Login: "), vec![send("gpon")]);
+    assert!(s.feed_output("\r\nfactorymode, root login!Pass").is_empty());
+    assert_eq!(s.feed_output("word："), vec![send("level-one")]);
+}
+
+#[test]
+fn glued_change_password_prompts_are_not_treated_as_login_password() {
+    for prompt in [
+        "Please enter new Password: ",
+        "Confirm Password: ",
+        "Retype password: ",
+        "Old password: ",
+        "请再次输入新密码：",
+    ] {
+        let mut s = known();
+        assert_eq!(s.feed_output("Login: "), vec![send("gpon")]);
+        let actions = s.feed_output(prompt);
+        assert!(
+            !actions.iter().any(|a| matches!(a, Action::Send(_))),
+            "{prompt}: {actions:?}"
+        );
+    }
+    // Outside the password-wait states the glued form is ignored.
+    let mut s = known();
+    assert!(s.feed_output("factorymode, root login!Password: ").is_empty());
+}
+
+#[test]
+fn glued_password_prompt_after_enable_fills_enable_password() {
+    let mut s = known();
+    start_auto_login(&mut s);
+    assert_eq!(s.feed_output("
+User> "), vec![send("enable")]);
+    assert_eq!(
+        s.feed_output("enable
+factorymode, root login!Password: "),
+        vec![send("level-two")]
+    );
+}
+
+#[test]
+fn diagnostics_record_kinds_without_secrets() {
+    let mut s = known();
+    let _ = s.feed_output("Login: ");
+    let _ = s.feed_output("
+Password: ");
+    let events = s.take_diag();
+    let text = format!("{events:?}");
+    assert!(text.contains("AutoSent(\"username\")"), "{text}");
+    assert!(text.contains("AutoSent(\"password\")"), "{text}");
+    assert!(text.contains("kind: \"username\""), "{text}");
+    assert!(text.contains("kind: \"password\""), "{text}");
+    assert!(!text.contains("level-one"), "{text}");
+    assert!(!text.contains("gpon"), "{text}");
+}

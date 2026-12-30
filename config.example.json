@@ -15,5 +15,6 @@
   "logTimestamps": false,
   "scrollbackLines": 1500,
   "onuPasswordVault": true,
+  "appLog": true,
   "aiRedactWords": []
 }
