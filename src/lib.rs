@@ -17,6 +17,7 @@ pub mod logger;
 pub mod macvault;
 pub mod script;
 pub mod serial;
+pub mod panes;
 pub mod sidebar;
 pub mod ssh;
 pub mod telnet;

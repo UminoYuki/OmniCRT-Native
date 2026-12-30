@@ -39,7 +39,7 @@ unsafe extern "system" fn button_proc(
                 InvalidateRect(hwnd, std::ptr::null(), 0);
                 let id = GetDlgCtrlID(hwnd);
                 if let Some(tip) = cmd_toolbar_tooltip(id) {
-                    let parent = GetParent(hwnd);
+                    let parent = GetAncestor(hwnd, GA_ROOT);
                     if let Some(app) = with_app(parent) {
                         let mut rc: RECT = zeroed();
                         GetWindowRect(hwnd, &mut rc);
@@ -57,7 +57,7 @@ unsafe extern "system" fn button_proc(
             InvalidateRect(hwnd, std::ptr::null(), 0);
             let id = GetDlgCtrlID(hwnd);
             if cmd_toolbar_tooltip(id).is_some() {
-                let parent = GetParent(hwnd);
+                let parent = GetAncestor(hwnd, GA_ROOT);
                 if let Some(app) = with_app(parent) {
                     cmdtree::hide_tip(app);
                 }
@@ -66,7 +66,7 @@ unsafe extern "system" fn button_proc(
         WM_LBUTTONDOWN => {
             let id = GetDlgCtrlID(hwnd);
             if cmd_toolbar_tooltip(id).is_some() {
-                let parent = GetParent(hwnd);
+                let parent = GetAncestor(hwnd, GA_ROOT);
                 if let Some(app) = with_app(parent) {
                     cmdtree::hide_tip(app);
                 }
@@ -75,7 +75,7 @@ unsafe extern "system" fn button_proc(
         WM_RBUTTONUP => {
             let id = GetDlgCtrlID(hwnd);
             if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {
-                let parent = GetParent(hwnd);
+                let parent = GetAncestor(hwnd, GA_ROOT);
                 let mut pt = POINT {
                     x: xl(lparam),
                     y: yl(lparam),
@@ -111,8 +111,6 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
         ID_NOTES => dialogs::is_notes_open(),
         ID_TOOLS => dialogs::is_tools_open(),
         ID_AI => dialogs::is_ai_open(),
-        ID_SIDE_TAB_SESS => !app.is_cmd_pane(),
-        ID_SIDE_TAB_CMD => app.is_cmd_pane(),
         _ => false,
     };
     let selected = (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id)
@@ -237,8 +235,6 @@ fn button_label(app: &App, id: i32) -> String {
         ID_BTN_ADD => "+".into(),
         ID_BTN_EDIT => "Edit".into(),
         ID_BTN_DEL => "Del".into(),
-        ID_SIDE_TAB_SESS => "会话管理".into(),
-        ID_SIDE_TAB_CMD => "命令管理".into(),
         _ => String::new(),
     }
 }

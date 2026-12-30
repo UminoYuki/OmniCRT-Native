@@ -8,6 +8,7 @@ mod cmdtree;
 mod dialogs;
 mod keys;
 mod macvault_ui;
+mod panes_ui;
 mod term;
 
 use omnicrt_native::backend::{Backend, BackendCmd, BackendEvt, ConnStatus};
@@ -17,6 +18,7 @@ use omnicrt_native::cmdmgr::{
 };
 use omnicrt_native::config::{find_config_path, AppConfig};
 use omnicrt_native::data::{SessionConfig, Store};
+use omnicrt_native::panes::{compute_layout, CmdPanePos, LayoutInput, LayoutRect, PaneConfig, PaneId, PaneLayout};
 use omnicrt_native::sidebar::{build_sidebar, is_virtual_folder, SidebarNode};
 use omnicrt_native::tftp::{TftpServer, TftpSettings};
 use omnicrt_native::theme::{theme_by_id, THEMES};
@@ -83,8 +85,14 @@ const ID_BTN_PICK_DEL: i32 = 3500;
 const ID_CTX_EDIT: i32 = 4101;
 const ID_CTX_DEL: i32 = 4102;
 const ID_CTX_RUN: i32 = 4103;
-const ID_SIDE_TAB_SESS: i32 = 1201;
-const ID_SIDE_TAB_CMD: i32 = 1202;
+const ID_VIEW_CMD_MGR: i32 = 1230;
+pub(super) const ID_SESS_PIN: i32 = 1231;
+pub(super) const ID_CMD_PIN: i32 = 1232;
+const ID_CMD_POS_BESIDE: i32 = 1233;
+const ID_CMD_POS_BELOW: i32 = 1234;
+const ID_CMD_POS_RIGHT: i32 = 1235;
+const ID_SESS_FLYOUT: i32 = 1236;
+const ID_CMD_FLYOUT: i32 = 1237;
 const ID_CM_SEND: i32 = 1210;
 const ID_CM_NEW: i32 = 1211;
 const ID_CM_CUT: i32 = 1212;
@@ -110,12 +118,6 @@ const ID_CM_CTX_FILL_CMD: i32 = 4512;
 const WM_APP_FOCUS_TERM: u32 = WM_APP + 20;
 const WM_APP_MACVAULT_ARP: u32 = WM_APP + 60;
 const WM_APP_MACVAULT_ASK: u32 = WM_APP + 61;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SidebarPane {
-    Sessions,
-    Commands,
-}
 
 #[derive(Clone)]
 struct CmdClipboard {
@@ -170,7 +172,12 @@ pub struct App {
     group_combo: HWND,
     status: HWND,
     toolbar: Vec<HWND>,
-    side_tab_btns: Vec<HWND>,
+    sess_pane: HWND,
+    cmd_pane: HWND,
+    left_strip: HWND,
+    right_strip: HWND,
+    cmd_split_v: HWND,
+    stack_split_h: HWND,
     side_btns: Vec<HWND>,
     cmd_toolbar: Vec<HWND>,
     cmd_filter: HWND,
@@ -180,7 +187,17 @@ pub struct App {
     quick_btns: Vec<(HWND, String)>,
     qbar_btns: Vec<HWND>,
     tab_hits: Vec<(i32, i32, i32)>,
-    sidebar_width: i32,
+    pane_cfg: PaneConfig,
+    pub(super) flyout_pane: Option<PaneId>,
+    pub(super) flyout_hover_target: Option<(PaneId, u32)>,
+    flyout_leave_tick: Option<u32>,
+    pub(super) left_strip_tabs: Vec<PaneId>,
+    pub(super) right_strip_tabs: Vec<PaneId>,
+    pub(super) strip_hover_tab: Option<PaneId>,
+    sess_title_hover: panes_ui::TitleHit,
+    cmd_title_hover: panes_ui::TitleHit,
+    menu_active: bool,
+    last_layout: Option<PaneLayout>,
     panel_brush: HBRUSH,
     edit_brush: HBRUSH,
     backend: Backend,
@@ -190,7 +207,6 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
-    sidebar_pane: SidebarPane,
     sidebar_filter: String,
     sidebar_collapsed: bool,
     cmd_filter_text: String,
@@ -205,6 +221,7 @@ pub struct App {
     context_button: Option<String>,
     dpi: u32,
     ui_font: HFONT,
+    pub(super) ui_font_vert: HFONT,
     ui_font_px: i32,
     term_font: HFONT,
     char_w: i32,
@@ -271,7 +288,13 @@ fn focus_term_unless_search(app: &App) {
     }
     unsafe {
         let focus = GetFocus();
-        if focus == app.search || focus == app.cmd_edit || focus == app.cmd_filter || focus == app.cmd_tree || dialogs::is_notes_hwnd_or_child(focus) {
+        if focus == app.search
+            || focus == app.cmd_edit
+            || focus == app.cmd_filter
+            || focus == app.cmd_tree
+            || (app.flyout_pane == Some(PaneId::Sessions) && focus == app.tree)
+            || dialogs::is_notes_hwnd_or_child(focus)
+        {
             return;
         }
         SetFocus(app.term);
@@ -352,7 +375,12 @@ pub fn run() {
         group_combo: null_mut(),
         status: null_mut(),
         toolbar: Vec::new(),
-        side_tab_btns: Vec::new(),
+        sess_pane: null_mut(),
+        cmd_pane: null_mut(),
+        left_strip: null_mut(),
+        right_strip: null_mut(),
+        cmd_split_v: null_mut(),
+        stack_split_h: null_mut(),
         side_btns: Vec::new(),
         cmd_toolbar: Vec::new(),
         cmd_filter: null_mut(),
@@ -362,7 +390,17 @@ pub fn run() {
         quick_btns: Vec::new(),
         qbar_btns: Vec::new(),
         tab_hits: Vec::new(),
-        sidebar_width: 260,
+        pane_cfg: PaneConfig::default(),
+        flyout_pane: None,
+        flyout_hover_target: None,
+        flyout_leave_tick: None,
+        left_strip_tabs: Vec::new(),
+        right_strip_tabs: Vec::new(),
+        strip_hover_tab: None,
+        sess_title_hover: panes_ui::TitleHit::None,
+        cmd_title_hover: panes_ui::TitleHit::None,
+        menu_active: false,
+        last_layout: None,
         panel_brush: null_mut(),
         edit_brush: null_mut(),
         backend,
@@ -374,7 +412,6 @@ pub fn run() {
         tabs: Vec::new(),
         active: 0,
         next_tab_id: 1,
-        sidebar_pane: SidebarPane::Sessions,
         sidebar_filter: String::new(),
         cmd_filter_text: String::new(),
         cmd_rows: Vec::new(),
@@ -387,6 +424,7 @@ pub fn run() {
         context_button: None,
         dpi: 96,
         ui_font: null_mut(),
+        ui_font_vert: null_mut(),
         ui_font_px: 0,
         term_font: null_mut(),
         char_w: 8,
@@ -439,6 +477,7 @@ pub fn run() {
             instance,
         );
         cmdtree::register(instance);
+        panes_ui::register(instance);
         dialogs::register(instance);
 
         let win_title = wide_z(&format!(
@@ -476,6 +515,27 @@ pub fn run() {
             {
                 (*raw).activate_cmd_filter();
                 continue;
+            }
+            if msg.message == WM_KEYDOWN
+                && msg.wParam == VK_ESCAPE as usize
+                && (*raw).flyout_pane.is_some()
+                && !(*raw).menu_active
+                && IsWindowEnabled((*raw).hwnd) != 0
+            {
+                let focus = GetFocus();
+                let clear_cmd_filter =
+                    focus == (*raw).cmd_filter && !(&(*raw).cmd_filter_text).is_empty();
+                let clear_sess_filter =
+                    focus == (*raw).search && !(&(*raw).sidebar_filter).is_empty();
+                if clear_sess_filter {
+                    set_text((*raw).search, "");
+                    continue;
+                }
+                if !clear_cmd_filter {
+                    (*raw).hide_flyout();
+                    (*raw).focus_terminal_now();
+                    continue;
+                }
             }
             redirect_typing_to_terminal(raw, &mut msg);
             TranslateMessage(&msg);
@@ -628,8 +688,13 @@ unsafe extern "system" fn frame_proc(
             let keep_cmd_focus = matches!(
                 id,
                 ID_CM_FILTER
-                    | ID_SIDE_TAB_SESS
-                    | ID_SIDE_TAB_CMD
+                    | ID_SESS_PIN
+                    | ID_CMD_PIN
+                    | ID_CMD_POS_BESIDE
+                    | ID_CMD_POS_BELOW
+                    | ID_CMD_POS_RIGHT
+                    | ID_SESS_FLYOUT
+                    | ID_CMD_FLYOUT
                     | ID_CM_NEW
                     | ID_CM_CUT
                     | ID_CM_COPY
@@ -687,14 +752,7 @@ impl App {
         unsafe {
             let dpi = GetDpiForWindow(hwnd);
             self.dpi = if dpi == 0 { 96 } else { dpi };
-            if let Some(width) = self
-                .config
-                .extra
-                .get("sidebarWidth")
-                .and_then(|v| v.as_i64())
-            {
-                self.sidebar_width = (width as i32).clamp(180, 520);
-            }
+            self.pane_cfg = PaneConfig::load_from_extra(&self.config.extra);
             if let Some(height) = self
                 .config
                 .extra
@@ -710,15 +768,6 @@ impl App {
                 .and_then(|v| v.as_i64())
             {
                 self.notes_dock_width = (width as i32).clamp(240, 900);
-            }
-            if self
-                .config
-                .extra
-                .get("sidebarPane")
-                .and_then(|v| v.as_str())
-                == Some("commands")
-            {
-                self.sidebar_pane = SidebarPane::Commands;
             }
             self.create_children();
             self.recreate_fonts();
@@ -767,19 +816,81 @@ impl App {
         ] {
             self.toolbar.push(mk_btn(id, label));
         }
-        for (id, label) in [
-            (ID_SIDE_TAB_SESS, "会话管理"),
-            (ID_SIDE_TAB_CMD, "命令管理"),
-        ] {
-            self.side_tab_btns.push(mk_btn(id, label));
-        }
+        let mk_btn_in = |parent: HWND, id: i32, label: &str| {
+            let h = child(
+                parent,
+                inst,
+                w!("BUTTON"),
+                label,
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW as u32,
+                id,
+            );
+            chrome::subclass_button(h);
+            h
+        };
+        self.sess_pane = CreateWindowExW(
+            0,
+            panes_ui::PANE_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            10,
+            10,
+            self.hwnd,
+            panes_ui::ID_PANE_SESS as usize as HMENU,
+            inst,
+            self.hwnd as *const _,
+        );
+        self.cmd_pane = CreateWindowExW(
+            0,
+            panes_ui::PANE_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+            0,
+            0,
+            10,
+            10,
+            self.hwnd,
+            panes_ui::ID_PANE_CMD as usize as HMENU,
+            inst,
+            self.hwnd as *const _,
+        );
+        self.left_strip = CreateWindowExW(
+            0,
+            panes_ui::STRIP_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            24,
+            10,
+            self.hwnd,
+            panes_ui::ID_STRIP_LEFT as usize as HMENU,
+            inst,
+            self.hwnd as *const _,
+        );
+        self.right_strip = CreateWindowExW(
+            0,
+            panes_ui::STRIP_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            24,
+            10,
+            self.hwnd,
+            panes_ui::ID_STRIP_RIGHT as usize as HMENU,
+            inst,
+            self.hwnd as *const _,
+        );
         for (id, label) in [
             (ID_ADD_SESSION, "+Session"),
             (ID_ADD_FOLDER, "+Folder"),
             (ID_EDIT, "Edit"),
             (ID_DELETE, "Del"),
         ] {
-            self.side_btns.push(mk_btn(id, label));
+            self.side_btns.push(mk_btn_in(self.sess_pane, id, label));
         }
         for id in [
             ID_CM_SEND,
@@ -790,14 +901,14 @@ impl App {
             ID_CM_DEL,
             ID_CM_PROPS,
         ] {
-            self.cmd_toolbar.push(mk_btn(id, ""));
+            self.cmd_toolbar.push(mk_btn_in(self.cmd_pane, id, ""));
         }
         self.cmd_filter = child(
-            self.hwnd,
+            self.cmd_pane,
             inst,
             w!("EDIT"),
             "",
-            WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
             ID_CM_FILTER,
         );
         cmdtree::subclass_cmd_filter(self.cmd_filter);
@@ -805,12 +916,12 @@ impl App {
             0,
             cmdtree::CMD_TREE_CLASS,
             w!(""),
-            WS_CHILD | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
             0,
             0,
             10,
             10,
-            self.hwnd,
+            self.cmd_pane,
             ID_CM_TREE as usize as HMENU,
             inst,
             self.hwnd as *const _,
@@ -824,7 +935,7 @@ impl App {
             ID_THEME,
         );
         self.search = child(
-            self.hwnd,
+            self.sess_pane,
             inst,
             w!("EDIT"),
             "",
@@ -848,7 +959,7 @@ impl App {
             0,
             10,
             10,
-            self.hwnd,
+            self.sess_pane,
             ID_TREE as usize as HMENU,
             inst,
             null(),
@@ -857,7 +968,7 @@ impl App {
             0,
             w!("OmniCRTSplit"),
             w!(""),
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
             4,
@@ -867,11 +978,39 @@ impl App {
             inst,
             self.hwnd as *const _,
         );
+        self.cmd_split_v = CreateWindowExW(
+            0,
+            panes_ui::CMD_SPLIT_V_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            4,
+            10,
+            self.hwnd,
+            null_mut(),
+            inst,
+            self.hwnd as *const _,
+        );
+        self.stack_split_h = CreateWindowExW(
+            0,
+            panes_ui::STACK_SPLIT_H_CLASS,
+            w!(""),
+            WS_CHILD | WS_CLIPSIBLINGS,
+            0,
+            0,
+            10,
+            5,
+            self.hwnd,
+            null_mut(),
+            inst,
+            self.hwnd as *const _,
+        );
         self.tabbar = CreateWindowExW(
             0,
             w!("OmniCRTTabs"),
             w!(""),
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
             10,
@@ -886,14 +1025,14 @@ impl App {
             inst,
             w!("STATIC"),
             "Ready",
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
         );
         self.cmd_splitter = CreateWindowExW(
             0,
             w!("OmniCRTCmdSplit"),
             w!(""),
-            WS_CHILD | WS_VISIBLE,
+            WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
             0,
             0,
             10,
@@ -907,7 +1046,7 @@ impl App {
             0,
             w!("OmniCRTNotesSplit"),
             w!(""),
-            WS_CHILD,
+            WS_CHILD | WS_CLIPSIBLINGS,
             0,
             0,
             6,
@@ -925,6 +1064,7 @@ impl App {
             WS_CHILD
                 | WS_VISIBLE
                 | WS_TABSTOP
+                | WS_CLIPSIBLINGS
                 | WS_BORDER
                 | WS_VSCROLL
                 | ES_MULTILINE as u32
@@ -932,13 +1072,13 @@ impl App {
                 | ES_WANTRETURN as u32,
             0,
         );
-        self.cmd_send = mk_btn(ID_CMD_SEND, "Send");
-        self.cmd_clear = mk_btn(ID_CMD_CLEAR, "Clear");
+        self.cmd_send = mk_btn_in(self.hwnd, ID_CMD_SEND, "Send");
+        self.cmd_clear = mk_btn_in(self.hwnd, ID_CMD_CLEAR, "Clear");
         self.term = CreateWindowExW(
             0,
             w!("OmniCRTTerm"),
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
             0,
             0,
             10,
@@ -983,12 +1123,7 @@ impl App {
         let tool_h = d(36);
         let status_h = d(24);
         let tab_h = d(28);
-        let split_w = if self.sidebar_collapsed { 0 } else { d(4) };
-        let side = if self.sidebar_collapsed {
-            0
-        } else {
-            d(self.sidebar_width).clamp(d(180), (w / 2).max(d(180)))
-        };
+
         let q_h = self.quick_bar_height(w);
 
         let mut x = d(6);
@@ -1038,189 +1173,79 @@ impl App {
         let body_y = tool_h;
         let body_h = (q_y - body_y).max(d(40));
 
-        if self.sidebar_collapsed {
-            cmdtree::hide_tip(self);
-            unsafe {
-                ShowWindow(self.search, SW_HIDE);
-                ShowWindow(self.tree, SW_HIDE);
-                ShowWindow(self.cmd_filter, SW_HIDE);
-                ShowWindow(self.cmd_tree, SW_HIDE);
-                ShowWindow(self.splitter, SW_HIDE);
-                for btn in self
-                    .side_tab_btns
-                    .iter()
-                    .chain(self.side_btns.iter())
-                    .chain(self.cmd_toolbar.iter())
-                {
-                    ShowWindow(*btn, SW_HIDE);
-                }
+        // Ensure flyout state is valid for current pin/visibility/collapse state.
+        match self.flyout_pane {
+            Some(PaneId::Sessions) if self.sidebar_collapsed || self.pane_cfg.session_pinned => {
+                self.flyout_pane = None;
             }
-        } else {
-            let avail_w = (side - d(8)).max(d(40));
-            let gap = d(3);
-            let tab_sw_h = d(24);
-            let tab_half = ((avail_w - gap) / 2).max(d(20));
-            let tab_right = (avail_w - gap - tab_half).max(d(20));
-            unsafe {
-                ShowWindow(self.splitter, SW_SHOW);
-                MoveWindow(self.splitter, side, body_y, split_w, body_h, 1);
-                for (i, btn) in self.side_tab_btns.iter().enumerate() {
-                    ShowWindow(*btn, SW_SHOW);
-                    let bx = d(4) + if i == 0 { 0 } else { tab_half + gap };
-                    let bw = if i == 0 { tab_half } else { tab_right };
-                    SetWindowPos(
-                        *btn,
-                        null_mut(),
-                        bx,
-                        body_y + d(4),
-                        bw,
-                        tab_sw_h,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                    );
-                }
+            Some(PaneId::Commands)
+                if !self.pane_cfg.cmd_visible
+                    || self.pane_cfg.cmd_pinned
+                    || (self.sidebar_collapsed && self.pane_cfg.cmd_pos != CmdPanePos::RightEdge) =>
+            {
+                self.flyout_pane = None;
             }
-            let pane_y = body_y + d(4) + tab_sw_h + d(4);
-
-            if self.sidebar_pane == SidebarPane::Sessions {
-                cmdtree::hide_tip(self);
-                unsafe {
-                    ShowWindow(self.cmd_filter, SW_HIDE);
-                    ShowWindow(self.cmd_tree, SW_HIDE);
-                    for btn in &self.cmd_toolbar {
-                        ShowWindow(*btn, SW_HIDE);
-                    }
-                    ShowWindow(self.search, SW_SHOW);
-                    ShowWindow(self.tree, SW_SHOW);
-                }
-                let side_labels = ["+Session", "+Folder", "Edit", "Del"];
-                let text_ws: Vec<i32> = side_labels.iter().map(|l| self.measure_ui(l)).collect();
-                let total_for = |pad: i32| -> i32 {
-                    text_ws.iter().map(|w| *w + pad).sum::<i32>()
-                        + gap * (side_labels.len() as i32 - 1)
-                };
-                let btn_h = d(22);
-                let btn_area_h = if total_for(d(14)) <= avail_w || total_for(d(8)) <= avail_w {
-                    let pad = if total_for(d(14)) <= avail_w { d(14) } else { d(8) };
-                    let mut sx = d(4);
-                    for (btn, tw) in self.side_btns.iter().zip(text_ws.iter()) {
-                        unsafe {
-                            ShowWindow(*btn, SW_SHOW);
-                            SetWindowPos(
-                                *btn,
-                                null_mut(),
-                                sx,
-                                pane_y,
-                                *tw + pad,
-                                btn_h,
-                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                            );
-                        }
-                        sx += *tw + pad + gap;
-                    }
-                    btn_h
-                } else {
-                    let half_w = ((avail_w - gap) / 2).max(d(20));
-                    let right_w = (avail_w - gap - half_w).max(d(20));
-                    let row_gap = d(4);
-                    for (i, btn) in self.side_btns.iter().enumerate() {
-                        let row = (i / 2) as i32;
-                        let col = (i % 2) as i32;
-                        let bx = d(4) + if col == 0 { 0 } else { half_w + gap };
-                        let bw = if col == 0 { half_w } else { right_w };
-                        let by = pane_y + row * (btn_h + row_gap);
-                        unsafe {
-                            ShowWindow(*btn, SW_SHOW);
-                            SetWindowPos(
-                                *btn,
-                                null_mut(),
-                                bx,
-                                by,
-                                bw,
-                                btn_h,
-                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                            );
-                        }
-                    }
-                    btn_h * 2 + row_gap
-                };
-                let search_y = pane_y + btn_area_h + d(4);
-                let tree_y = search_y + d(22) + d(4);
-                let tree_h = (body_h - (tree_y - body_y) - d(4)).max(1);
-                unsafe {
-                    MoveWindow(self.search, d(4), search_y, avail_w, d(22), 1);
-                    MoveWindow(self.tree, d(4), tree_y, avail_w, tree_h, 1);
-                }
-            } else {
-                unsafe {
-                    ShowWindow(self.search, SW_HIDE);
-                    ShowWindow(self.tree, SW_HIDE);
-                    for btn in &self.side_btns {
-                        ShowWindow(*btn, SW_HIDE);
-                    }
-                    ShowWindow(self.cmd_filter, SW_SHOW);
-                    ShowWindow(self.cmd_tree, SW_SHOW);
-                }
-                let icon_h = d(24);
-                let n = self.cmd_toolbar.len() as i32;
-                let igap = d(2);
-                let extra_sep = d(4); // small visual group gaps like SecureCRT
-                let total_gaps = igap * (n - 1) + extra_sep * 3;
-                let bw = ((avail_w - total_gaps) / n).clamp(d(20), d(34));
-                let mut ix = d(4);
-                for (i, btn) in self.cmd_toolbar.iter().enumerate() {
-                    unsafe {
-                        ShowWindow(*btn, SW_SHOW);
-                        SetWindowPos(
-                            *btn,
-                            null_mut(),
-                            ix,
-                            pane_y,
-                            bw,
-                            icon_h,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                        );
-                    }
-                    ix += bw + igap;
-                    if matches!(i, 0 | 1 | 4) {
-                        ix += extra_sep;
-                    }
-                }
-                let filter_y = pane_y + icon_h + d(4);
-                let tree_y = filter_y + d(22) + d(4);
-                let tree_h = (body_h - (tree_y - body_y) - d(4)).max(1);
-                unsafe {
-                    MoveWindow(self.cmd_filter, d(4), filter_y, avail_w, d(22), 1);
-                    MoveWindow(self.cmd_tree, d(4), tree_y, avail_w, tree_h, 1);
-                }
-                self.update_cmd_toolbar_state();
-            }
-            unsafe {
-                let side_rc = RECT {
-                    left: 0,
-                    top: body_y,
-                    right: side,
-                    bottom: body_y + body_h,
-                };
-                RedrawWindow(
-                    self.hwnd,
-                    &side_rc,
-                    null_mut(),
-                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
-                );
-            }
+            _ => {}
         }
 
-        let right = side + split_w;
-        let right_w = (w - right).max(1);
         let any_docked = self.notes_docked || self.ai_docked;
-        let notes_split_w = if any_docked { d(6) } else { 0 };
-        let dock_w = if any_docked {
-            let max_dock = (right_w - notes_split_w - d(160)).max(d(240));
-            d(self.notes_dock_width).clamp(d(240), max_dock)
-        } else {
-            0
+        let lay = compute_layout(&LayoutInput {
+            width: w,
+            body_y,
+            body_h,
+            tab_h,
+            dpi,
+            sidebar_collapsed: self.sidebar_collapsed,
+            session_pinned: self.pane_cfg.session_pinned,
+            cmd_visible: self.pane_cfg.cmd_visible,
+            cmd_pinned: self.pane_cfg.cmd_pinned,
+            cmd_pos: self.pane_cfg.cmd_pos,
+            session_width: self.pane_cfg.session_width,
+            cmd_width: self.pane_cfg.cmd_width,
+            cmd_height: self.pane_cfg.cmd_height,
+            notes_or_ai_docked: any_docked,
+            notes_dock_width: self.notes_dock_width,
+            flyout: self.flyout_pane,
+        });
+
+        self.left_strip_tabs = lay.left_strip_tabs.clone();
+        self.right_strip_tabs = lay.right_strip_tabs.clone();
+        if lay.cmd_pane.is_none() {
+            cmdtree::hide_tip(self);
+        }
+
+        let place_rect = |hwnd: HWND, rect: Option<LayoutRect>, top_z: bool| unsafe {
+            if let Some(r) = rect {
+                let z = if top_z { HWND_TOP } else { null_mut() };
+                let mut flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS;
+                if !top_z {
+                    flags |= SWP_NOZORDER;
+                }
+                SetWindowPos(hwnd, z, r.left, r.top, r.width().max(1), r.height().max(1), flags);
+                InvalidateRect(hwnd, null(), 0);
+            } else {
+                ShowWindow(hwnd, SW_HIDE);
+            }
         };
-        let term_w = (right_w - notes_split_w - dock_w).max(1);
+
+        place_rect(self.left_strip, lay.left_strip, false);
+        place_rect(self.right_strip, lay.right_strip, false);
+        place_rect(self.splitter, lay.sess_split, false);
+        place_rect(self.cmd_split_v, lay.cmd_split_v, false);
+        place_rect(self.stack_split_h, lay.stack_split_h, false);
+        place_rect(self.sess_pane, lay.sess_pane, lay.sess_is_flyout);
+        place_rect(self.cmd_pane, lay.cmd_pane, lay.cmd_is_flyout);
+
+        if let Some(r) = lay.sess_pane {
+            self.layout_session_pane_children(r.width(), r.height());
+        }
+        if let Some(r) = lay.cmd_pane {
+            self.layout_cmd_pane_children(r.width(), r.height());
+        }
+
+        let right = lay.center_left;
+        let right_w = (lay.center_right - lay.center_left).max(1);
+        let term_w = lay.term_w;
         let avail_h = body_h - tab_h;
         let cmd_split_h = if self.cmd_bar_visible && avail_h > d(140) {
             d(6)
@@ -1235,23 +1260,40 @@ impl App {
         };
         let term_h = (avail_h - cmd_split_h - cmd_h).max(1);
         self.notes_dock_rect = RECT {
-            left: right + term_w + notes_split_w,
+            left: lay.notes_dock_x,
             top: body_y,
-            right: right + right_w,
+            right: lay.center_right,
             bottom: body_y + tab_h + term_h,
         };
         unsafe {
-            MoveWindow(self.tabbar, right, body_y, term_w, tab_h, 1);
-            MoveWindow(self.term, right, body_y + tab_h, term_w, term_h, 1);
-            if any_docked {
+            SetWindowPos(
+                self.tabbar,
+                null_mut(),
+                right,
+                body_y,
+                term_w,
+                tab_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            SetWindowPos(
+                self.term,
+                null_mut(),
+                right,
+                body_y + tab_h,
+                term_w,
+                term_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            if let Some(ns) = lay.notes_split {
                 ShowWindow(self.notes_splitter, SW_SHOW);
-                MoveWindow(
+                SetWindowPos(
                     self.notes_splitter,
-                    right + term_w,
+                    null_mut(),
+                    ns.left,
                     body_y,
-                    notes_split_w,
+                    ns.width(),
                     tab_h + term_h,
-                    1,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                 );
             } else {
                 ShowWindow(self.notes_splitter, SW_HIDE);
@@ -1284,6 +1326,28 @@ impl App {
                 ShowWindow(self.cmd_send, SW_HIDE);
                 ShowWindow(self.cmd_clear, SW_HIDE);
             }
+            // Keep any active flyout strictly on top of terminal, tabs, and docked panes.
+            if lay.sess_is_flyout {
+                SetWindowPos(
+                    self.sess_pane,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            } else if lay.cmd_is_flyout {
+                SetWindowPos(
+                    self.cmd_pane,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
+            }
             MoveWindow(self.group_combo, d(6), q_y + d(4), d(110), d(220), 1);
         }
         let mut qx = d(122);
@@ -1315,11 +1379,12 @@ impl App {
         }
         self.measure_font();
         self.sync_term_grid(false);
+        self.last_layout = Some(lay);
         self.refresh_status();
         self.sync_docked_notes();
         invalidate(self.term);
         invalidate(self.tabbar);
-        invalidate(self.hwnd);
+        unsafe { InvalidateRect(self.hwnd, null(), 1) };
     }
 
     pub(super) fn sync_docked_notes(&self) {
@@ -1336,6 +1401,444 @@ impl App {
             dialogs::sync_docked_notes(r.left, r.top, rw, rh);
         } else {
             dialogs::sync_docked_ai(r.left, r.top, rw, rh);
+        }
+    }
+
+    fn layout_session_pane_children(&self, pw: i32, ph: i32) {
+        let d = |v: i32| dp(self.dpi, v);
+        let title_h = panes_ui::title_bar_height(self.dpi);
+        let avail_w = (pw - d(8)).max(d(40));
+        let gap = d(3);
+        let pane_y = title_h + d(4);
+        let side_labels = ["+Session", "+Folder", "Edit", "Del"];
+        let text_ws: Vec<i32> = side_labels.iter().map(|l| self.measure_ui(l)).collect();
+        let total_for = |pad: i32| -> i32 {
+            text_ws.iter().map(|w| *w + pad).sum::<i32>() + gap * (side_labels.len() as i32 - 1)
+        };
+        let btn_h = d(22);
+        let btn_area_h = if total_for(d(14)) <= avail_w || total_for(d(8)) <= avail_w {
+            let pad = if total_for(d(14)) <= avail_w { d(14) } else { d(8) };
+            let mut sx = d(4);
+            for (btn, tw) in self.side_btns.iter().zip(text_ws.iter()) {
+                unsafe {
+                    ShowWindow(*btn, SW_SHOW);
+                    SetWindowPos(
+                        *btn,
+                        null_mut(),
+                        sx,
+                        pane_y,
+                        *tw + pad,
+                        btn_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                }
+                sx += *tw + pad + gap;
+            }
+            btn_h
+        } else {
+            let half_w = ((avail_w - gap) / 2).max(d(20));
+            let right_w = (avail_w - gap - half_w).max(d(20));
+            let row_gap = d(4);
+            for (i, btn) in self.side_btns.iter().enumerate() {
+                let row = (i / 2) as i32;
+                let col = (i % 2) as i32;
+                let bx = d(4) + if col == 0 { 0 } else { half_w + gap };
+                let bw = if col == 0 { half_w } else { right_w };
+                let by = pane_y + row * (btn_h + row_gap);
+                unsafe {
+                    ShowWindow(*btn, SW_SHOW);
+                    SetWindowPos(
+                        *btn,
+                        null_mut(),
+                        bx,
+                        by,
+                        bw,
+                        btn_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                }
+            }
+            btn_h * 2 + row_gap
+        };
+        let search_y = pane_y + btn_area_h + d(4);
+        let tree_y = search_y + d(22) + d(4);
+        let tree_h = (ph - tree_y - d(4)).max(1);
+        unsafe {
+            ShowWindow(self.search, SW_SHOW);
+            ShowWindow(self.tree, SW_SHOW);
+            SetWindowPos(
+                self.search,
+                null_mut(),
+                d(4),
+                search_y,
+                avail_w,
+                d(22),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            SetWindowPos(
+                self.tree,
+                null_mut(),
+                d(4),
+                tree_y,
+                avail_w,
+                tree_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            RedrawWindow(
+                self.sess_pane,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+    }
+
+    fn layout_cmd_pane_children(&self, pw: i32, ph: i32) {
+        let d = |v: i32| dp(self.dpi, v);
+        let title_h = panes_ui::title_bar_height(self.dpi);
+        let avail_w = (pw - d(8)).max(d(40));
+        let pane_y = title_h + d(4);
+        let icon_h = d(24);
+        let n = self.cmd_toolbar.len() as i32;
+        let igap = d(2);
+        let extra_sep = d(4);
+        let total_gaps = igap * (n - 1) + extra_sep * 3;
+        let bw = ((avail_w - total_gaps) / n).clamp(d(20), d(34));
+        let mut ix = d(4);
+        for (i, btn) in self.cmd_toolbar.iter().enumerate() {
+            unsafe {
+                ShowWindow(*btn, SW_SHOW);
+                SetWindowPos(
+                    *btn,
+                    null_mut(),
+                    ix,
+                    pane_y,
+                    bw,
+                    icon_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+            ix += bw + igap;
+            if matches!(i, 0 | 1 | 4) {
+                ix += extra_sep;
+            }
+        }
+        let filter_y = pane_y + icon_h + d(4);
+        let tree_y = filter_y + d(22) + d(4);
+        let tree_h = (ph - tree_y - d(4)).max(1);
+        unsafe {
+            ShowWindow(self.cmd_filter, SW_SHOW);
+            ShowWindow(self.cmd_tree, SW_SHOW);
+            SetWindowPos(
+                self.cmd_filter,
+                null_mut(),
+                d(4),
+                filter_y,
+                avail_w,
+                d(22),
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            SetWindowPos(
+                self.cmd_tree,
+                null_mut(),
+                d(4),
+                tree_y,
+                avail_w,
+                tree_h,
+                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+            );
+            RedrawWindow(
+                self.cmd_pane,
+                null(),
+                null_mut(),
+                RDW_INVALIDATE | RDW_ALLCHILDREN,
+            );
+        }
+        self.update_cmd_toolbar_state();
+    }
+
+    pub(super) fn is_pane_pinned(&self, pane: PaneId) -> bool {
+        match pane {
+            PaneId::Sessions => self.pane_cfg.session_pinned,
+            PaneId::Commands => self.pane_cfg.cmd_pinned,
+        }
+    }
+
+    fn pane_title_hover(&self, pane: PaneId) -> panes_ui::TitleHit {
+        match pane {
+            PaneId::Sessions => self.sess_title_hover,
+            PaneId::Commands => self.cmd_title_hover,
+        }
+    }
+
+    fn set_pane_title_hover(&mut self, pane: PaneId, hit: panes_ui::TitleHit) {
+        match pane {
+            PaneId::Sessions => self.sess_title_hover = hit,
+            PaneId::Commands => self.cmd_title_hover = hit,
+        }
+    }
+
+    pub(super) fn on_strip_hover(&mut self, pane: Option<PaneId>) {
+        match pane {
+            Some(p) => {
+                if self.flyout_pane == Some(p) {
+                    self.flyout_hover_target = None;
+                    self.flyout_leave_tick = None;
+                } else if self.flyout_hover_target.map(|(cur, _)| cur) != Some(p) {
+                    self.flyout_hover_target = Some((p, self.tick));
+                }
+            }
+            None => {
+                self.flyout_hover_target = None;
+            }
+        }
+    }
+
+    pub(super) fn show_flyout(&mut self, pane: PaneId) {
+        let can_show = match pane {
+            PaneId::Sessions => !self.sidebar_collapsed && !self.pane_cfg.session_pinned,
+            PaneId::Commands => {
+                self.pane_cfg.cmd_visible
+                    && !self.pane_cfg.cmd_pinned
+                    && (!self.sidebar_collapsed || self.pane_cfg.cmd_pos == CmdPanePos::RightEdge)
+            }
+        };
+        if !can_show {
+            return;
+        }
+        self.flyout_hover_target = None;
+        self.flyout_leave_tick = None;
+        if self.flyout_pane == Some(pane) {
+            return;
+        }
+        self.flyout_pane = Some(pane);
+        self.update_flyout_windows();
+    }
+
+    pub(super) fn toggle_flyout(&mut self, pane: PaneId) {
+        if self.flyout_pane == Some(pane) {
+            self.hide_flyout();
+        } else {
+            self.show_flyout(pane);
+        }
+    }
+
+    pub(super) fn hide_flyout(&mut self) {
+        self.flyout_hover_target = None;
+        self.flyout_leave_tick = None;
+        if self.flyout_pane.is_none() {
+            return;
+        }
+        self.flyout_pane = None;
+        cmdtree::hide_tip(self);
+        self.update_flyout_windows();
+    }
+
+    /// Shows/hides flyout overlay windows WITHOUT resizing or redrawing the terminal grid.
+    fn update_flyout_windows(&mut self) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let mut rc: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        let d = |v: i32| dp(self.dpi, v);
+        let tool_h = d(36);
+        let status_h = d(24);
+        let tab_h = d(28);
+        let q_h = self.quick_bar_height(w);
+        let body_y = tool_h;
+        let body_h = (h - status_h - q_h - body_y).max(d(40));
+        let lay = compute_layout(&LayoutInput {
+            width: w,
+            body_y,
+            body_h,
+            tab_h,
+            dpi: self.dpi,
+            sidebar_collapsed: self.sidebar_collapsed,
+            session_pinned: self.pane_cfg.session_pinned,
+            cmd_visible: self.pane_cfg.cmd_visible,
+            cmd_pinned: self.pane_cfg.cmd_pinned,
+            cmd_pos: self.pane_cfg.cmd_pos,
+            session_width: self.pane_cfg.session_width,
+            cmd_width: self.pane_cfg.cmd_width,
+            cmd_height: self.pane_cfg.cmd_height,
+            notes_or_ai_docked: self.notes_docked || self.ai_docked,
+            notes_dock_width: self.notes_dock_width,
+            flyout: self.flyout_pane,
+        });
+        unsafe {
+            if !self.pane_cfg.session_pinned {
+                if let Some(r) = lay.sess_pane {
+                    SetWindowPos(
+                        self.sess_pane,
+                        HWND_TOP,
+                        r.left,
+                        r.top,
+                        r.width().max(1),
+                        r.height().max(1),
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                    self.layout_session_pane_children(r.width(), r.height());
+                } else {
+                    ShowWindow(self.sess_pane, SW_HIDE);
+                }
+            }
+            if !self.pane_cfg.cmd_pinned {
+                if let Some(r) = lay.cmd_pane {
+                    SetWindowPos(
+                        self.cmd_pane,
+                        HWND_TOP,
+                        r.left,
+                        r.top,
+                        r.width().max(1),
+                        r.height().max(1),
+                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                    self.layout_cmd_pane_children(r.width(), r.height());
+                } else {
+                    ShowWindow(self.cmd_pane, SW_HIDE);
+                }
+            }
+            if !self.left_strip.is_null() {
+                InvalidateRect(self.left_strip, null(), 0);
+            }
+            if !self.right_strip.is_null() {
+                InvalidateRect(self.right_strip, null(), 0);
+            }
+        }
+    }
+
+    fn tick_flyout(&mut self) {
+        // 1. Hover-to-open (~250ms = 8 ticks at 33ms).
+        if let Some((pane, start_tick)) = self.flyout_hover_target {
+            let strip = if pane == PaneId::Commands && self.pane_cfg.cmd_pos == CmdPanePos::RightEdge
+            {
+                self.right_strip
+            } else {
+                self.left_strip
+            };
+            let mut pt: POINT = unsafe { zeroed() };
+            let mut srect: RECT = unsafe { zeroed() };
+            let over_strip = unsafe {
+                GetCursorPos(&mut pt) != 0
+                    && !strip.is_null()
+                    && IsWindowVisible(strip) != 0
+                    && GetWindowRect(strip, &mut srect) != 0
+                    && pt.x >= srect.left
+                    && pt.x < srect.right
+                    && pt.y >= srect.top
+                    && pt.y < srect.bottom
+            };
+            if !over_strip {
+                self.flyout_hover_target = None;
+            } else if self.tick.wrapping_sub(start_tick) >= 8 {
+                self.show_flyout(pane);
+            }
+        }
+
+        // 2. Auto-hide when mouse leaves flyout + strip after short delay (~400ms = 12 ticks).
+        let Some(active_pane) = self.flyout_pane else {
+            self.flyout_leave_tick = None;
+            return;
+        };
+        unsafe {
+            if self.menu_active
+                || IsWindowEnabled(self.hwnd) == 0
+                || self.cmd_tree_state.dragging
+                || self.cmd_tree_state.sb_dragging
+            {
+                self.flyout_leave_tick = None;
+                return;
+            }
+            let focus = GetFocus();
+            let typing_in_filter = match active_pane {
+                PaneId::Sessions => focus == self.search,
+                PaneId::Commands => focus == self.cmd_filter,
+            };
+            if typing_in_filter {
+                self.flyout_leave_tick = None;
+                return;
+            }
+            let pane_hwnd = match active_pane {
+                PaneId::Sessions => self.sess_pane,
+                PaneId::Commands => self.cmd_pane,
+            };
+            let strip_hwnd =
+                if active_pane == PaneId::Commands && self.pane_cfg.cmd_pos == CmdPanePos::RightEdge
+                {
+                    self.right_strip
+                } else {
+                    self.left_strip
+                };
+            let mut pt: POINT = zeroed();
+            if GetCursorPos(&mut pt) == 0 {
+                return;
+            }
+            let margin = dp(self.dpi, 4);
+            let in_hwnd = |h: HWND| -> bool {
+                if h.is_null() || IsWindowVisible(h) == 0 {
+                    return false;
+                }
+                let mut r: RECT = zeroed();
+                if GetWindowRect(h, &mut r) == 0 {
+                    return false;
+                }
+                pt.x >= r.left - margin
+                    && pt.x <= r.right + margin
+                    && pt.y >= r.top - margin
+                    && pt.y <= r.bottom + margin
+            };
+            if in_hwnd(pane_hwnd) || in_hwnd(strip_hwnd) {
+                self.flyout_leave_tick = None;
+            } else {
+                let start = *self.flyout_leave_tick.get_or_insert(self.tick);
+                if self.tick.wrapping_sub(start) >= 12 {
+                    self.hide_flyout();
+                }
+            }
+        }
+    }
+
+    pub(super) fn popup_cmd_pos_menu(&mut self, pt: POINT) {
+        unsafe {
+            self.menu_labels.clear();
+            let menu = CreatePopupMenu();
+            let pos = self.pane_cfg.cmd_pos;
+            for (id, p) in [
+                (ID_CMD_POS_BESIDE, CmdPanePos::BesideSessions),
+                (ID_CMD_POS_BELOW, CmdPanePos::BelowSessions),
+                (ID_CMD_POS_RIGHT, CmdPanePos::RightEdge),
+            ] {
+                let prefix = if pos == p { "✓ " } else { "   " };
+                let label = format!("{}{}", prefix, panes_ui::cmd_pos_label(p));
+                append_menu(menu, id, &label, &mut self.menu_labels);
+            }
+            append_separator(menu);
+            append_menu(
+                menu,
+                ID_CMD_PIN,
+                if self.pane_cfg.cmd_pinned {
+                    "取消固定（自动隐藏）"
+                } else {
+                    "固定面板"
+                },
+                &mut self.menu_labels,
+            );
+            append_menu(menu, ID_VIEW_CMD_MGR, "隐藏命令管理", &mut self.menu_labels);
+            self.menu_active = true;
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            self.menu_active = false;
+            DestroyMenu(menu);
         }
     }
 
@@ -1405,6 +1908,7 @@ impl App {
             self.refresh_tftp_dialog();
         }
         cmdtree::tick_tip(self);
+        self.tick_flyout();
     }
 
     fn drain_backend(&mut self) {
@@ -1588,7 +2092,84 @@ impl App {
             ID_SIDEBAR => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.config.sidebar_collapsed = self.sidebar_collapsed;
+                if self.sidebar_collapsed {
+                    if self.flyout_pane == Some(PaneId::Sessions)
+                        || (self.flyout_pane == Some(PaneId::Commands)
+                            && self.pane_cfg.cmd_pos != CmdPanePos::RightEdge)
+                    {
+                        self.flyout_pane = None;
+                    }
+                }
                 self.layout();
+                Deferred::None
+            }
+            ID_VIEW_CMD_MGR => {
+                self.pane_cfg.cmd_visible = !self.pane_cfg.cmd_visible;
+                if !self.pane_cfg.cmd_visible && self.flyout_pane == Some(PaneId::Commands) {
+                    self.flyout_pane = None;
+                }
+                if self.pane_cfg.cmd_visible
+                    && self.pane_cfg.cmd_pos != CmdPanePos::RightEdge
+                    && self.sidebar_collapsed
+                {
+                    self.sidebar_collapsed = false;
+                    self.config.sidebar_collapsed = false;
+                }
+                self.save_pane_config();
+                self.layout();
+                Deferred::None
+            }
+            ID_SESS_PIN => {
+                self.pane_cfg.session_pinned = !self.pane_cfg.session_pinned;
+                if self.flyout_pane == Some(PaneId::Sessions) {
+                    self.flyout_pane = None;
+                }
+                self.save_pane_config();
+                self.layout();
+                Deferred::None
+            }
+            ID_CMD_PIN => {
+                self.pane_cfg.cmd_pinned = !self.pane_cfg.cmd_pinned;
+                if self.flyout_pane == Some(PaneId::Commands) {
+                    self.flyout_pane = None;
+                }
+                self.save_pane_config();
+                self.layout();
+                Deferred::None
+            }
+            ID_CMD_POS_BESIDE | ID_CMD_POS_BELOW | ID_CMD_POS_RIGHT => {
+                self.pane_cfg.cmd_pos = match id {
+                    ID_CMD_POS_BELOW => CmdPanePos::BelowSessions,
+                    ID_CMD_POS_RIGHT => CmdPanePos::RightEdge,
+                    _ => CmdPanePos::BesideSessions,
+                };
+                self.pane_cfg.cmd_visible = true;
+                if self.pane_cfg.cmd_pos != CmdPanePos::RightEdge && self.sidebar_collapsed {
+                    self.sidebar_collapsed = false;
+                    self.config.sidebar_collapsed = false;
+                }
+                self.flyout_pane = None;
+                self.save_pane_config();
+                self.layout();
+                Deferred::None
+            }
+            ID_SESS_FLYOUT => {
+                if self.pane_cfg.session_pinned {
+                    self.pane_cfg.session_pinned = false;
+                    self.save_pane_config();
+                    self.layout();
+                }
+                self.show_flyout(PaneId::Sessions);
+                Deferred::None
+            }
+            ID_CMD_FLYOUT => {
+                self.pane_cfg.cmd_visible = true;
+                if self.pane_cfg.cmd_pinned {
+                    self.pane_cfg.cmd_pinned = false;
+                    self.save_pane_config();
+                    self.layout();
+                }
+                self.show_flyout(PaneId::Commands);
                 Deferred::None
             }
             ID_MENU => {
@@ -1671,20 +2252,6 @@ impl App {
                 if let Some(id) = self.context_button.clone() {
                     self.select_quick_button(id.clone());
                     self.fire_button(&id);
-                }
-                Deferred::None
-            }
-            ID_SIDE_TAB_SESS => {
-                if self.sidebar_pane != SidebarPane::Sessions {
-                    self.sidebar_pane = SidebarPane::Sessions;
-                    self.layout();
-                }
-                Deferred::None
-            }
-            ID_SIDE_TAB_CMD => {
-                if self.sidebar_pane != SidebarPane::Commands {
-                    self.sidebar_pane = SidebarPane::Commands;
-                    self.layout();
                 }
                 Deferred::None
             }
@@ -1772,6 +2339,9 @@ impl App {
         if hdr.code == NM_DBLCLK || hdr.code == NM_RETURN {
             let selected = self.selected_tree.clone().or_else(|| self.tree_selection());
             if let Some(TreeRef::Session(id)) = selected {
+                if self.flyout_pane == Some(PaneId::Sessions) {
+                    self.hide_flyout();
+                }
                 self.connect_session(&id);
                 schedule_focus_terminal(self.hwnd);
             }
@@ -2620,10 +3190,6 @@ impl App {
         self.layout();
     }
 
-    pub(super) fn is_cmd_pane(&self) -> bool {
-        self.sidebar_pane == SidebarPane::Commands
-    }
-
     pub(super) fn focus_terminal_now(&self) {
         if !self.term.is_null() && !self.tabs.is_empty() {
             unsafe { SetFocus(self.term) };
@@ -2631,9 +3197,15 @@ impl App {
     }
 
     fn activate_cmd_filter(&mut self) {
-        self.sidebar_collapsed = false;
-        self.config.sidebar_collapsed = false;
-        self.sidebar_pane = SidebarPane::Commands;
+        self.pane_cfg.cmd_visible = true;
+        if self.pane_cfg.cmd_pos != CmdPanePos::RightEdge {
+            self.sidebar_collapsed = false;
+            self.config.sidebar_collapsed = false;
+        }
+        if !self.pane_cfg.cmd_pinned {
+            self.flyout_pane = Some(PaneId::Commands);
+            self.flyout_leave_tick = None;
+        }
         self.layout();
         unsafe {
             SetFocus(self.cmd_filter);
@@ -2912,6 +3484,9 @@ impl App {
                 }
             }
         }
+        if self.flyout_pane == Some(PaneId::Commands) {
+            self.hide_flyout();
+        }
         self.focus_terminal_now();
     }
 
@@ -2969,6 +3544,7 @@ impl App {
                 append_menu(menu, ID_CM_CTX_DEL, "删除	Del", &mut self.menu_labels);
                 append_menu(menu, ID_CM_CTX_PROPS, "属性...", &mut self.menu_labels);
             }
+            self.menu_active = true;
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -2978,6 +3554,7 @@ impl App {
                 self.hwnd,
                 null(),
             );
+            self.menu_active = false;
             DestroyMenu(menu);
             self.menu_labels.clear();
         }
@@ -3145,17 +3722,12 @@ impl App {
     fn save_config(&mut self) {
         self.config.sidebar_collapsed = self.sidebar_collapsed;
         self.config.quick_button_group = self.quick_group.clone();
-        self.config.extra.insert(
-            "sidebarPane".into(),
-            serde_json::Value::String(
-                if self.sidebar_pane == SidebarPane::Commands {
-                    "commands"
-                } else {
-                    "sessions"
-                }
-                .into(),
-            ),
-        );
+        self.pane_cfg.save_to_extra(&mut self.config.extra);
+        let _ = self.config.save(&self.config_path);
+    }
+
+    pub(super) fn save_pane_config(&mut self) {
+        self.pane_cfg.save_to_extra(&mut self.config.extra);
         let _ = self.config.save(&self.config_path);
     }
 
@@ -3186,19 +3758,27 @@ impl App {
                 return;
             }
             let old_ui = self.ui_font;
+            let old_vert = self.ui_font_vert;
             self.ui_font_px = ui_px;
-            self.ui_font = create_font(-ui_px.max(11), false, w!("Microsoft YaHei UI"));
+            let mut ui_face = w!("Microsoft YaHei UI");
+            self.ui_font = create_font(-ui_px.max(11), false, ui_face);
             if !font_face_contains(self.hwnd, self.ui_font, "yahei")
                 && !font_face_contains(self.hwnd, self.ui_font, "雅黑")
             {
                 DeleteObject(self.ui_font as HGDIOBJ);
-                self.ui_font = create_font(-ui_px.max(11), false, w!("Microsoft YaHei"));
+                ui_face = w!("Microsoft YaHei");
+                self.ui_font = create_font(-ui_px.max(11), false, ui_face);
             }
             if !font_face_contains(self.hwnd, self.ui_font, "yahei")
                 && !font_face_contains(self.hwnd, self.ui_font, "雅黑")
             {
                 DeleteObject(self.ui_font as HGDIOBJ);
-                self.ui_font = create_font(-ui_px.max(11), false, w!("Segoe UI"));
+                ui_face = w!("Segoe UI");
+                self.ui_font = create_font(-ui_px.max(11), false, ui_face);
+            }
+            self.ui_font_vert = create_rotated_font(-ui_px.max(11), 2700, ui_face);
+            if !old_vert.is_null() {
+                DeleteObject(old_vert as HGDIOBJ);
             }
             self.apply_ui_font();
             dialogs::reapply_ui_font(old_ui, self.ui_font);
@@ -3214,7 +3794,6 @@ impl App {
         for h in self
             .toolbar
             .iter()
-            .chain(self.side_tab_btns.iter())
             .chain(self.side_btns.iter())
             .chain(self.cmd_toolbar.iter())
             .chain(self.qbar_btns.iter())
@@ -3360,7 +3939,13 @@ impl App {
             GetWindowRect(btn, &mut rc);
             self.menu_labels.clear();
             let vault_on = self.onu_vault_enabled();
-            let menu = build_menu(&mut self.menu_labels, vault_on);
+            let menu = build_menu(
+                &mut self.menu_labels,
+                vault_on,
+                self.pane_cfg.cmd_visible,
+                self.pane_cfg.cmd_pos,
+            );
+            self.menu_active = true;
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -3370,6 +3955,7 @@ impl App {
                 self.hwnd,
                 null(),
             );
+            self.menu_active = false;
             DestroyMenu(menu);
             self.menu_labels.clear();
             schedule_focus_terminal(self.hwnd);
@@ -3466,6 +4052,12 @@ impl App {
                 InvalidateRect(self.notes_splitter, null(), 0);
             }
             for h in [
+                self.sess_pane,
+                self.cmd_pane,
+                self.left_strip,
+                self.right_strip,
+                self.cmd_split_v,
+                self.stack_split_h,
                 self.cmd_edit,
                 self.cmd_send,
                 self.cmd_clear,
@@ -3480,7 +4072,6 @@ impl App {
             for btn in self
                 .toolbar
                 .iter()
-                .chain(self.side_tab_btns.iter())
                 .chain(self.side_btns.iter())
                 .chain(self.cmd_toolbar.iter())
                 .chain(self.qbar_btns.iter())
@@ -3627,19 +4218,64 @@ impl App {
     }
 
     pub(super) fn drag_splitter(&mut self, x: i32) {
-        let logical = (x * 96 / self.dpi.max(1) as i32).clamp(180, 520);
-        if logical != self.sidebar_width {
-            self.sidebar_width = logical;
+        let left_origin = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| l.left_strip.map(|r| r.right))
+            .unwrap_or(0);
+        let phys = (x - left_origin).max(0);
+        let logical = (phys * 96 / self.dpi.max(1) as i32).clamp(160, 520);
+        if logical != self.pane_cfg.session_width {
+            self.pane_cfg.session_width = logical;
             self.layout();
         }
     }
 
     pub(super) fn save_sidebar_width(&mut self) {
-        self.config.extra.insert(
-            "sidebarWidth".into(),
-            serde_json::Value::from(self.sidebar_width),
-        );
-        let _ = self.config.save(&self.config_path);
+        self.save_pane_config();
+    }
+
+    pub(super) fn drag_cmd_pane_splitter_v(&mut self, x: i32) {
+        let mut rc: RECT = unsafe { zeroed() };
+        unsafe { GetClientRect(self.hwnd, &mut rc) };
+        let w = rc.right - rc.left;
+        let phys = if self.pane_cfg.cmd_pos == CmdPanePos::RightEdge {
+            let right_bound = self
+                .last_layout
+                .as_ref()
+                .and_then(|l| l.right_strip.map(|r| r.left))
+                .unwrap_or(w);
+            (right_bound - x).max(0)
+        } else {
+            let cmd_left = self
+                .last_layout
+                .as_ref()
+                .and_then(|l| l.cmd_pane.map(|r| r.left))
+                .unwrap_or(0);
+            (x - cmd_left).max(0)
+        };
+        let logical = (phys * 96 / self.dpi.max(1) as i32).clamp(160, 520);
+        if logical != self.pane_cfg.cmd_width {
+            self.pane_cfg.cmd_width = logical;
+            self.layout();
+        }
+    }
+
+    pub(super) fn drag_stack_splitter_h(&mut self, y: i32) {
+        let body_bottom = self
+            .last_layout
+            .as_ref()
+            .and_then(|l| l.cmd_pane.map(|r| r.bottom))
+            .unwrap_or(0);
+        if body_bottom <= 0 {
+            return;
+        }
+        let phys = (body_bottom - y).max(0);
+        let logical = (phys * 96 / self.dpi.max(1) as i32).clamp(120, 800);
+        if logical != self.pane_cfg.cmd_height {
+            self.pane_cfg.cmd_height = logical;
+            self.layout();
+        }
     }
 
     pub(super) fn drag_cmd_splitter(&mut self, y: i32) {
@@ -3679,14 +4315,14 @@ impl App {
         unsafe { GetClientRect(self.hwnd, &mut rc) };
         let w = rc.right - rc.left;
         let d = |v: i32| dp(self.dpi, v);
-        let side = if self.sidebar_collapsed {
-            0
-        } else {
-            d(self.sidebar_width).clamp(d(180), (w / 2).max(d(180))) + d(4)
-        };
+        let (center_left, center_right) = self
+            .last_layout
+            .as_ref()
+            .map(|l| (l.center_left, l.center_right))
+            .unwrap_or((0, w));
         let notes_split_w = d(6);
-        let max_phys = (w - side - notes_split_w - d(160)).max(d(240));
-        let desired_phys = (w - x - notes_split_w / 2).clamp(d(240), max_phys);
+        let max_phys = (center_right - center_left - notes_split_w - d(160)).max(d(240));
+        let desired_phys = (center_right - x - notes_split_w / 2).clamp(d(240), max_phys);
         let logical = (desired_phys * 96 / self.dpi.max(1) as i32).clamp(240, 900);
         if logical != self.notes_dock_width {
             self.notes_dock_width = logical;
@@ -3802,6 +4438,10 @@ impl App {
                 self.ui_font = null_mut();
                 self.ui_font_px = 0;
             }
+            if !self.ui_font_vert.is_null() {
+                DeleteObject(self.ui_font_vert as HGDIOBJ);
+                self.ui_font_vert = null_mut();
+            }
         }
     }
 }
@@ -3859,6 +4499,25 @@ fn dp(dpi: u32, v: i32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 
+unsafe fn create_rotated_font(height: i32, escapement: i32, face: PCWSTR) -> HFONT {
+    CreateFontW(
+        height,
+        0,
+        escapement,
+        escapement,
+        FW_NORMAL as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET as u32,
+        OUT_DEFAULT_PRECIS as u32,
+        CLIP_DEFAULT_PRECIS as u32,
+        CLEARTYPE_QUALITY as u32,
+        (DEFAULT_PITCH | FF_SWISS) as u32,
+        face,
+    )
+}
+
 unsafe fn create_font(height: i32, mono: bool, face: PCWSTR) -> HFONT {
     CreateFontW(
         height,
@@ -3899,7 +4558,12 @@ unsafe fn font_face_contains(hwnd: HWND, font: HFONT, needle: &str) -> bool {
     name.contains(&needle.to_lowercase())
 }
 
-unsafe fn build_menu(labels: &mut Vec<String>, onu_vault_on: bool) -> HMENU {
+unsafe fn build_menu(
+    labels: &mut Vec<String>,
+    onu_vault_on: bool,
+    cmd_visible: bool,
+    cmd_pos: CmdPanePos,
+) -> HMENU {
     let bar = CreatePopupMenu();
     let file = CreatePopupMenu();
     append_menu(file, ID_QUICK, "Quick Connect", labels);
@@ -3916,6 +4580,28 @@ unsafe fn build_menu(labels: &mut Vec<String>, onu_vault_on: bool) -> HMENU {
     append_menu(session, ID_LOG, "Log...", labels);
     let view = CreatePopupMenu();
     append_menu(view, ID_SIDEBAR, "Toggle Sidebar", labels);
+    append_menu(
+        view,
+        ID_VIEW_CMD_MGR,
+        if cmd_visible {
+            "✓ 命令管理"
+        } else {
+            "   命令管理"
+        },
+        labels,
+    );
+    let cmd_pos_menu = CreatePopupMenu();
+    for (id, p) in [
+        (ID_CMD_POS_BESIDE, CmdPanePos::BesideSessions),
+        (ID_CMD_POS_BELOW, CmdPanePos::BelowSessions),
+        (ID_CMD_POS_RIGHT, CmdPanePos::RightEdge),
+    ] {
+        let prefix = if cmd_pos == p { "✓ " } else { "   " };
+        let label = format!("{}{}", prefix, panes_ui::cmd_pos_label(p));
+        append_menu(cmd_pos_menu, id, &label, labels);
+    }
+    append_popup(view, cmd_pos_menu, "命令管理位置", labels);
+    append_separator(view);
     append_menu(view, ID_TS, "Toggle Timestamps", labels);
     append_menu(view, ID_CMD_TOGGLE, "Toggle Command Bar", labels);
     append_menu(view, ID_LOG, "Log...", labels);

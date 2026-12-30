@@ -467,6 +467,10 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                     }
                 }
                 match vk {
+                    x if x == VK_ESCAPE => {
+                        app.hide_flyout();
+                        app.focus_terminal_now();
+                    }
                     x if x == VK_UP => move_selection(app, -1),
                     x if x == VK_DOWN => move_selection(app, 1),
                     x if x == VK_HOME => {
@@ -947,7 +951,7 @@ unsafe extern "system" fn cmd_filter_proc(
     match msg {
         WM_KEYDOWN => {
             let vk = wparam as u16;
-            let owner = GetParent(hwnd);
+            let owner = GetAncestor(hwnd, GA_ROOT);
             if vk == VK_RETURN {
                 if let Some(app) = with_app(owner) {
                     let target = app
@@ -972,6 +976,7 @@ unsafe extern "system" fn cmd_filter_proc(
                     if !app.cmd_filter_text.is_empty() {
                         set_text(hwnd, "");
                     } else {
+                        app.hide_flyout();
                         app.focus_terminal_now();
                     }
                 }
