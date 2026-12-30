@@ -1050,3 +1050,349 @@ fn port_26_linux_login_and_dollar_or_hash_prompts() {
     let a3 = s3.feed_output("\r\n/ # ");
     assert!(matches!(a3.as_slice(), [Action::Save(r)] if r.password == Secret::new("pw3")));
 }
+
+// ---- Real ONU flow reported on 2026-12-30 (banner, '*' password echo, pasted login) ----
+
+const ONU_MAC: &str = "A2:00:00:00:00:01";
+const ONU_BANNER: &str = "\r\n------acl IP:192.168.1.2 --------\r\n\r\nLogin: ";
+const ONU_RESP: &str = "gpon\r\nPassword: ********\r\n\r\nUser> enable\r\nPassword: ";
+const ONU_TAIL: &str = "********\r\n\r\nConfig# \r\nConfig# \r\nConfig# ";
+
+fn onu() -> LoginSession {
+    LoginSession::new(Some(ONU_MAC), 23, None)
+}
+
+fn saves(actions: &[Action]) -> Vec<&Record> {
+    actions.iter().filter_map(|a| if let Action::Save(r) = a { Some(r) } else { None }).collect()
+}
+
+fn assert_both_levels(actions: &[Action], s: &LoginSession) {
+    let w = saves(actions);
+    assert_eq!(w.len(), 2, "{actions:?} / {}", s.status_text());
+    assert_eq!(w[0].mac, ONU_MAC);
+    assert_eq!(w[0].username, "gpon");
+    assert_eq!(w[0].password.expose(), "pw1");
+    assert_eq!(w[1].enable_password.as_ref().unwrap().expose(), "pw2");
+    assert!(s.is_active(), "{}", s.status_text());
+}
+
+#[test]
+fn onu_real_log_typed_saves_both_passwords() {
+    let mut s = onu();
+    let mut a = s.feed_output(ONU_BANNER);
+    a.extend(s.feed_input("gpon\r"));
+    a.extend(s.feed_output("gpon\r\nPassword: "));
+    a.extend(s.feed_input("pw1\r"));
+    a.extend(s.feed_output("********\r\n\r\nUser> "));
+    a.extend(s.feed_input("enable\r"));
+    a.extend(s.feed_output("enable\r\nPassword: "));
+    a.extend(s.feed_input("pw2\r"));
+    a.extend(s.feed_output(ONU_TAIL));
+    assert_both_levels(&a, &s);
+}
+
+#[test]
+fn onu_real_log_pasted_three_lines_then_enable_password() {
+    let mut s = onu();
+    let mut a = s.feed_output(ONU_BANNER);
+    a.extend(s.feed_input("gpon\rpw1\renable\r"));
+    a.extend(s.feed_output(ONU_RESP));
+    a.extend(s.feed_input("pw2\r"));
+    a.extend(s.feed_output(ONU_TAIL));
+    assert_both_levels(&a, &s);
+}
+
+#[test]
+fn onu_real_log_all_four_lines_pasted_at_once() {
+    for paste in ["gpon\rpw1\renable\rpw2\r", "gpon\r\npw1\r\nenable\r\npw2\r\n", "gpon\npw1\nenable\npw2\n"] {
+        let mut s = onu();
+        let mut a = s.feed_output(ONU_BANNER);
+        a.extend(s.feed_input(paste));
+        a.extend(s.feed_output(&format!("{ONU_RESP}{ONU_TAIL}")));
+        assert_both_levels(&a, &s);
+    }
+}
+
+#[test]
+fn onu_real_log_whole_output_in_one_chunk_after_paste() {
+    let mut s = onu();
+    let mut a = s.feed_input("gpon\rpw1\renable\rpw2\r");
+    a.extend(s.feed_output(&format!("{ONU_BANNER}{ONU_RESP}{ONU_TAIL}")));
+    assert_both_levels(&a, &s);
+}
+
+#[test]
+fn onu_real_log_every_output_split_with_paste_before_prompts() {
+    // Input pasted right after the banner: every split of the remaining output must save.
+    let rest = format!("{ONU_RESP}{ONU_TAIL}");
+    for split in 0..=rest.len() {
+        if !rest.is_char_boundary(split) {
+            continue;
+        }
+        let mut s = onu();
+        let mut a = s.feed_output(ONU_BANNER);
+        a.extend(s.feed_input("gpon\rpw1\renable\rpw2\r"));
+        a.extend(s.feed_output(&rest[..split]));
+        a.extend(s.feed_output(&rest[split..]));
+        assert_eq!(saves(&a).len(), 2, "split {split}: {a:?} / {}", s.status_text());
+    }
+}
+
+#[test]
+fn onu_real_log_character_by_character_output() {
+    let mut s = onu();
+    let mut a = Vec::new();
+    for c in ONU_BANNER.chars() {
+        a.extend(s.feed_output(&c.to_string()));
+    }
+    for c in "gpon\rpw1\renable\r".chars() {
+        a.extend(s.feed_input(&c.to_string()));
+    }
+    for c in ONU_RESP.chars() {
+        a.extend(s.feed_output(&c.to_string()));
+    }
+    a.extend(s.feed_input("pw2\r"));
+    for c in ONU_TAIL.chars() {
+        a.extend(s.feed_output(&c.to_string()));
+    }
+    assert_both_levels(&a, &s);
+}
+
+#[test]
+fn onu_real_log_line_endings_nul_ansi_and_spaces() {
+    let variants = [
+        ("crlf", ONU_BANNER.to_string(), ONU_RESP.to_string(), ONU_TAIL.to_string()),
+        ("crnul", ONU_BANNER.replace("\r\n", "\r\0"), ONU_RESP.replace("\r\n", "\r\0"), ONU_TAIL.replace("\r\n", "\r\0")),
+        ("lf", ONU_BANNER.replace("\r\n", "\n"), ONU_RESP.replace("\r\n", "\n"), ONU_TAIL.replace("\r\n", "\n")),
+        ("cr", ONU_BANNER.replace("\r\n", "\r"), ONU_RESP.replace("\r\n", "\r"), ONU_TAIL.replace("\r\n", "\r")),
+        (
+            "ansi",
+            format!("\x1b[2J\x1b[H\x1b[1;32m{ONU_BANNER}\x1b[0m"),
+            format!("\x1b[0m{ONU_RESP}"),
+            ONU_TAIL.to_string(),
+        ),
+        (
+            "trailing spaces",
+            ONU_BANNER.to_string(),
+            "gpon   \r\nPassword: ********   \r\n\r\nUser> enable  \r\nPassword: ".to_string(),
+            ONU_TAIL.to_string(),
+        ),
+        (
+            "no echo of enable",
+            ONU_BANNER.to_string(),
+            "gpon\r\nPassword: ********\r\n\r\nUser> \r\nPassword: ".to_string(),
+            ONU_TAIL.to_string(),
+        ),
+    ];
+    for (name, banner, resp, tail) in variants {
+        let mut s = onu();
+        let mut a = s.feed_output(&banner);
+        a.extend(s.feed_input("gpon\rpw1\renable\r"));
+        a.extend(s.feed_output(&resp));
+        a.extend(s.feed_input("pw2\r"));
+        a.extend(s.feed_output(&tail));
+        assert_eq!(saves(&a).len(), 2, "{name}: {a:?} / {}", s.status_text());
+        assert_both_levels(&a, &s);
+    }
+}
+
+#[test]
+fn onu_real_log_late_arp_replay_through_startup_buffer() {
+    // ARP result arrives after the banner, before the user pastes.
+    let mut buf = StartupBuffer::new();
+    buf.feed_output(ONU_BANNER);
+    let mut s = onu();
+    let mut a = buf.finish(&mut s);
+    a.extend(s.feed_input("gpon\rpw1\renable\r"));
+    a.extend(s.feed_output(ONU_RESP));
+    a.extend(s.feed_input("pw2\r"));
+    a.extend(s.feed_output(ONU_TAIL));
+    assert_both_levels(&a, &s);
+
+    // ARP result arrives after the whole login finished.
+    let mut buf = StartupBuffer::new();
+    buf.feed_output(ONU_BANNER);
+    buf.feed_input("gpon\rpw1\renable\r");
+    buf.feed_output(ONU_RESP);
+    buf.feed_input("pw2\r");
+    buf.feed_output(ONU_TAIL);
+    let mut s = onu();
+    let a = buf.finish(&mut s);
+    assert_both_levels(&a, &s);
+}
+
+#[test]
+fn onu_status_text_explains_why_nothing_was_captured() {
+    let s = LoginSession::new(None, 23, None);
+    assert!(s.status_text().contains("MAC"), "{}", s.status_text());
+
+    let mut s = onu();
+    s.feed_output(ONU_BANNER);
+    s.feed_input("gpon\r");
+    s.feed_output("gpon\r\nPassword: ");
+    assert!(s.status_text().starts_with("记录中"), "{}", s.status_text());
+    s.feed_input("\x03");
+    assert!(!s.is_active());
+    assert!(s.status_text().contains("Ctrl+C"), "{}", s.status_text());
+
+    let mut s = onu();
+    s.feed_output("\r\nWelcome\r\nUser> ");
+    assert!(!s.is_active());
+    assert!(s.status_text().contains("命令行"), "{}", s.status_text());
+
+    let mut s = onu();
+    let mut a = s.feed_output(ONU_BANNER);
+    a.extend(s.feed_input("gpon\rpw1\r"));
+    a.extend(s.feed_output("gpon\r\nPassword: ********\r\n\r\nUser> "));
+    assert_eq!(saves(&a).len(), 1);
+    assert!(s.status_text().contains("已保存登录密码"), "{}", s.status_text());
+}
+
+#[test]
+fn on_link_interface_uses_the_adapter_of_the_local_address() {
+    // WLAN 2 = 192.168.1.124 (index 12), Ethernet = 192.168.1.2 (index 7), same /24.
+    let addrs = [
+        LocalAddress { addr: "192.168.1.124".parse().unwrap(), prefix_len: 24, if_index: 12 },
+        LocalAddress { addr: "192.168.1.2".parse().unwrap(), prefix_len: 24, if_index: 7 },
+    ];
+    let onu: Ipv4Addr = "192.168.1.1".parse().unwrap();
+    assert_eq!(on_link_interface("192.168.1.2".parse().unwrap(), onu, &addrs), Ok(7));
+    assert_eq!(on_link_interface("192.168.1.124".parse().unwrap(), onu, &addrs), Ok(12));
+    // Peer 192.168.1.2 as seen from local 192.168.1.124 is still on WLAN's subnet.
+    assert_eq!(
+        on_link_interface("192.168.1.124".parse().unwrap(), "192.168.1.2".parse().unwrap(), &addrs),
+        Ok(12)
+    );
+    assert_eq!(
+        on_link_interface("192.168.1.2".parse().unwrap(), "10.0.0.1".parse().unwrap(), &addrs),
+        Err(MacLookupFailure::NotOnLink)
+    );
+    assert_eq!(
+        on_link_interface("192.168.1.3".parse().unwrap(), onu, &addrs),
+        Err(MacLookupFailure::LocalAddressNotFound)
+    );
+}
+
+// ---- Import / export ----
+
+fn vault_with(records: &[(&str, u16, &str, &str, Option<&str>, Option<&str>)]) -> Vault {
+    let mut v = Vault::new();
+    for (mac, port, user, pw, en, note) in records {
+        let mut r = Record::new(mac, *port, *user, *pw).unwrap();
+        r.enable_password = en.map(Secret::new);
+        r.note = note.map(str::to_string);
+        v.upsert(r).unwrap();
+    }
+    v
+}
+
+#[test]
+fn csv_export_has_bom_crlf_and_quotes_special_fields() {
+    let v = vault_with(&[
+        (ONU_MAC, 23, "gpon", "p,w\"1", Some("en2"), Some("站点, 示例")),
+        (MAC2, 26, "root", " lead", None, None),
+    ]);
+    let csv = v.export_csv();
+    assert!(csv.starts_with("\u{feff}mac,port,username,password,enablePassword,note\r\n"));
+    assert!(csv.contains("A2:00:00:00:00:01,23,gpon,\"p,w\"\"1\",en2,\"站点, 示例\"\r\n"), "{csv}");
+    assert!(csv.contains("\" lead\""), "{csv}");
+    let mut back = Vault::new();
+    let rep = back.import_csv(&csv).unwrap();
+    assert_eq!((rep.added, rep.updated, rep.skipped), (2, 0, 0), "{rep:?}");
+    let r = back.get(ONU_MAC, 23).unwrap();
+    assert_eq!(r.password.expose(), "p,w\"1");
+    assert_eq!(r.note.as_deref(), Some("站点, 示例"));
+    assert_eq!(back.get(MAC2, 26).unwrap().password.expose(), " lead");
+}
+
+#[test]
+fn csv_import_tolerates_lf_missing_bom_aliases_and_reports_rows() {
+    let mut v = vault_with(&[(ONU_MAC, 23, "gpon", "old", None, None)]);
+    let csv = "MAC Address,端口,用户名,Password,二级密码,备注\n\
+               a2-00-00-00-00-01,23,gpon,new,,ONU-1\n\
+               00:11:22:AA:BB:DD,26,root,r1,r2,\n\
+               bad-mac,23,x,y,,\n\
+               00:11:22:AA:BB:EE,23,,y,,\n\
+               00:11:22:AA:BB:EF,abc,x,y,,\n\
+               00:11:22:AA:BB:CC,23,gpon,\"multi\nline\",,\n";
+    let rep = v.import_auto(csv).unwrap();
+    assert_eq!((rep.added, rep.updated, rep.unchanged, rep.skipped), (1, 1, 0, 4), "{rep:?}");
+    assert_eq!(rep.issues.len(), 4);
+    assert!(rep.issues[0].reason.contains("MAC"), "{rep:?}");
+    let r = v.get(ONU_MAC, 23).unwrap();
+    assert_eq!(r.password.expose(), "new");
+    assert_eq!(r.note.as_deref(), Some("ONU-1"));
+    let r = v.get(MAC2, 26).unwrap();
+    assert_eq!(r.enable_password.as_ref().unwrap().expose(), "r2");
+
+    // Importing the same file again changes nothing.
+    let rep = v.import_csv(csv).unwrap();
+    assert_eq!((rep.added, rep.updated, rep.unchanged), (0, 0, 2), "{rep:?}");
+}
+
+#[test]
+fn csv_import_rejects_missing_columns_and_unclosed_quotes() {
+    let mut v = Vault::new();
+    assert!(v.import_csv("mac,port,username\n").unwrap_err().contains("password"));
+    assert!(v.import_csv("mac,port,username,password\nAA,23,a,\"b\n").is_err());
+    assert!(v.is_empty());
+}
+
+#[test]
+fn json_export_round_trip_and_merge() {
+    let v = vault_with(&[
+        (ONU_MAC, 23, "gpon", "pw1", Some("pw2"), Some("note")),
+        (MAC2, 26, "root", "r", None, None),
+    ]);
+    let json = v.export_json();
+    assert!(json.contains("\"format\": \"omnicrt-onu-passwords\""));
+    assert!(json.contains("\"password\": \"pw1\""));
+    let mut back = vault_with(&[(ONU_MAC, 23, "gpon", "different", None, None)]);
+    let rep = back.import_auto(&format!("\u{feff}{json}")).unwrap();
+    assert_eq!((rep.added, rep.updated), (1, 1), "{rep:?}");
+    let r = back.get(ONU_MAC, 23).unwrap();
+    assert_eq!(r.password.expose(), "pw1");
+    assert_eq!(r.enable_password.as_ref().unwrap().expose(), "pw2");
+
+    // Bare array with aliases.
+    let mut bare = Vault::new();
+    let rep = bare
+        .import_json(&format!("[{{\"mac\":\"{MAC2}\",\"username\":\"root\",\"password\":\"x\",\"enable_password\":\"y\"}}]"))
+        .unwrap();
+    assert_eq!(rep.added, 1, "{rep:?}");
+    assert_eq!(bare.get(MAC2, 23).unwrap().enable_password.as_ref().unwrap().expose(), "y");
+}
+
+#[test]
+fn json_import_refuses_the_encrypted_store_and_skips_bad_records() {
+    let v = vault_with(&[(ONU_MAC, 23, "gpon", "pw1", None, None)]);
+    let encrypted = v.to_json(&cipher()).unwrap();
+    let mut target = Vault::new();
+    assert!(target.import_json(&encrypted).unwrap_err().contains("加密"));
+    let rep = target
+        .import_json(&format!(
+            "{{\"format\":\"omnicrt-onu-passwords\",\"version\":1,\"records\":[{{\"mac\":\"{MAC}\",\"port\":23,\"username\":\"a\",\"password\":\"b\"}},{{\"mac\":\"zz\",\"port\":23,\"username\":\"a\",\"password\":\"b\"}},42]}}"
+        ))
+        .unwrap();
+    assert_eq!((rep.added, rep.skipped), (1, 2), "{rep:?}");
+}
+
+#[test]
+fn import_bytes_utf8_gbk_and_utf16()
+{
+    use crate::macvault::decode_import_bytes;
+    let csv = "mac,port,username,password,note\r\n00:11:22:33:44:55,23,admin,pw,示例站点\r\n";
+    assert_eq!(decode_import_bytes(csv.as_bytes()).unwrap(), csv);
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend(csv.as_bytes());
+    assert_eq!(decode_import_bytes(&bom).unwrap(), csv);
+    let (gbk, _, err) = encoding_rs::GBK.encode(csv);
+    assert!(!err);
+    assert_eq!(decode_import_bytes(&gbk).unwrap(), csv);
+    let mut u16le = vec![0xFF, 0xFE];
+    for u in csv.encode_utf16() {
+        u16le.extend(u.to_le_bytes());
+    }
+    assert_eq!(decode_import_bytes(&u16le).unwrap(), csv);
+    assert!(decode_import_bytes(&[0x81]).is_err());
+}

@@ -1,0 +1,365 @@
+//! Plain-text import/export of the ONU password vault (CSV and JSON).
+//! Exported files contain plaintext passwords; the UI must warn before writing one.
+
+use super::*;
+
+const CSV_HEADER: [&str; 6] = ["mac", "port", "username", "password", "enablePassword", "note"];
+const BOM: &str = "\u{feff}";
+pub const JSON_FORMAT: &str = "omnicrt-onu-passwords";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportIssue {
+    /// 1-based line (CSV) or record index (JSON). 0 means the whole file.
+    pub line: usize,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ImportReport {
+    pub added: usize,
+    pub updated: usize,
+    /// Rows identical to the stored record.
+    pub unchanged: usize,
+    pub skipped: usize,
+    pub issues: Vec<ImportIssue>,
+}
+
+impl ImportReport {
+    pub fn summary(&self) -> String {
+        format!(
+            "新增 {} 条，更新 {} 条，无变化 {} 条，跳过 {} 条",
+            self.added, self.updated, self.unchanged, self.skipped
+        )
+    }
+    fn skip(&mut self, line: usize, reason: impl Into<String>) {
+        self.skipped += 1;
+        self.issues.push(ImportIssue { line, reason: reason.into() });
+    }
+}
+
+#[derive(Default)]
+struct Row {
+    mac: String,
+    port: String,
+    username: String,
+    password: Secret,
+    enable: Secret,
+    note: String,
+}
+
+fn csv_field(s: &str) -> String {
+    if s.contains([',', '"', '\r', '\n']) || s.starts_with(char::is_whitespace) || s.ends_with(char::is_whitespace) {
+        format!("\"{}\"", s.replace('"', "\"\""))
+    } else {
+        s.to_string()
+    }
+}
+
+impl Vault {
+    /// CSV, UTF-8 with BOM, CRLF line ends, so Excel opens it correctly.
+    pub fn export_csv(&self) -> String {
+        let mut out = String::from(BOM);
+        out.push_str(&CSV_HEADER.join(","));
+        out.push_str("\r\n");
+        for r in self.records.values() {
+            let fields = [
+                r.mac.clone(),
+                r.port.to_string(),
+                r.username.clone(),
+                r.password.expose().to_string(),
+                r.enable_password.as_ref().map(|p| p.expose().to_string()).unwrap_or_default(),
+                r.note.clone().unwrap_or_default(),
+            ];
+            out.push_str(&fields.iter().map(|f| csv_field(f)).collect::<Vec<_>>().join(","));
+            out.push_str("\r\n");
+        }
+        out
+    }
+
+    /// Plain-text JSON export (not the encrypted on-disk format).
+    pub fn export_json(&self) -> String {
+        let records: Vec<serde_json::Value> = self
+            .records
+            .values()
+            .map(|r| {
+                serde_json::json!({
+                    "mac": r.mac,
+                    "port": r.port,
+                    "username": r.username,
+                    "password": r.password.expose(),
+                    "enablePassword": r.enable_password.as_ref().map(|p| p.expose()),
+                    "note": r.note,
+                })
+            })
+            .collect();
+        let doc = serde_json::json!({ "format": JSON_FORMAT, "version": 1, "records": records });
+        serde_json::to_string_pretty(&doc).unwrap_or_default()
+    }
+
+    /// Detects CSV or JSON from the content and merges it. Never removes records.
+    pub fn import_auto(&mut self, text: &str) -> std::result::Result<ImportReport, String> {
+        let body = text.strip_prefix(BOM).unwrap_or(text);
+        if body.trim_start().starts_with(['{', '[']) {
+            self.import_json(text)
+        } else {
+            self.import_csv(text)
+        }
+    }
+
+    pub fn import_csv(&mut self, text: &str) -> std::result::Result<ImportReport, String> {
+        let body = text.strip_prefix(BOM).unwrap_or(text);
+        let rows = parse_csv(body)?;
+        let mut rows = rows.into_iter().filter(|(_, f)| !(f.len() == 1 && f[0].trim().is_empty()));
+        let Some((_, header)) = rows.next() else {
+            return Err("文件为空".into());
+        };
+        let mut cols: [Option<usize>; 6] = [None; 6];
+        for (i, h) in header.iter().enumerate() {
+            if let Some(k) = header_kind(h) {
+                if cols[k].is_none() {
+                    cols[k] = Some(i);
+                }
+            }
+        }
+        let missing: Vec<&str> = (0..4).filter(|&k| cols[k].is_none()).map(|k| CSV_HEADER[k]).collect();
+        if !missing.is_empty() {
+            return Err(format!("缺少表头列：{}", missing.join(", ")));
+        }
+        let mut report = ImportReport::default();
+        for (line, fields) in rows {
+            let get = |k: usize| cols[k].and_then(|i| fields.get(i)).map(String::as_str).unwrap_or("");
+            let row = Row {
+                mac: get(0).to_string(),
+                port: get(1).to_string(),
+                username: get(2).to_string(),
+                password: Secret::new(get(3)),
+                enable: Secret::new(get(4)),
+                note: get(5).to_string(),
+            };
+            self.merge_row(line, row, &mut report);
+        }
+        Ok(report)
+    }
+
+    pub fn import_json(&mut self, text: &str) -> std::result::Result<ImportReport, String> {
+        let body = text.strip_prefix(BOM).unwrap_or(text);
+        let doc: serde_json::Value = serde_json::from_str(body).map_err(|e| format!("JSON 格式错误：{e}"))?;
+        let records = match &doc {
+            serde_json::Value::Array(a) => a,
+            serde_json::Value::Object(o) => {
+                if o.get("format").and_then(|f| f.as_str()) != Some(JSON_FORMAT) {
+                    if o.contains_key("version") {
+                        return Err("这是加密的密码库文件，不是导出文件；请选择用「导出」生成的文件".into());
+                    }
+                    return Err("不是 ONU 密码导出文件".into());
+                }
+                match o.get("records") {
+                    Some(serde_json::Value::Array(a)) => a,
+                    _ => return Err("JSON 缺少 records 数组".into()),
+                }
+            }
+            _ => return Err("JSON 格式错误".into()),
+        };
+        let mut report = ImportReport::default();
+        for (i, v) in records.iter().enumerate() {
+            let line = i + 1;
+            let Some(o) = v.as_object() else {
+                report.skip(line, "记录不是对象");
+                continue;
+            };
+            let s = |keys: &[&str]| -> Option<String> {
+                for (k, val) in o {
+                    if keys.iter().any(|want| header_eq(k, want)) {
+                        return match val {
+                            serde_json::Value::String(s) => Some(s.clone()),
+                            serde_json::Value::Number(n) => Some(n.to_string()),
+                            serde_json::Value::Null => Some(String::new()),
+                            _ => None,
+                        };
+                    }
+                }
+                Some(String::new())
+            };
+            let (Some(mac), Some(port), Some(username), Some(password), Some(enable), Some(note)) = (
+                s(&["mac"]),
+                s(&["port"]),
+                s(&["username"]),
+                s(&["password"]),
+                s(&["enablePassword", "enable_password"]),
+                s(&["note"]),
+            ) else {
+                report.skip(line, "字段类型错误");
+                continue;
+            };
+            let row = Row { mac, port, username, password: Secret::new(password), enable: Secret::new(enable), note };
+            self.merge_row(line, row, &mut report);
+        }
+        Ok(report)
+    }
+
+    fn merge_row(&mut self, line: usize, row: Row, report: &mut ImportReport) {
+        let mac = match normalize_mac(&row.mac) {
+            Ok(m) => m,
+            Err(_) => return report.skip(line, format!("MAC 地址无效：{}", row.mac.trim())),
+        };
+        let port_text = row.port.trim();
+        let port: u16 = if port_text.is_empty() {
+            23
+        } else {
+            match port_text.parse::<u16>() {
+                Ok(p) if p != 0 => p,
+                _ => return report.skip(line, format!("端口无效：{port_text}")),
+            }
+        };
+        let username = row.username.trim().to_string();
+        let enable = row.enable.expose();
+        let note = row.note.trim();
+        let mut rec = Record {
+            mac: mac.clone(),
+            port,
+            username,
+            password: row.password.clone(),
+            enable_password: if enable.is_empty() { None } else { Some(Secret::new(enable)) },
+            note: if note.is_empty() { None } else { Some(note.to_string()) },
+            updated: now(),
+        };
+        if rec.validate().is_err() {
+            let why = if rec.username.is_empty() {
+                "用户名为空"
+            } else if rec.password.is_empty() {
+                "密码为空"
+            } else {
+                "用户名、密码或二级密码含控制字符或过长"
+            };
+            return report.skip(line, why);
+        }
+        match self.records.get(&(mac.clone(), port)) {
+            None => {
+                self.records.insert((mac, port), rec);
+                report.added += 1;
+            }
+            Some(old) => {
+                let same = old.username == rec.username
+                    && old.password == rec.password
+                    && old.enable_password == rec.enable_password
+                    && old.note.as_deref().unwrap_or("") == rec.note.as_deref().unwrap_or("");
+                if same {
+                    report.unchanged += 1;
+                } else {
+                    rec.updated = now().max(old.updated);
+                    self.records.insert((mac, port), rec);
+                    report.updated += 1;
+                }
+            }
+        }
+    }
+}
+
+fn header_eq(a: &str, b: &str) -> bool {
+    let norm = |s: &str| -> String {
+        s.trim().trim_start_matches(BOM).chars().filter(|c| !matches!(c, ' ' | '_' | '-')).flat_map(char::to_lowercase).collect()
+    };
+    norm(a) == norm(b)
+}
+
+fn header_kind(h: &str) -> Option<usize> {
+    const ALIASES: [&[&str]; 6] = [
+        &["mac", "macaddress", "macaddr", "设备mac", "mac地址"],
+        &["port", "端口"],
+        &["username", "user", "login", "用户名", "账号", "帐号"],
+        &["password", "pass", "pwd", "密码", "一级密码", "登录密码"],
+        &["enablepassword", "enable", "enablepwd", "二级密码", "enable密码"],
+        &["note", "notes", "comment", "备注", "说明"],
+    ];
+    (0..6).find(|&k| ALIASES[k].iter().any(|a| header_eq(h, a)))
+}
+
+/// RFC 4180-style parser. Returns (starting line, fields) per record.
+fn parse_csv(s: &str) -> std::result::Result<Vec<(usize, Vec<String>)>, String> {
+    let mut rows = Vec::new();
+    let mut fields = Vec::new();
+    let mut field = String::new();
+    let mut in_quotes = false;
+    let mut line = 1usize;
+    let mut start_line = 1usize;
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if in_quotes {
+            match c {
+                '"' => {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        field.push('"');
+                    } else {
+                        in_quotes = false;
+                    }
+                }
+                '\n' => {
+                    line += 1;
+                    field.push('\n');
+                }
+                _ => field.push(c),
+            }
+            continue;
+        }
+        match c {
+            '"' if field.is_empty() => in_quotes = true,
+            ',' => {
+                fields.push(std::mem::take(&mut field));
+            }
+            '\r' | '\n' => {
+                if c == '\r' && chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                line += 1;
+                fields.push(std::mem::take(&mut field));
+                rows.push((start_line, std::mem::take(&mut fields)));
+                start_line = line;
+            }
+            _ => field.push(c),
+        }
+    }
+    if in_quotes {
+        return Err(format!("第 {start_line} 行起有未闭合的引号"));
+    }
+    if !field.is_empty() || !fields.is_empty() {
+        fields.push(field);
+        rows.push((start_line, fields));
+    }
+    Ok(rows)
+}
+
+/// Decode an import file: UTF-8 (with or without BOM) first, then UTF-16 when
+/// it carries a BOM, then GBK, which is what Excel on Chinese Windows writes
+/// for "CSV (Comma delimited)".
+pub fn decode_import_bytes(bytes: &[u8]) -> std::result::Result<String, String> {
+    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
+        return std::str::from_utf8(rest)
+            .map(str::to_string)
+            .map_err(|_| "文件带 UTF-8 BOM，但内容不是有效的 UTF-8".to_string());
+    }
+    let utf16 = |b: &[u8], le: bool| -> Option<String> {
+        if b.len() % 2 != 0 {
+            return None;
+        }
+        let units: Vec<u16> = b
+            .chunks(2)
+            .map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) })
+            .collect();
+        String::from_utf16(&units).ok()
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, true).ok_or_else(|| "UTF-16 文件内容损坏".to_string());
+    }
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, false).ok_or_else(|| "UTF-16 文件内容损坏".to_string());
+    }
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        return Ok(s.to_string());
+    }
+    let (text, had_errors) = encoding_rs::GBK.decode_without_bom_handling(bytes);
+    if had_errors {
+        return Err("文件既不是 UTF-8，也不是 GBK 编码，无法读取".to_string());
+    }
+    Ok(text.into_owned())
+}

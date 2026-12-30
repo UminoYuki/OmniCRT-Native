@@ -823,6 +823,10 @@ pub struct LoginSession {
     proposed_login: Option<(String, Secret)>,
     proposed_enable: Option<Secret>,
     verified_login: Option<(String, Secret)>,
+    /// Why capture stopped, kept across `disable` so the UI can explain it.
+    stop_reason: Option<&'static str>,
+    saved_login: bool,
+    saved_enable: bool,
 }
 
 impl fmt::Debug for LoginSession {
@@ -874,6 +878,9 @@ impl LoginSession {
             proposed_login: None,
             proposed_enable: None,
             verified_login: None,
+            stop_reason: None,
+            saved_login: false,
+            saved_enable: false,
         }
     }
 
@@ -890,22 +897,74 @@ impl LoginSession {
 
     /// Stop capturing and discard all transient and stored credentials in this session.
     pub fn disable(&mut self) {
+        self.stop("本次连接已停止自动保存和填充密码");
+    }
+
+    fn stop(&mut self, reason: &'static str) {
+        let (saved_login, saved_enable) = (self.saved_login, self.saved_enable);
         wipe(&mut self.out_line);
         *self = Self::inactive();
+        self.stop_reason = Some(reason);
+        self.saved_login = saved_login;
+        self.saved_enable = saved_enable;
+    }
+
+    pub fn mac(&self) -> Option<&str> {
+        self.mac.as_deref()
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    /// Human-readable capture status for the password manager (never includes secrets).
+    pub fn status_text(&self) -> String {
+        if !self.is_active() {
+            return self
+                .stop_reason
+                .unwrap_or("未开始记录（没有识别到设备 MAC，或本次连接不适用）")
+                .to_string();
+        }
+        let stage = match self.state {
+            State::Initial => "等待登录提示",
+            State::Username => "等待输入用户名",
+            State::AwaitPassword | State::Password => "等待输入登录密码",
+            State::VerifyLogin => "等待登录结果",
+            State::LoginFailed => "登录失败，等待重新登录",
+            State::Shell | State::CommandResult => "已登录",
+            State::EnableWait | State::EnablePassword => "等待输入二级密码",
+            State::VerifyEnable => "等待二级密码结果",
+            State::EnableFailed => "二级密码错误",
+            State::IgnoredInput => "已登录（忽略当前密码提示）",
+            State::Inactive => "未开始记录",
+        };
+        let saved = match (self.saved_login, self.saved_enable) {
+            (true, true) => "，本次已保存登录密码和二级密码",
+            (true, false) => "，本次已保存登录密码",
+            (false, true) => "，本次已保存二级密码",
+            (false, false) => "",
+        };
+        format!("记录中：{stage}{saved}")
     }
 
     /// Start a new connection. Resolve the MAC again; the same IP may be another ONU.
     pub fn reconnect(&mut self, mac: Option<&str>, port: u16, stored: Option<Record>) {
         self.disable();
+        self.stop_reason = None;
+        self.saved_login = false;
+        self.saved_enable = false;
         let Some(mac) = mac.and_then(|m| normalize_mac(m).ok()) else {
+            self.stop_reason = Some("没有识别到设备 MAC，本次连接不记录密码");
             return;
         };
         if port == 0 {
+            self.stop_reason = Some("端口无效，本次连接不记录密码");
             return;
         }
         if let Some(mut r) = stored {
             if r.validate().is_err() || r.mac != mac || r.port != port {
                 // A mismatched record must never be sent to this device.
+                self.stop_reason = Some("已保存记录与当前设备不匹配，本次连接不记录密码");
                 return;
             }
             self.base = Some(r);
@@ -937,11 +996,13 @@ impl LoginSession {
                     self.base = Some(r);
                 } else {
                     self.disable();
+                    self.stop_reason = Some("已保存记录与当前设备不匹配，本次连接停止记录");
                 }
             }
             None => {
                 // The user deleted the record: don't recreate it automatically.
                 self.disable();
+                self.stop_reason = Some("记录已在密码管理中删除，本次连接不再自动保存");
             }
         }
     }
@@ -1002,6 +1063,13 @@ impl LoginSession {
 
     fn abort(&mut self, out: &mut Vec<Action>, message: &str) {
         self.disable();
+        self.stop_reason = Some(match message {
+            "输入过多，本次连接已停止自动保存和填充密码" => "输入过多，本次连接已停止自动保存和填充密码",
+            "输入已中断，本次连接已停止自动保存和填充密码" => "输入已中断（Ctrl+C），本次连接已停止自动保存和填充密码",
+            "输入过长，本次连接已停止自动保存和填充密码" => "输入过长，本次连接已停止自动保存和填充密码",
+            "设备要求修改密码或出现未知密码提示，本次连接不保存密码" => "设备要求修改密码或出现未知密码提示，本次连接不保存密码",
+            _ => "无法准确记录本次登录输入，本次连接不保存密码",
+        });
         out.push(Action::Notify(message.to_string()));
     }
 
@@ -1309,7 +1377,7 @@ impl LoginSession {
             Prompt::Username => {
                 if logged_in {
                     // Logged out or switched context. A new connection is required.
-                    self.disable();
+                    self.stop("登录后再次出现登录提示（已退出登录），本次连接停止记录");
                     return;
                 }
                 if self.state == State::VerifyLogin {
@@ -1361,10 +1429,10 @@ impl LoginSession {
                 }
                 State::Initial => {
                     // Password-only authentication is not the supported login flow.
-                    self.disable();
+                    self.stop("设备只要求密码、没有用户名提示，不支持记录");
                 }
                 State::Username => {
-                    self.disable();
+                    self.stop("用户名尚未输入就出现密码提示，无法对应输入，本次连接不保存密码");
                 }
                 State::Password => {}
                 State::VerifyLogin => {
@@ -1453,7 +1521,7 @@ impl LoginSession {
                 | State::Password
                 | State::LoginFailed => {
                     // No verified password exchange; don't infer success.
-                    self.disable();
+                    self.stop("没有看到完整的用户名和密码登录过程就进入了命令行，本次连接不保存密码");
                 }
                 State::Shell => {
                     // Duplicate prompt redraw.
@@ -1554,7 +1622,7 @@ impl LoginSession {
         let attempt = self.attempt.take();
         let username = self.username.take();
         let (Some(a), Some(u)) = (attempt, username) else {
-            self.disable();
+            self.stop("没有记录到本次登录的用户名或密码，本次连接不保存密码");
             return;
         };
         let candidate = if a.valid && u.valid {
@@ -1576,6 +1644,7 @@ impl LoginSession {
         match &self.base {
             None => {
                 self.base = Some(candidate.clone());
+                self.saved_login = true;
                 out.push(Action::Save(candidate));
             }
             Some(old) => {
@@ -1622,6 +1691,7 @@ impl LoginSession {
             }
             None => {
                 self.base = Some(new.clone());
+                self.saved_enable = true;
                 out.push(Action::Save(new));
             }
         }
@@ -1699,6 +1769,7 @@ impl StartupBuffer {
         let mut out = Vec::new();
         if self.overflow {
             session.disable();
+            session.stop_reason = Some("识别设备 MAC 期间数据过多，本次连接不记录密码");
             return out;
         }
         session.suppress_auto = self.had_input;
@@ -1726,6 +1797,71 @@ impl StartupBuffer {
     }
 }
 
+/// Why the peer MAC could not be resolved, for diagnostics in the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacLookupFailure {
+    /// The local address of the TCP connection is not assigned to any adapter.
+    LocalAddressNotFound,
+    /// The peer is not on the subnet of the local address (routed connection).
+    NotOnLink,
+    /// The adapter did not answer ARP for the peer.
+    NoArpReply,
+    /// Windows returned an error while reading the address tables.
+    SystemError,
+}
+
+impl MacLookupFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            MacLookupFailure::LocalAddressNotFound => "本机连接地址不属于任何网卡，无法识别设备 MAC",
+            MacLookupFailure::NotOnLink => "设备与本机不在同一网段（经过路由），无法按 MAC 记录密码",
+            MacLookupFailure::NoArpReply => "ARP 查询没有得到设备 MAC",
+            MacLookupFailure::SystemError => "读取本机网络配置失败，无法识别设备 MAC",
+        }
+    }
+}
+
+/// One local IPv4 address: the adapter that owns it, and its on-link prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LocalAddress {
+    pub addr: Ipv4Addr,
+    pub prefix_len: u8,
+    pub if_index: u32,
+}
+
+/// Pick the adapter that owns `local` and check that `peer` is on its subnet.
+/// Only the connection's own local address decides the adapter, so two adapters
+/// on the same subnet (e.g. WLAN and Ethernet both in 192.168.1.0/24) never
+/// make the lookup depend on which route Windows considers "best".
+pub fn on_link_interface(
+    local: Ipv4Addr,
+    peer: Ipv4Addr,
+    addresses: &[LocalAddress],
+) -> std::result::Result<u32, MacLookupFailure> {
+    let mut owned = false;
+    for a in addresses.iter().filter(|a| a.addr == local) {
+        owned = true;
+        if same_subnet(local, peer, a.prefix_len) {
+            return Ok(a.if_index);
+        }
+    }
+    Err(if owned {
+        MacLookupFailure::NotOnLink
+    } else {
+        MacLookupFailure::LocalAddressNotFound
+    })
+}
+
+
+
+#[path = "macvault_io.rs"]
+mod export_io;
+pub use export_io::{decode_import_bytes, ImportIssue, ImportReport};
+
 #[cfg(test)]
 #[path = "macvault_tests.rs"]
 mod tests;
+
+
+
+

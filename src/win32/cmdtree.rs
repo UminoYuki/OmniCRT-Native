@@ -1,12 +1,12 @@
-//! Owner-drawn SecureCRT-style Command Manager tree, themed hover tooltip,
-//! and filter-box keyboard subclass.
+//! Owner-drawn unified sidebar tree (sessions on top, Command Manager below),
+//! themed hover tooltip, and shared filter-box keyboard subclass.
 
 use super::chrome::mix;
 use super::*;
 use omnicrt_native::cmdmgr::{
-    find_parent_id, first_command_id, set_folder_expanded, toggle_folder_expanded, CommandAction,
-    DropTarget, FlatRow,
+    set_folder_expanded, toggle_folder_expanded, CommandAction, DropTarget,
 };
+use omnicrt_native::sidebar::{UnifiedRow, UnifiedRowKind, CMD_ROOT_KEY};
 use omnicrt_native::theme::{theme_by_id, Rgb};
 use std::mem::zeroed;
 use std::ptr::{null, null_mut};
@@ -92,7 +92,7 @@ fn sb_width(dpi: u32) -> i32 {
 }
 
 fn max_scroll(app: &App, view_h: i32) -> i32 {
-    let total = app.cmd_rows.len() as i32 * row_height(app.dpi);
+    let total = app.sidebar_rows.len() as i32 * row_height(app.dpi);
     (total - view_h).max(0)
 }
 
@@ -110,10 +110,10 @@ pub(super) fn ensure_selected_visible(app: &mut App) {
     if app.cmd_tree.is_null() {
         return;
     }
-    let Some(sel) = app.selected_cmd.as_deref() else {
+    let Some(sel) = app.selected_row.as_deref() else {
         return;
     };
-    let Some(idx) = app.cmd_rows.iter().position(|r| r.id == sel) else {
+    let Some(idx) = app.sidebar_rows.iter().position(|r| r.key == sel) else {
         return;
     };
     let mut rc: RECT = unsafe { zeroed() };
@@ -137,14 +137,14 @@ fn hit_row(app: &App, y: i32) -> Option<usize> {
         return None;
     }
     let idx = (abs_y / rh) as usize;
-    if idx < app.cmd_rows.len() {
+    if idx < app.sidebar_rows.len() {
         Some(idx)
     } else {
         None
     }
 }
 
-fn chevron_rect(dpi: u32, row: &FlatRow, y: i32) -> RECT {
+fn chevron_rect(dpi: u32, row: &UnifiedRow, y: i32) -> RECT {
     let d = |v: i32| dp(dpi, v);
     let left = d(4) + row.depth as i32 * d(14);
     RECT {
@@ -158,33 +158,101 @@ fn chevron_rect(dpi: u32, row: &FlatRow, y: i32) -> RECT {
 fn compute_drop_target(app: &App, y: i32) -> Option<DropTarget> {
     let rh = row_height(app.dpi);
     let abs_y = y + app.cmd_tree_state.scroll_y;
-    if app.cmd_rows.is_empty() || abs_y < 0 {
-        return Some(DropTarget::IntoFolder(String::new()));
+    if abs_y < 0 {
+        return None;
     }
     let idx = (abs_y / rh) as usize;
-    if idx >= app.cmd_rows.len() {
+    if idx >= app.sidebar_rows.len() {
         return Some(DropTarget::IntoFolder(String::new()));
     }
-    let row = &app.cmd_rows[idx];
+    let row = &app.sidebar_rows[idx];
     let offset = abs_y - idx as i32 * rh;
-    if row.is_folder {
-        if offset < rh / 4 {
-            Some(DropTarget::Before(row.id.clone()))
-        } else if offset > (rh * 3) / 4 {
-            Some(DropTarget::After(row.id.clone()))
-        } else {
-            Some(DropTarget::IntoFolder(row.id.clone()))
+    match &row.kind {
+        UnifiedRowKind::SessionFolder { .. } | UnifiedRowKind::Session { .. } => None,
+        UnifiedRowKind::CmdRoot { .. } | UnifiedRowKind::CmdEmptyHint => {
+            Some(DropTarget::IntoFolder(String::new()))
         }
-    } else if offset < rh / 2 {
-        Some(DropTarget::Before(row.id.clone()))
-    } else {
-        Some(DropTarget::After(row.id.clone()))
+        UnifiedRowKind::CmdFolder { id, .. } => {
+            if offset < rh / 4 {
+                Some(DropTarget::Before(id.clone()))
+            } else if offset > (rh * 3) / 4 {
+                Some(DropTarget::After(id.clone()))
+            } else {
+                Some(DropTarget::IntoFolder(id.clone()))
+            }
+        }
+        UnifiedRowKind::CmdItem { id, .. } => {
+            if offset < rh / 2 {
+                Some(DropTarget::Before(id.clone()))
+            } else {
+                Some(DropTarget::After(id.clone()))
+            }
+        }
+    }
+}
+
+fn toggle_row_expanded(app: &mut App, row: &UnifiedRow) {
+    match &row.kind {
+        UnifiedRowKind::SessionFolder { id, .. } => {
+            if !app.collapsed_session_folders.remove(id) {
+                app.collapsed_session_folders.insert(id.clone());
+            }
+            app.rebuild_sidebar_tree();
+        }
+        UnifiedRowKind::CmdRoot { .. } => {
+            app.cmd_root_expanded = !app.cmd_root_expanded;
+            app.rebuild_sidebar_tree();
+        }
+        UnifiedRowKind::CmdFolder { id, .. } => {
+            if toggle_folder_expanded(&mut app.store.commands.items, id).is_some() {
+                let _ = app.store.save_commands();
+                app.rebuild_sidebar_tree();
+            }
+        }
+        _ => {}
+    }
+}
+
+fn set_row_expanded(app: &mut App, row: &UnifiedRow, expand: bool) -> bool {
+    match &row.kind {
+        UnifiedRowKind::SessionFolder { id, expanded } => {
+            if *expanded == expand {
+                return false;
+            }
+            if expand {
+                app.collapsed_session_folders.remove(id);
+            } else {
+                app.collapsed_session_folders.insert(id.clone());
+            }
+            app.rebuild_sidebar_tree();
+            true
+        }
+        UnifiedRowKind::CmdRoot { expanded } => {
+            if *expanded == expand {
+                return false;
+            }
+            app.cmd_root_expanded = expand;
+            app.rebuild_sidebar_tree();
+            true
+        }
+        UnifiedRowKind::CmdFolder { id, expanded } => {
+            if *expanded == expand {
+                return false;
+            }
+            if set_folder_expanded(&mut app.store.commands.items, id, expand) {
+                let _ = app.store.save_commands();
+                app.rebuild_sidebar_tree();
+                return true;
+            }
+            false
+        }
+        _ => false,
     }
 }
 
 fn scrollbar_thumb_rect(app: &App, rc: &RECT) -> Option<RECT> {
     let view_h = rc.bottom - rc.top;
-    let total_h = app.cmd_rows.len() as i32 * row_height(app.dpi);
+    let total_h = app.sidebar_rows.len() as i32 * row_height(app.dpi);
     if total_h <= view_h || view_h <= 0 {
         return None;
     }
@@ -282,24 +350,28 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                     }
                 }
                 if let Some(idx) = hit_row(app, y) {
-                    let row = app.cmd_rows[idx].clone();
-                    let row_y = idx as i32 * row_height(app.dpi) - app.cmd_tree_state.scroll_y;
-                    let chev = chevron_rect(app.dpi, &row, row_y);
-                    app.select_cmd_node(Some(row.id.clone()));
-                    if row.is_folder && x >= chev.left && x <= chev.right {
-                        if toggle_folder_expanded(&mut app.store.commands.items, &row.id).is_some() {
-                            let _ = app.store.save_commands();
-                            app.rebuild_cmd_tree();
-                        }
+                    let row = app.sidebar_rows[idx].clone();
+                    if !row.is_selectable() {
+                        app.select_sidebar_row(Some(CMD_ROOT_KEY.to_string()));
+                        InvalidateRect(hwnd, null(), 0);
                         return 0;
                     }
-                    // Allow drag-and-drop only when not filtering
-                    if app.cmd_filter_text.trim().is_empty() {
-                        app.cmd_tree_state.press_pt = Some(POINT { x, y });
-                        app.cmd_tree_state.drag_src = Some(row.id);
+                    let row_y = idx as i32 * row_height(app.dpi) - app.cmd_tree_state.scroll_y;
+                    let chev = chevron_rect(app.dpi, &row, row_y);
+                    app.select_sidebar_row(Some(row.key.clone()));
+                    if row.is_folder_like() && x >= chev.left && x <= chev.right {
+                        toggle_row_expanded(app, &row);
+                        return 0;
+                    }
+                    // Allow drag-and-drop among commands when not filtering.
+                    if app.sidebar_filter.trim().is_empty() {
+                        if let Some(cmd_id) = row.cmd_id() {
+                            app.cmd_tree_state.press_pt = Some(POINT { x, y });
+                            app.cmd_tree_state.drag_src = Some(cmd_id.to_string());
+                        }
                     }
                 } else {
-                    app.select_cmd_node(None);
+                    app.select_sidebar_row(None);
                 }
             }
             InvalidateRect(hwnd, null(), 0);
@@ -314,15 +386,24 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                 app.cmd_tree_state.dragging = false;
                 app.cmd_tree_state.drop_target = None;
                 if let Some(idx) = hit_row(app, y) {
-                    let row = app.cmd_rows[idx].clone();
-                    app.select_cmd_node(Some(row.id.clone()));
-                    if row.is_folder {
-                        if toggle_folder_expanded(&mut app.store.commands.items, &row.id).is_some() {
-                            let _ = app.store.save_commands();
-                            app.rebuild_cmd_tree();
+                    let row = app.sidebar_rows[idx].clone();
+                    if row.is_selectable() {
+                        app.select_sidebar_row(Some(row.key.clone()));
+                        match &row.kind {
+                            UnifiedRowKind::Session { id } => {
+                                app.connect_session(id);
+                                schedule_focus_terminal(app.hwnd);
+                            }
+                            UnifiedRowKind::CmdItem { id, .. } => {
+                                app.fire_command_node(id, false);
+                            }
+                            UnifiedRowKind::SessionFolder { .. }
+                            | UnifiedRowKind::CmdRoot { .. }
+                            | UnifiedRowKind::CmdFolder { .. } => {
+                                toggle_row_expanded(app, &row);
+                            }
+                            UnifiedRowKind::CmdEmptyHint => {}
                         }
-                    } else {
-                        app.fire_command_node(&row.id, false);
                     }
                 }
             }
@@ -343,7 +424,7 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                     let mut rc: RECT = zeroed();
                     GetClientRect(hwnd, &mut rc);
                     let view_h = (rc.bottom - rc.top).max(1);
-                    let total_h = app.cmd_rows.len() as i32 * row_height(app.dpi);
+                    let total_h = app.sidebar_rows.len() as i32 * row_height(app.dpi);
                     if let Some(thumb) = scrollbar_thumb_rect(app, &rc) {
                         let thumb_h = thumb.bottom - thumb.top;
                         let track_h = (view_h - thumb_h).max(1);
@@ -375,11 +456,11 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                         }
                     }
                 }
-                let hit = hit_row(app, y);
+                let hit = hit_row(app, y).filter(|&i| app.sidebar_rows[i].is_selectable());
                 if app.cmd_tree_state.hover_idx != hit {
                     app.cmd_tree_state.hover_idx = hit;
                     if let Some(idx) = hit {
-                        let desc = app.cmd_rows[idx].description.trim().to_string();
+                        let desc = app.sidebar_rows[idx].description().trim().to_string();
                         if !desc.is_empty() {
                             let mut pt = POINT { x, y };
                             ClientToScreen(hwnd, &mut pt);
@@ -436,10 +517,14 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
             if let Some(app) = with_app(owner) {
                 hide_tip(app);
                 if let Some(idx) = hit_row(app, y) {
-                    let id = app.cmd_rows[idx].id.clone();
-                    app.select_cmd_node(Some(id));
+                    let row = &app.sidebar_rows[idx];
+                    if row.is_selectable() {
+                        app.select_sidebar_row(Some(row.key.clone()));
+                    } else {
+                        app.select_sidebar_row(Some(CMD_ROOT_KEY.to_string()));
+                    }
                 } else {
-                    app.select_cmd_node(None);
+                    app.select_sidebar_row(None);
                 }
                 InvalidateRect(hwnd, null(), 0);
             }
@@ -453,51 +538,53 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
             if let Some(app) = with_app(owner) {
                 hide_tip(app);
                 if ctrl {
-                    if vk == b'X' as u16 {
+                    if vk == b'X' as u16 && app.selected_cmd.is_some() {
                         PostMessageW(owner, WM_COMMAND, ID_CM_CUT as usize, 0);
                         return 0;
                     }
-                    if vk == b'C' as u16 {
+                    if vk == b'C' as u16 && app.selected_cmd.is_some() {
                         PostMessageW(owner, WM_COMMAND, ID_CM_COPY as usize, 0);
                         return 0;
                     }
-                    if vk == b'V' as u16 {
+                    if vk == b'V' as u16 && app.cmd_clipboard.is_some() {
                         PostMessageW(owner, WM_COMMAND, ID_CM_PASTE as usize, 0);
                         return 0;
                     }
                 }
                 match vk {
                     x if x == VK_ESCAPE => {
-                        app.hide_flyout();
                         app.focus_terminal_now();
                     }
                     x if x == VK_UP => move_selection(app, -1),
                     x if x == VK_DOWN => move_selection(app, 1),
                     x if x == VK_HOME => {
-                        if let Some(first) = app.cmd_rows.first() {
-                            app.select_cmd_node(Some(first.id.clone()));
+                        if let Some(first) = app.sidebar_rows.iter().find(|r| r.is_selectable()) {
+                            let key = first.key.clone();
+                            app.select_sidebar_row(Some(key));
                             ensure_selected_visible(app);
                         }
                     }
                     x if x == VK_END => {
-                        if let Some(last) = app.cmd_rows.last() {
-                            app.select_cmd_node(Some(last.id.clone()));
+                        if let Some(last) = app.sidebar_rows.iter().rev().find(|r| r.is_selectable()) {
+                            let key = last.key.clone();
+                            app.select_sidebar_row(Some(key));
                             ensure_selected_visible(app);
                         }
                     }
                     x if x == VK_LEFT => {
-                        if let Some(sel) = app.selected_cmd.clone() {
-                            if let Some(row) = app.cmd_rows.iter().find(|r| r.id == sel).cloned() {
-                                if row.is_folder && row.expanded {
-                                    if set_folder_expanded(&mut app.store.commands.items, &sel, false) {
-                                        let _ = app.store.save_commands();
-                                        app.rebuild_cmd_tree();
-                                    }
-                                } else if let Some(pid) =
-                                    find_parent_id(&app.store.commands.items, &sel)
-                                {
-                                    if !pid.is_empty() {
-                                        app.select_cmd_node(Some(pid));
+                        if let Some(sel) = app.selected_row.clone() {
+                            if let Some(idx) = app.sidebar_rows.iter().position(|r| r.key == sel) {
+                                let row = app.sidebar_rows[idx].clone();
+                                if row.is_folder_like() && row.is_expanded() {
+                                    set_row_expanded(app, &row, false);
+                                } else if row.depth > 0 {
+                                    if let Some(parent) = app.sidebar_rows[..idx]
+                                        .iter()
+                                        .rev()
+                                        .find(|r| r.depth < row.depth && r.is_selectable())
+                                    {
+                                        let key = parent.key.clone();
+                                        app.select_sidebar_row(Some(key));
                                         ensure_selected_visible(app);
                                     }
                                 }
@@ -505,43 +592,57 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
                         }
                     }
                     x if x == VK_RIGHT => {
-                        if let Some(sel) = app.selected_cmd.clone() {
-                            if let Some(idx) = app.cmd_rows.iter().position(|r| r.id == sel) {
-                                let row = app.cmd_rows[idx].clone();
-                                if row.is_folder && !row.expanded {
-                                    if set_folder_expanded(&mut app.store.commands.items, &sel, true) {
-                                        let _ = app.store.save_commands();
-                                        app.rebuild_cmd_tree();
+                        if let Some(sel) = app.selected_row.clone() {
+                            if let Some(idx) = app.sidebar_rows.iter().position(|r| r.key == sel) {
+                                let row = app.sidebar_rows[idx].clone();
+                                if row.is_folder_like() && !row.is_expanded() {
+                                    set_row_expanded(app, &row, true);
+                                } else if let Some(next) = app.sidebar_rows.get(idx + 1) {
+                                    if next.depth > row.depth && next.is_selectable() {
+                                        let key = next.key.clone();
+                                        app.select_sidebar_row(Some(key));
+                                        ensure_selected_visible(app);
                                     }
-                                } else if row.is_folder && idx + 1 < app.cmd_rows.len() {
-                                    let next = app.cmd_rows[idx + 1].id.clone();
-                                    app.select_cmd_node(Some(next));
-                                    ensure_selected_visible(app);
                                 }
                             }
                         }
                     }
                     x if x == VK_RETURN => {
-                        if let Some(sel) = app.selected_cmd.clone() {
-                            if let Some(row) = app.cmd_rows.iter().find(|r| r.id == sel).cloned() {
-                                if row.is_folder {
-                                    if toggle_folder_expanded(&mut app.store.commands.items, &sel)
-                                        .is_some()
-                                    {
-                                        let _ = app.store.save_commands();
-                                        app.rebuild_cmd_tree();
+                        if let Some(sel) = app.selected_row.clone() {
+                            if let Some(row) =
+                                app.sidebar_rows.iter().find(|r| r.key == sel).cloned()
+                            {
+                                match &row.kind {
+                                    UnifiedRowKind::Session { id } => {
+                                        app.connect_session(id);
+                                        schedule_focus_terminal(app.hwnd);
                                     }
-                                } else {
-                                    app.fire_command_node(&sel, false);
+                                    UnifiedRowKind::CmdItem { id, .. } => {
+                                        app.fire_command_node(id, false);
+                                    }
+                                    UnifiedRowKind::SessionFolder { .. }
+                                    | UnifiedRowKind::CmdRoot { .. }
+                                    | UnifiedRowKind::CmdFolder { .. } => {
+                                        toggle_row_expanded(app, &row);
+                                    }
+                                    UnifiedRowKind::CmdEmptyHint => {}
                                 }
                             }
                         }
                     }
                     x if x == VK_DELETE => {
-                        PostMessageW(owner, WM_COMMAND, ID_CM_DEL as usize, 0);
+                        if app.selected_cmd.is_some() {
+                            PostMessageW(owner, WM_COMMAND, ID_CM_DEL as usize, 0);
+                        } else if app.selected_tree.is_some() {
+                            PostMessageW(owner, WM_COMMAND, ID_DELETE as usize, 0);
+                        }
                     }
                     x if x == VK_F2 => {
-                        PostMessageW(owner, WM_COMMAND, ID_CM_RENAME as usize, 0);
+                        if app.selected_cmd.is_some() {
+                            PostMessageW(owner, WM_COMMAND, ID_CM_RENAME as usize, 0);
+                        } else if app.selected_tree.is_some() {
+                            PostMessageW(owner, WM_COMMAND, ID_EDIT as usize, 0);
+                        }
                     }
                     _ => return DefWindowProcW(hwnd, msg, wparam, lparam),
                 }
@@ -554,20 +655,94 @@ pub(super) unsafe extern "system" fn cmd_tree_proc(
 }
 
 fn move_selection(app: &mut App, delta: i32) {
-    if app.cmd_rows.is_empty() {
+    let selectable: Vec<usize> = app
+        .sidebar_rows
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.is_selectable())
+        .map(|(i, _)| i)
+        .collect();
+    if selectable.is_empty() {
         return;
     }
-    let cur = app
-        .selected_cmd
-        .as_deref()
-        .and_then(|id| app.cmd_rows.iter().position(|r| r.id == id));
-    let next = match cur {
-        Some(i) => (i as i32 + delta).clamp(0, app.cmd_rows.len() as i32 - 1) as usize,
+    let cur_pos = app.selected_row.as_deref().and_then(|key| {
+        selectable
+            .iter()
+            .position(|&i| app.sidebar_rows[i].key == key)
+    });
+    let next_pos = match cur_pos {
+        Some(p) => (p as i32 + delta).clamp(0, selectable.len() as i32 - 1) as usize,
         None => 0,
     };
-    let id = app.cmd_rows[next].id.clone();
-    app.select_cmd_node(Some(id));
+    let key = app.sidebar_rows[selectable[next_pos]].key.clone();
+    app.select_sidebar_row(Some(key));
     ensure_selected_visible(app);
+}
+
+unsafe fn draw_chevron(mem: HDC, indent: i32, cy: i32, expanded: bool, dpi: u32, color: Rgb) {
+    let d = |v: i32| dp(dpi, v);
+    let c_pen = CreatePen(PS_SOLID, 1, color.to_colorref());
+    let op = SelectObject(mem, c_pen as HGDIOBJ);
+    let cx = indent + d(6);
+    if expanded {
+        MoveToEx(mem, cx - d(3), cy - d(1), null_mut());
+        LineTo(mem, cx, cy + d(2));
+        LineTo(mem, cx + d(4), cy - d(2));
+    } else {
+        MoveToEx(mem, cx - d(1), cy - d(3), null_mut());
+        LineTo(mem, cx + d(2), cy);
+        LineTo(mem, cx - d(2), cy + d(4));
+    }
+    SelectObject(mem, op);
+    DeleteObject(c_pen as HGDIOBJ);
+}
+
+unsafe fn draw_folder_icon(mem: HDC, indent: i32, cy: i32, dpi: u32, edge: Rgb, fill: Rgb) {
+    let d = |v: i32| dp(dpi, v);
+    let fx = indent + d(16);
+    let fy = cy - d(5);
+    let fw = d(13);
+    let fh = d(10);
+    let f_pen = CreatePen(PS_SOLID, 1, edge.to_colorref());
+    let f_br = CreateSolidBrush(fill.to_colorref());
+    let op = SelectObject(mem, f_pen as HGDIOBJ);
+    let ob = SelectObject(mem, f_br as HGDIOBJ);
+    Rectangle(mem, fx, fy, fx + d(6), fy + d(3));
+    Rectangle(mem, fx, fy + d(2), fx + fw, fy + fh);
+    SelectObject(mem, ob);
+    SelectObject(mem, op);
+    DeleteObject(f_br as HGDIOBJ);
+    DeleteObject(f_pen as HGDIOBJ);
+}
+
+unsafe fn draw_session_icon(mem: HDC, indent: i32, cy: i32, dpi: u32, edge: Rgb, fill: Rgb, accent: Rgb) {
+    let d = |v: i32| dp(dpi, v);
+    let sx = indent + d(16);
+    let sy = cy - d(5);
+    let sw = d(13);
+    let sh = d(10);
+    let pen = CreatePen(PS_SOLID, 1, edge.to_colorref());
+    let br = CreateSolidBrush(fill.to_colorref());
+    let op = SelectObject(mem, pen as HGDIOBJ);
+    let ob = SelectObject(mem, br as HGDIOBJ);
+    Rectangle(mem, sx, sy, sx + sw, sy + sh);
+    SelectObject(mem, ob);
+    SelectObject(mem, op);
+    DeleteObject(br as HGDIOBJ);
+    DeleteObject(pen as HGDIOBJ);
+
+    // Tiny prompt chevron ">_" inside the mini terminal box
+    let apen = CreatePen(PS_SOLID, 1, accent.to_colorref());
+    let op = SelectObject(mem, apen as HGDIOBJ);
+    let px = sx + d(3);
+    let py = cy;
+    MoveToEx(mem, px, py - d(2), null_mut());
+    LineTo(mem, px + d(2), py);
+    LineTo(mem, px - d(1), py + d(3));
+    MoveToEx(mem, px + d(4), py + d(2), null_mut());
+    LineTo(mem, px + d(8), py + d(2));
+    SelectObject(mem, op);
+    DeleteObject(apen as HGDIOBJ);
 }
 
 unsafe fn paint_tree(hwnd: HWND, hdc: HDC, app: &App) {
@@ -600,95 +775,93 @@ unsafe fn paint_tree(hwnd: HWND, hdc: HDC, app: &App) {
     SetBkMode(mem, TRANSPARENT as i32);
     SelectObject(mem, app.ui_font as HGDIOBJ);
 
-    if app.cmd_rows.is_empty() {
-        let hint = if app.cmd_filter_text.trim().is_empty() {
-            "暂无命令 · 点上方 + 或右键新建"
-        } else {
-            "无匹配命令"
+    let muted = mix(theme.fg, theme.panel);
+
+    for (idx, row) in app.sidebar_rows.iter().enumerate() {
+        let y = idx as i32 * rh - app.cmd_tree_state.scroll_y;
+        if y + rh < 0 || y > h {
+            continue;
+        }
+        let row_rc = RECT {
+            left: 1,
+            top: y.max(1),
+            right: (w - right_pad).max(2),
+            bottom: (y + rh).min(h - 1),
         };
-        let wide = utf16(hint);
-        SetTextColor(mem, mix(theme.fg, theme.panel).to_colorref());
-        let mut trc = RECT {
-            left: d(8),
-            top: d(12),
-            right: (w - d(8)).max(d(8)),
-            bottom: d(36),
-        };
-        DrawTextW(
-            mem,
-            wide.as_ptr(),
-            wide.len() as i32,
-            &mut trc,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
-        );
-    } else {
-        for (idx, row) in app.cmd_rows.iter().enumerate() {
-            let y = idx as i32 * rh - app.cmd_tree_state.scroll_y;
-            if y + rh < 0 || y > h {
-                continue;
-            }
-            let row_rc = RECT {
-                left: 1,
-                top: y.max(1),
-                right: (w - right_pad).max(2),
-                bottom: (y + rh).min(h - 1),
+
+        // Subtle divider above 命令管理 root when sessions appear above it
+        if idx > 0 && matches!(row.kind, UnifiedRowKind::CmdRoot { .. }) && y > 1 {
+            let sep_rc = RECT {
+                left: d(6),
+                top: y,
+                right: (w - right_pad - d(4)).max(d(6)),
+                bottom: y + 1,
             };
-            let selected = app.selected_cmd.as_deref() == Some(row.id.as_str());
-            let hovered = app.cmd_tree_state.hover_idx == Some(idx);
-            if selected {
-                let fill = if focused {
-                    mix(theme.accent, theme.panel)
-                } else {
-                    mix(theme.accent, mix(theme.panel, theme.bg))
-                };
-                let br = CreateSolidBrush(fill.to_colorref());
-                FillRect(mem, &row_rc, br);
-                DeleteObject(br as HGDIOBJ);
-            } else if hovered {
-                let fill = mix(mix(theme.fg, theme.panel), theme.panel);
-                let br = CreateSolidBrush(fill.to_colorref());
-                FillRect(mem, &row_rc, br);
-                DeleteObject(br as HGDIOBJ);
-            }
+            let sep_br = CreateSolidBrush(mix(muted, theme.panel).to_colorref());
+            FillRect(mem, &sep_rc, sep_br);
+            DeleteObject(sep_br as HGDIOBJ);
+        }
 
-            let indent = d(4) + row.depth as i32 * d(14);
-            let cy = y + rh / 2;
-
-            if row.is_folder {
-                // Chevron
-                let c_pen = CreatePen(PS_SOLID, 1, mix(theme.fg, theme.panel).to_colorref());
-                let op = SelectObject(mem, c_pen as HGDIOBJ);
-                let cx = indent + d(6);
-                if row.expanded {
-                    MoveToEx(mem, cx - d(3), cy - d(1), null_mut());
-                    LineTo(mem, cx, cy + d(2));
-                    LineTo(mem, cx + d(4), cy - d(2));
-                } else {
-                    MoveToEx(mem, cx - d(1), cy - d(3), null_mut());
-                    LineTo(mem, cx + d(2), cy);
-                    LineTo(mem, cx - d(2), cy + d(4));
-                }
-                SelectObject(mem, op);
-                DeleteObject(c_pen as HGDIOBJ);
-
-                // Yellow folder icon
-                let fx = indent + d(16);
-                let fy = cy - d(5);
-                let fw = d(13);
-                let fh = d(10);
-                let f_pen = CreatePen(PS_SOLID, 1, Rgb::new(0xc9, 0x94, 0x26).to_colorref());
-                let f_br = CreateSolidBrush(Rgb::new(0xf3, 0xc9, 0x52).to_colorref());
-                let op = SelectObject(mem, f_pen as HGDIOBJ);
-                let ob = SelectObject(mem, f_br as HGDIOBJ);
-                Rectangle(mem, fx, fy, fx + d(6), fy + d(3));
-                Rectangle(mem, fx, fy + d(2), fx + fw, fy + fh);
-                SelectObject(mem, ob);
-                SelectObject(mem, op);
-                DeleteObject(f_br as HGDIOBJ);
-                DeleteObject(f_pen as HGDIOBJ);
+        let selected = row.is_selectable() && app.selected_row.as_deref() == Some(row.key.as_str());
+        let hovered = row.is_selectable() && app.cmd_tree_state.hover_idx == Some(idx);
+        if selected {
+            let fill = if focused {
+                mix(theme.accent, theme.panel)
             } else {
-                // Green dot (send-string) or Red dot (script)
-                let (fill_c, edge_c, hi_c) = match row.action {
+                mix(theme.accent, mix(theme.panel, theme.bg))
+            };
+            let br = CreateSolidBrush(fill.to_colorref());
+            FillRect(mem, &row_rc, br);
+            DeleteObject(br as HGDIOBJ);
+        } else if hovered {
+            let fill = mix(muted, theme.panel);
+            let br = CreateSolidBrush(fill.to_colorref());
+            FillRect(mem, &row_rc, br);
+            DeleteObject(br as HGDIOBJ);
+        }
+
+        let indent = d(4) + row.depth as i32 * d(14);
+        let cy = y + rh / 2;
+
+        match &row.kind {
+            UnifiedRowKind::SessionFolder { expanded, .. } => {
+                draw_chevron(mem, indent, cy, *expanded, app.dpi, muted);
+                draw_folder_icon(
+                    mem,
+                    indent,
+                    cy,
+                    app.dpi,
+                    Rgb::new(0xc9, 0x94, 0x26),
+                    Rgb::new(0xf3, 0xc9, 0x52),
+                );
+            }
+            UnifiedRowKind::Session { .. } => {
+                draw_session_icon(mem, indent, cy, app.dpi, muted, theme.bg, theme.accent);
+            }
+            UnifiedRowKind::CmdRoot { expanded } => {
+                draw_chevron(mem, indent, cy, *expanded, app.dpi, muted);
+                draw_folder_icon(
+                    mem,
+                    indent,
+                    cy,
+                    app.dpi,
+                    theme.accent,
+                    mix(theme.accent, theme.panel),
+                );
+            }
+            UnifiedRowKind::CmdFolder { expanded, .. } => {
+                draw_chevron(mem, indent, cy, *expanded, app.dpi, muted);
+                draw_folder_icon(
+                    mem,
+                    indent,
+                    cy,
+                    app.dpi,
+                    Rgb::new(0xc9, 0x94, 0x26),
+                    Rgb::new(0xf3, 0xc9, 0x52),
+                );
+            }
+            UnifiedRowKind::CmdItem { action, .. } => {
+                let (fill_c, edge_c, hi_c) = match action {
                     CommandAction::Send => (
                         Rgb::new(0x36, 0xc9, 0x45),
                         Rgb::new(0x1f, 0x8f, 0x2b),
@@ -712,7 +885,6 @@ unsafe fn paint_tree(hwnd: HWND, hdc: HDC, app: &App) {
                 DeleteObject(br as HGDIOBJ);
                 DeleteObject(pen as HGDIOBJ);
 
-                // Tiny glossy highlight
                 let hi_rc = RECT {
                     left: cx - r / 2,
                     top: cy - r / 2,
@@ -723,49 +895,86 @@ unsafe fn paint_tree(hwnd: HWND, hdc: HDC, app: &App) {
                 FillRect(mem, &hi_rc, hi_br);
                 DeleteObject(hi_br as HGDIOBJ);
             }
-
-            // Text
-            let text_x = indent + d(33);
-            let mut trc = RECT {
-                left: text_x,
-                top: y,
-                right: (w - right_pad - d(2)).max(text_x),
-                bottom: y + rh,
-            };
-            let wide = utf16(&row.name);
-            SetTextColor(mem, theme.fg.to_colorref());
-            DrawTextW(
-                mem,
-                wide.as_ptr(),
-                wide.len() as i32,
-                &mut trc,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
-            );
-
-            // Drag-and-drop indicator
-            if app.cmd_tree_state.dragging {
-                if let Some(target) = &app.cmd_tree_state.drop_target {
-                    match target {
-                        DropTarget::IntoFolder(fid) if fid == &row.id => {
-                            stroke_rect(mem, row_rc.left + 1, y + 1, row_rc.right - 2, y + rh - 2, 2, theme.accent);
-                        }
-                        DropTarget::Before(tid) if tid == &row.id => {
-                            draw_drop_line(mem, row_rc.left + 2, row_rc.right - 2, y.max(1), theme.accent);
-                        }
-                        DropTarget::After(tid) if tid == &row.id => {
-                            draw_drop_line(mem, row_rc.left + 2, row_rc.right - 2, (y + rh - 1).min(h - 2), theme.accent);
-                        }
-                        _ => {}
-                    }
-                }
-            }
+            UnifiedRowKind::CmdEmptyHint => {}
         }
-        // Root-end drop line
+
+        // Text
+        let text_x = if matches!(row.kind, UnifiedRowKind::CmdEmptyHint) {
+            indent + d(12)
+        } else {
+            indent + d(33)
+        };
+        let mut trc = RECT {
+            left: text_x,
+            top: y,
+            right: (w - right_pad - d(2)).max(text_x),
+            bottom: y + rh,
+        };
+        let wide = utf16(&row.name);
+        let text_color = if matches!(row.kind, UnifiedRowKind::CmdEmptyHint) {
+            muted
+        } else {
+            theme.fg
+        };
+        SetTextColor(mem, text_color.to_colorref());
+        DrawTextW(
+            mem,
+            wide.as_ptr(),
+            wide.len() as i32,
+            &mut trc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS,
+        );
+
+        // Drag-and-drop indicator (only for command rows)
         if app.cmd_tree_state.dragging {
-            if matches!(&app.cmd_tree_state.drop_target, Some(DropTarget::IntoFolder(f)) if f.is_empty()) {
-                let end_y = (app.cmd_rows.len() as i32 * rh - app.cmd_tree_state.scroll_y)
-                    .clamp(2, (h - 3).max(2));
-                draw_drop_line(mem, 4, (w - right_pad - 4).max(6), end_y, theme.accent);
+            if let Some(target) = &app.cmd_tree_state.drop_target {
+                match (&row.kind, target) {
+                    (UnifiedRowKind::CmdRoot { .. }, DropTarget::IntoFolder(fid))
+                        if fid.is_empty() =>
+                    {
+                        stroke_rect(
+                            mem,
+                            row_rc.left + 1,
+                            y + 1,
+                            row_rc.right - 2,
+                            y + rh - 2,
+                            2,
+                            theme.accent,
+                        );
+                    }
+                    (UnifiedRowKind::CmdFolder { id, .. }, DropTarget::IntoFolder(fid))
+                        if fid == id =>
+                    {
+                        stroke_rect(
+                            mem,
+                            row_rc.left + 1,
+                            y + 1,
+                            row_rc.right - 2,
+                            y + rh - 2,
+                            2,
+                            theme.accent,
+                        );
+                    }
+                    (
+                        UnifiedRowKind::CmdFolder { id, .. } | UnifiedRowKind::CmdItem { id, .. },
+                        DropTarget::Before(tid),
+                    ) if tid == id => {
+                        draw_drop_line(mem, row_rc.left + 2, row_rc.right - 2, y.max(1), theme.accent);
+                    }
+                    (
+                        UnifiedRowKind::CmdFolder { id, .. } | UnifiedRowKind::CmdItem { id, .. },
+                        DropTarget::After(tid),
+                    ) if tid == id => {
+                        draw_drop_line(
+                            mem,
+                            row_rc.left + 2,
+                            row_rc.right - 2,
+                            (y + rh - 1).min(h - 2),
+                            theme.accent,
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -775,7 +984,7 @@ unsafe fn paint_tree(hwnd: HWND, hdc: HDC, app: &App) {
         let color = if app.cmd_tree_state.sb_dragging {
             theme.accent
         } else {
-            mix(theme.fg, theme.panel)
+            muted
         };
         let br = CreateSolidBrush(color.to_colorref());
         FillRect(mem, &thumb, br);
@@ -788,7 +997,15 @@ unsafe fn paint_tree(hwnd: HWND, hdc: HDC, app: &App) {
     DeleteDC(mem);
 }
 
-unsafe fn stroke_rect(hdc: HDC, left: i32, top: i32, right: i32, bottom: i32, width: i32, color: Rgb) {
+unsafe fn stroke_rect(
+    hdc: HDC,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    width: i32,
+    color: Rgb,
+) {
     let pen = CreatePen(PS_SOLID, width, color.to_colorref());
     let op = SelectObject(hdc, pen as HGDIOBJ);
     MoveToEx(hdc, left, top, null_mut());
@@ -934,7 +1151,7 @@ unsafe extern "system" fn tip_proc(
     DefWindowProcW(hwnd, msg, wparam, lparam)
 }
 
-// ───────────────────────── Filter Edit Subclass ─────────────────────────
+// ───────────────────────── Shared Filter Edit Subclass ─────────────────────────
 
 pub(super) unsafe fn subclass_cmd_filter(hwnd: HWND) {
     let prev = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, cmd_filter_proc as *const () as isize);
@@ -953,30 +1170,48 @@ unsafe extern "system" fn cmd_filter_proc(
             let vk = wparam as u16;
             let owner = GetAncestor(hwnd, GA_ROOT);
             if vk == VK_RETURN {
-                if let Some(app) = with_app(owner) {
-                    let target = app
-                        .selected_cmd
+                if let Some(app) = with_app(owner).filter(|a| !a.sidebar_filter.trim().is_empty()) {
+                    // Prefer currently selected session or command; otherwise first matching one.
+                    let chosen = app
+                        .selected_row
                         .as_deref()
-                        .and_then(|id| {
-                            app.cmd_rows
-                                .iter()
-                                .find(|r| r.id == id && !r.is_folder)
-                                .map(|r| r.id.clone())
+                        .and_then(|key| app.sidebar_rows.iter().find(|r| r.key == key))
+                        .filter(|r| {
+                            matches!(
+                                r.kind,
+                                UnifiedRowKind::Session { .. } | UnifiedRowKind::CmdItem { .. }
+                            )
                         })
-                        .or_else(|| first_command_id(&app.cmd_rows));
-                    if let Some(id) = target {
-                        app.select_cmd_node(Some(id.clone()));
-                        app.fire_command_node(&id, false);
+                        .or_else(|| {
+                            app.sidebar_rows.iter().find(|r| {
+                                matches!(
+                                    r.kind,
+                                    UnifiedRowKind::Session { .. } | UnifiedRowKind::CmdItem { .. }
+                                )
+                            })
+                        })
+                        .cloned();
+                    if let Some(row) = chosen {
+                        app.select_sidebar_row(Some(row.key.clone()));
+                        match &row.kind {
+                            UnifiedRowKind::Session { id } => {
+                                app.connect_session(id);
+                                schedule_focus_terminal(app.hwnd);
+                            }
+                            UnifiedRowKind::CmdItem { id, .. } => {
+                                app.fire_command_node(id, false);
+                            }
+                            _ => {}
+                        }
                     }
                 }
                 return 0;
             }
             if vk == VK_ESCAPE {
                 if let Some(app) = with_app(owner) {
-                    if !app.cmd_filter_text.is_empty() {
+                    if !app.sidebar_filter.is_empty() {
                         set_text(hwnd, "");
                     } else {
-                        app.hide_flyout();
                         app.focus_terminal_now();
                     }
                 }
@@ -984,9 +1219,10 @@ unsafe extern "system" fn cmd_filter_proc(
             }
             if vk == VK_DOWN {
                 if let Some(app) = with_app(owner) {
-                    if app.selected_cmd.is_none() {
-                        if let Some(first) = app.cmd_rows.first() {
-                            app.select_cmd_node(Some(first.id.clone()));
+                    if app.selected_row.is_none() {
+                        if let Some(first) = app.sidebar_rows.iter().find(|r| r.is_selectable()) {
+                            let key = first.key.clone();
+                            app.select_sidebar_row(Some(key));
                         }
                     }
                     SetFocus(app.cmd_tree);

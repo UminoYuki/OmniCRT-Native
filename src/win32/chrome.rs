@@ -191,7 +191,12 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
     let label = button_label(app, id);
     let wide = utf16(&label);
     SetBkMode(dis.hDC, TRANSPARENT as i32);
-    SetTextColor(dis.hDC, theme.fg.to_colorref());
+    let text_color = if disabled {
+        mix(theme.fg, theme.panel)
+    } else {
+        theme.fg
+    };
+    SetTextColor(dis.hDC, text_color.to_colorref());
     SelectObject(dis.hDC, app.ui_font as HGDIOBJ);
     let mut text_rc = dis.rcItem;
     if accent.is_some() {
@@ -241,6 +246,7 @@ fn button_label(app: &App, id: i32) -> String {
             }
         }
         ID_CREDS => "Creds".into(),
+        ID_MACVAULT_BTN => "Passwords".into(),
         ID_NOTES => "Notes".into(),
         ID_AI => "AI".into(),
         ID_TOOLS => "Tools".into(),

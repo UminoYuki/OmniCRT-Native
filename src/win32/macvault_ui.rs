@@ -4,13 +4,11 @@
 use chrono::{Local, TimeZone};
 use omnicrt_native::encoding::StreamDecoder;
 use omnicrt_native::macvault::{
-    format_mac, same_subnet, Action, CipherFns, LoginSession, Record, StartupBuffer, Vault,
+    Action, CipherFns, LoginSession, Record, StartupBuffer, Vault,
 };
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
-use windows_sys::Win32::NetworkManagement::IpHelper::{
-    GetBestInterface, GetIpAddrTable, SendARP, MIB_IPADDRROW_XP, MIB_IPADDRTABLE,
-};
+use windows_sys::Win32::Foundation::HWND;
 
 pub(super) const VAULT_FILE_NAME: &str = "onu-credentials.json";
 
@@ -24,7 +22,7 @@ pub(super) enum VaultState {
 pub(super) struct ArpResult {
     pub tab_id: u64,
     pub generation: u64,
-    pub mac: Option<String>,
+    pub lookup: MacLookup,
 }
 
 pub(super) struct PendingVaultUpdate {
@@ -41,6 +39,12 @@ pub(super) struct TabVault {
     pub port: u16,
     pub vault_path: PathBuf,
     pub input_decoder: StreamDecoder,
+    /// Last MAC lookup for this connection (success or failure).
+    pub lookup: Option<MacLookup>,
+    /// Why this Telnet connection is not being recorded, if it was skipped.
+    pub skip: Option<String>,
+    /// A lookup thread is running and its result has not arrived yet.
+    pub lookup_pending: bool,
 }
 
 impl TabVault {
@@ -53,6 +57,9 @@ impl TabVault {
             port: 0,
             vault_path: PathBuf::new(),
             input_decoder: StreamDecoder::new(encoding),
+            lookup: None,
+            skip: None,
+            lookup_pending: false,
         }
     }
 
@@ -65,6 +72,16 @@ impl TabVault {
         self.port = 0;
         self.vault_path.clear();
         self.input_decoder = StreamDecoder::new(encoding);
+        self.lookup = None;
+        self.skip = None;
+        self.lookup_pending = false;
+    }
+
+    /// Record why this connection is not captured, keeping the endpoints for display.
+    pub fn mark_skipped(&mut self, encoding: &str, reason: String, lookup: Option<MacLookup>) {
+        self.reset(encoding);
+        self.skip = Some(reason);
+        self.lookup = lookup;
     }
 
     pub fn feed_output(&mut self, text: &str) -> Vec<Action> {
@@ -107,57 +124,8 @@ pub(super) fn to_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     }
 }
 
-/// Resolve the peer MAC only when `local` and `peer` are on the same directly
-/// connected IPv4 subnet. Routed peers return `None` (never the gateway MAC).
-pub(super) fn resolve_on_link(local: Ipv4Addr, peer: Ipv4Addr) -> Option<String> {
-    let to_ip = |v: u32| Ipv4Addr::from(v.to_ne_bytes());
-    let to_raw = |ip: Ipv4Addr| u32::from_ne_bytes(ip.octets());
-    unsafe {
-        let mut size = 0u32;
-        GetIpAddrTable(std::ptr::null_mut(), &mut size, 0);
-        if size == 0 {
-            return None;
-        }
-        // u32 backing guarantees struct alignment.
-        let mut buf = vec![0u32; (size as usize + 3) / 4];
-        let table = buf.as_mut_ptr() as *mut MIB_IPADDRTABLE;
-        if GetIpAddrTable(table, &mut size, 0) != 0 {
-            return None;
-        }
-        let count = (*table).dwNumEntries as usize;
-        let rows = std::ptr::addr_of!((*table).table) as *const MIB_IPADDRROW_XP;
-        let mut index = None;
-        for i in 0..count {
-            let row = &*rows.add(i);
-            if to_ip(row.dwAddr) != local {
-                continue;
-            }
-            let prefix = u32::from_be(row.dwMask).leading_zeros();
-            if same_subnet(local, peer, prefix as u8) {
-                index = Some(row.dwIndex);
-                break;
-            }
-        }
-        let index = index?;
-        let mut best = 0u32;
-        if GetBestInterface(to_raw(peer), &mut best) != 0 || best != index {
-            return None;
-        }
-        let mut mac = [0u8; 8];
-        let mut len = 6u32;
-        if SendARP(
-            to_raw(peer),
-            to_raw(local),
-            mac.as_mut_ptr() as *mut _,
-            &mut len,
-        ) != 0
-            || len != 6
-        {
-            return None;
-        }
-        format_mac(mac[..6].try_into().ok()?).ok()
-    }
-}
+/// Same lookup code the standalone `macprobe` example runs.
+pub(super) use omnicrt_native::maclookup::{resolve_on_link, MacLookup};
 
 /// Build a Yes/No confirmation prompt that never discloses passwords in clear text.
 pub(super) fn format_update_prompt(old: &Record, new: &Record) -> String {
@@ -212,4 +180,252 @@ pub(super) fn format_record_row(r: &Record) -> String {
             r.mac, r.port, r.username, en, note, ts
         )
     }
+}
+
+/// What the password manager shows about the active tab, plus the device it
+/// should preselect (MAC, port) when that tab has a known MAC.
+pub(super) struct TabVaultStatus {
+    pub text: String,
+    pub device: Option<(String, u16)>,
+}
+
+impl TabVault {
+    /// Multi-line status for the password manager.
+    pub fn describe(&self, enabled: bool, connected: bool, protocol: &str) -> TabVaultStatus {
+        let mut lines = Vec::new();
+        lines.push(format!(
+            "自动保存并填充：{}",
+            if enabled { "已开启" } else { "已关闭" }
+        ));
+        if !connected {
+            lines.push("当前标签未连接".to_string());
+            return TabVaultStatus { text: lines.join("\r\n"), device: None };
+        }
+        if !protocol.eq_ignore_ascii_case("telnet") {
+            lines.push(format!("当前标签是 {protocol} 连接，只有 Telnet 23/26 会按 MAC 记录密码"));
+            return TabVaultStatus { text: lines.join("\r\n"), device: None };
+        }
+        if let Some(skip) = &self.skip {
+            if let Some(l) = &self.lookup {
+                lines.push(format!("当前连接：{} → {}（端口 {}）", l.local, l.peer, self.port));
+            } else if self.port != 0 {
+                lines.push(format!("当前连接：Telnet 端口 {}", self.port));
+            }
+            lines.push(skip.clone());
+            return TabVaultStatus { text: lines.join("\r\n"), device: None };
+        }
+        match &self.lookup {
+            Some(l) => lines.push(format!("当前连接：{}", l.describe())),
+            None if self.lookup_pending => {
+                lines.push(format!("当前连接：Telnet 端口 {}，正在识别设备 MAC…", self.port))
+            }
+            None => lines.push("当前连接：尚未取得连接地址".to_string()),
+        }
+        if self.lookup_pending {
+            lines.push("记录状态：等待 MAC 识别结果".to_string());
+        } else if self.mac.is_none() && self.lookup.as_ref().is_some_and(|l| l.mac.is_none()) {
+            lines.push("记录状态：没有识别到设备 MAC，本次连接不记录".to_string());
+        } else {
+            lines.push(format!("记录状态：{}", self.session.status_text()));
+        }
+        let device = self.mac.clone().map(|m| (m, self.port));
+        TabVaultStatus { text: lines.join("\r\n"), device }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Import / export for the password manager dialog.
+// ---------------------------------------------------------------------------
+
+/// File picker for CSV / JSON export files. Returns the chosen path.
+pub(super) fn pick_transfer_file(owner: HWND, save: bool) -> Option<PathBuf> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, GetSaveFileNameW, OFN_FILEMUSTEXIST, OFN_NOCHANGEDIR,
+        OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut filter: Vec<u16> = Vec::new();
+    for part in [
+        "CSV 文件 (*.csv)",
+        "*.csv",
+        "JSON 文件 (*.json)",
+        "*.json",
+        "所有文件 (*.*)",
+        "*.*",
+    ] {
+        filter.extend(part.encode_utf16());
+        filter.push(0);
+    }
+    filter.push(0);
+    let mut buf: Vec<u16> = vec![0u16; 1024];
+    if save {
+        for (i, ch) in "onu-passwords.csv".encode_utf16().enumerate() {
+            buf[i] = ch;
+        }
+    }
+    let title = super::wide_z(if save {
+        "导出 ONU 密码 / Export ONU Passwords"
+    } else {
+        "导入 ONU 密码 / Import ONU Passwords"
+    });
+    let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    ofn.hwndOwner = owner;
+    ofn.lpstrFilter = filter.as_ptr();
+    ofn.nFilterIndex = 1;
+    ofn.lpstrFile = buf.as_mut_ptr();
+    ofn.nMaxFile = buf.len() as u32;
+    ofn.lpstrTitle = title.as_ptr();
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        | if save { OFN_OVERWRITEPROMPT } else { OFN_FILEMUSTEXIST };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut ofn)
+        } else {
+            GetOpenFileNameW(&mut ofn)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let mut path = PathBuf::from(String::from_utf16_lossy(&buf[..end]));
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    if path.extension().is_none() {
+        path.set_extension(if ofn.nFilterIndex == 2 { "json" } else { "csv" });
+    }
+    Some(path)
+}
+
+fn is_json_path(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+}
+
+fn yes_no(owner: HWND, text: &str, title: &str) -> bool {
+    let t = super::wide_z(text);
+    let c = super::wide_z(title);
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            owner,
+            t.as_ptr(),
+            c.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_YESNO
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING
+                | windows_sys::Win32::UI::WindowsAndMessaging::MB_DEFBUTTON2,
+        ) == windows_sys::Win32::UI::WindowsAndMessaging::IDYES
+    }
+}
+
+fn info(owner: HWND, text: &str, title: &str, warn: bool) {
+    let t = super::wide_z(text);
+    let c = super::wide_z(title);
+    let icon = if warn {
+        windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONWARNING
+    } else {
+        windows_sys::Win32::UI::WindowsAndMessaging::MB_ICONINFORMATION
+    };
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::MessageBoxW(
+            owner,
+            t.as_ptr(),
+            c.as_ptr(),
+            windows_sys::Win32::UI::WindowsAndMessaging::MB_OK | icon,
+        )
+    };
+}
+
+/// Export the vault in clear text after a warning. Returns a status line, or
+/// None when the user cancelled.
+pub(super) fn export_vault(app: &mut super::App, owner: HWND) -> Option<String> {
+    app.ensure_vault_loaded();
+    let vault = match &app.vault_state {
+        VaultState::Loaded(v) => v.clone(),
+        VaultState::Broken(e) => return Some(format!("密码库损坏或无法解密，无法导出：{e}")),
+        VaultState::Unloaded => Vault::new(),
+    };
+    let path = pick_transfer_file(owner, true)?;
+    if !yes_no(
+        owner,
+        &format!(
+            "导出的文件包含明文密码，请妥善保管，不要发给别人。\n\n将导出 {} 条记录到：\n{}",
+            vault.len(),
+            path.display()
+        ),
+        "导出 ONU 密码",
+    ) {
+        return Some("已取消导出".to_string());
+    }
+    let json = is_json_path(&path);
+    let text = if json { vault.export_json() } else { vault.export_csv() };
+    match std::fs::write(&path, text.as_bytes()) {
+        Ok(()) => Some(format!(
+            "已导出 {} 条记录到 {}（{}，明文）",
+            vault.len(),
+            path.display(),
+            if json { "JSON" } else { "CSV" }
+        )),
+        Err(e) => Some(format!("导出失败：{e}")),
+    }
+}
+
+/// Import a CSV/JSON export, merging by MAC + port. Works on a fresh copy of
+/// the on-disk vault and only replaces memory after the save succeeds.
+pub(super) fn import_vault(app: &mut super::App, owner: HWND) -> Option<String> {
+    let path = pick_transfer_file(owner, false)?;
+    app.ensure_vault_loaded();
+    if let VaultState::Broken(e) = &app.vault_state {
+        return Some(format!("密码库损坏或无法解密，无法导入（原文件已保留）：{e}"));
+    }
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => return Some(format!("读取文件失败：{e}")),
+    };
+    let text = match omnicrt_native::macvault::decode_import_bytes(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            info(owner, &e, "导入 ONU 密码", true);
+            return Some(format!("导入失败：{e}"));
+        }
+    };
+    let vault_path = app.vault_path();
+    let cipher = onu_cipher();
+    let mut next = match Vault::load(&vault_path, &cipher) {
+        Ok(v) => v,
+        Err(e) => {
+            return Some(format!("密码库文件无法重新读取，未导入（原文件已保留）：{e}"))
+        }
+    };
+    let report = match next.import_auto(&text) {
+        Ok(r) => r,
+        Err(e) => {
+            info(owner, &format!("导入失败：{e}"), "导入 ONU 密码", true);
+            return Some(format!("导入失败：{e}"));
+        }
+    };
+    if report.added + report.updated > 0 {
+        if let Err(e) = next.save(&vault_path, &cipher) {
+            return Some(format!("导入后保存失败，未做任何修改：{e}"));
+        }
+        app.vault_state = VaultState::Loaded(next);
+        app.sync_all_vault_sessions();
+    }
+    let mut msg = report.summary();
+    if !report.issues.is_empty() {
+        msg.push_str("\n");
+        for issue in report.issues.iter().take(10) {
+            if issue.line == 0 {
+                msg.push_str(&format!("\n{}", issue.reason));
+            } else {
+                msg.push_str(&format!("\n第 {} 行：{}", issue.line, issue.reason));
+            }
+        }
+        if report.issues.len() > 10 {
+            msg.push_str(&format!("\n…共 {} 条问题", report.issues.len()));
+        }
+    }
+    info(owner, &msg, "导入 ONU 密码", report.skipped > 0);
+    Some(format!("导入完成：{}", report.summary()))
 }

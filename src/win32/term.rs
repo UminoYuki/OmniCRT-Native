@@ -47,7 +47,6 @@ pub unsafe extern "system" fn term_proc(
             SetFocus(hwnd);
             SetCapture(hwnd);
             if let Some(app) = with_app(owner) {
-                app.hide_flyout();
                 let cell = app.cell_at(xl(lparam), yl(lparam));
                 if let Some(tab) = app.active_mut() {
                     tab.selection = Some((cell, cell));
@@ -92,7 +91,6 @@ pub unsafe extern "system" fn term_proc(
         }
         WM_RBUTTONUP => {
             if let Some(app) = with_app(owner) {
-                app.hide_flyout();
                 let has_sel = app
                     .active()
                     .and_then(|t| t.selection)

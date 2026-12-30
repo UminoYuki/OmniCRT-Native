@@ -8,18 +8,19 @@ mod cmdtree;
 mod dialogs;
 mod keys;
 mod macvault_ui;
-mod panes_ui;
 mod term;
 
 use omnicrt_native::backend::{Backend, BackendCmd, BackendEvt, ConnStatus};
 use omnicrt_native::cmdmgr::{
-    find_node, flatten_filtered, move_node, paste_node, prepare_send_steps, remove_node,
-    target_folder_for_selection, CommandAction, CommandNode, DropTarget, FlatRow,
+    find_node, move_node, paste_node, prepare_send_steps, remove_node,
+    target_folder_for_selection, CommandAction, CommandNode, DropTarget,
 };
 use omnicrt_native::config::{find_config_path, AppConfig};
 use omnicrt_native::data::{SessionConfig, Store};
-use omnicrt_native::panes::{compute_layout, LayoutInput, LayoutRect, PaneConfig, PaneId, PaneLayout};
-use omnicrt_native::sidebar::{build_sidebar, is_virtual_folder, SidebarNode};
+use omnicrt_native::sidebar::{
+    build_unified_rows, is_virtual_folder, key_for_cmd_folder, key_for_cmd_item, UnifiedRow,
+    UnifiedRowKind,
+};
 use omnicrt_native::tftp::{TftpServer, TftpSettings};
 use omnicrt_native::theme::{theme_by_id, THEMES};
 use omnicrt_native::unescape::{parse_hex, unescape_steps, SendStep};
@@ -69,6 +70,7 @@ const ID_TOOLS_MANAGE: i32 = 1025;
 const ID_AI: i32 = 1026;
 const ID_MACVAULT: i32 = 1027;
 const ID_MACVAULT_TOGGLE: i32 = 1028;
+const ID_MACVAULT_BTN: i32 = 1029;
 const ID_EXT_TOOL_BASE: i32 = 4200;
 pub(super) const ID_TERM_COPY: i32 = 4101;
 pub(super) const ID_TERM_AI_PARSE: i32 = 4102;
@@ -78,17 +80,12 @@ const MENU_SEPARATOR: usize = usize::MAX;
 const ID_THEME: i32 = 1100;
 const ID_GROUP: i32 = 1101;
 const ID_SEARCH: i32 = 1102;
-const ID_TREE: i32 = 1103;
 const ID_BTN_BASE: i32 = 2000;
 const ID_BTN_PICK_EDIT: i32 = 3000;
 const ID_BTN_PICK_DEL: i32 = 3500;
 const ID_CTX_EDIT: i32 = 4101;
 const ID_CTX_DEL: i32 = 4102;
 const ID_CTX_RUN: i32 = 4103;
-const ID_VIEW_CMD_MGR: i32 = 1230;
-pub(super) const ID_SESS_PIN: i32 = 1231;
-pub(super) const ID_CMD_PIN: i32 = 1232;
-const ID_VIEW_SESS_MGR: i32 = 1236;
 const ID_CM_SEND: i32 = 1210;
 const ID_CM_NEW: i32 = 1211;
 const ID_CM_CUT: i32 = 1212;
@@ -97,8 +94,8 @@ const ID_CM_PASTE: i32 = 1214;
 const ID_CM_DEL: i32 = 1215;
 const ID_CM_PROPS: i32 = 1216;
 const ID_CM_RENAME: i32 = 1217;
-const ID_CM_FILTER: i32 = 1220;
 const ID_CM_TREE: i32 = 1221;
+const ID_SESS_CTX_CONNECT: i32 = 4520;
 const ID_CM_CTX_SEND: i32 = 4501;
 const ID_CM_CTX_SEND_ALL: i32 = 4502;
 const ID_CM_CTX_NEW_CMD: i32 = 4503;
@@ -163,33 +160,18 @@ pub struct App {
     cmd_clear: HWND,
     cmd_bar_visible: bool,
     cmd_bar_height: i32,
-    tree: HWND,
     theme_combo: HWND,
     group_combo: HWND,
     status: HWND,
     toolbar: Vec<HWND>,
-    sess_pane: HWND,
-    cmd_pane: HWND,
-    left_strip: HWND,
     side_btns: Vec<HWND>,
     cmd_toolbar: Vec<HWND>,
-    cmd_filter: HWND,
     cmd_tree: HWND,
     tabbar: HWND,
     splitter: HWND,
     quick_btns: Vec<(HWND, String)>,
     qbar_btns: Vec<HWND>,
     tab_hits: Vec<(i32, i32, i32)>,
-    pane_cfg: PaneConfig,
-    pub(super) flyout_pane: Option<PaneId>,
-    pub(super) flyout_hover_target: Option<(PaneId, u32)>,
-    flyout_leave_tick: Option<u32>,
-    pub(super) left_strip_tabs: Vec<PaneId>,
-    pub(super) strip_hover_tab: Option<PaneId>,
-    sess_title_hover: panes_ui::TitleHit,
-    cmd_title_hover: panes_ui::TitleHit,
-    menu_active: bool,
-    last_layout: Option<PaneLayout>,
     panel_brush: HBRUSH,
     edit_brush: HBRUSH,
     backend: Backend,
@@ -201,19 +183,20 @@ pub struct App {
     next_tab_id: u64,
     sidebar_filter: String,
     sidebar_collapsed: bool,
-    cmd_filter_text: String,
-    cmd_rows: Vec<FlatRow>,
+    sidebar_width: i32,
+    sidebar_rows: Vec<UnifiedRow>,
+    selected_row: Option<String>,
+    collapsed_session_folders: std::collections::HashSet<String>,
+    cmd_root_expanded: bool,
     selected_cmd: Option<String>,
     cmd_clipboard: Option<CmdClipboard>,
     cmd_tree_state: cmdtree::CmdTreeState,
     quick_group: String,
-    tree_refs: Vec<TreeRef>,
     selected_tree: Option<TreeRef>,
     selected_button_id: Option<String>,
     context_button: Option<String>,
     dpi: u32,
     ui_font: HFONT,
-    pub(super) ui_font_vert: HFONT,
     ui_font_px: i32,
     term_font: HFONT,
     char_w: i32,
@@ -282,9 +265,7 @@ fn focus_term_unless_search(app: &App) {
         let focus = GetFocus();
         if focus == app.search
             || focus == app.cmd_edit
-            || focus == app.cmd_filter
             || focus == app.cmd_tree
-            || (app.flyout_pane == Some(PaneId::Sessions) && focus == app.tree)
             || dialogs::is_notes_hwnd_or_child(focus)
         {
             return;
@@ -309,7 +290,7 @@ unsafe fn redirect_typing_to_terminal(app: *mut App, msg: &mut MSG) {
     if target != app.hwnd && IsChild(app.hwnd, target) == 0 {
         return;
     }
-    if target == app.term || target == app.search || target == app.tree || target == app.cmd_edit || target == app.cmd_filter || target == app.cmd_tree || dialogs::is_notes_hwnd_or_child(target) {
+    if target == app.term || target == app.search || target == app.cmd_edit || target == app.cmd_tree || dialogs::is_notes_hwnd_or_child(target) {
         return;
     }
     if combo_list_is_open(target) {
@@ -362,37 +343,27 @@ pub fn run() {
         cmd_clear: null_mut(),
         cmd_bar_visible: true,
         cmd_bar_height: 82,
-        tree: null_mut(),
         theme_combo: null_mut(),
         group_combo: null_mut(),
         status: null_mut(),
         toolbar: Vec::new(),
-        sess_pane: null_mut(),
-        cmd_pane: null_mut(),
-        left_strip: null_mut(),
         side_btns: Vec::new(),
         cmd_toolbar: Vec::new(),
-        cmd_filter: null_mut(),
         cmd_tree: null_mut(),
         tabbar: null_mut(),
         splitter: null_mut(),
         quick_btns: Vec::new(),
         qbar_btns: Vec::new(),
         tab_hits: Vec::new(),
-        pane_cfg: PaneConfig::default(),
-        flyout_pane: None,
-        flyout_hover_target: None,
-        flyout_leave_tick: None,
-        left_strip_tabs: Vec::new(),
-        strip_hover_tab: None,
-        sess_title_hover: panes_ui::TitleHit::None,
-        cmd_title_hover: panes_ui::TitleHit::None,
-        menu_active: false,
-        last_layout: None,
         panel_brush: null_mut(),
         edit_brush: null_mut(),
         backend,
         sidebar_collapsed: config.sidebar_collapsed,
+        sidebar_width: 260,
+        sidebar_rows: Vec::new(),
+        selected_row: None,
+        collapsed_session_folders: std::collections::HashSet::new(),
+        cmd_root_expanded: true,
         quick_group: config.quick_button_group.clone(),
         config,
         config_path,
@@ -401,18 +372,14 @@ pub fn run() {
         active: 0,
         next_tab_id: 1,
         sidebar_filter: String::new(),
-        cmd_filter_text: String::new(),
-        cmd_rows: Vec::new(),
         selected_cmd: None,
         cmd_clipboard: None,
         cmd_tree_state: cmdtree::CmdTreeState::new(),
-        tree_refs: Vec::new(),
         selected_tree: None,
         selected_button_id: None,
         context_button: None,
         dpi: 96,
         ui_font: null_mut(),
-        ui_font_vert: null_mut(),
         ui_font_px: 0,
         term_font: null_mut(),
         char_w: 8,
@@ -465,7 +432,6 @@ pub fn run() {
             instance,
         );
         cmdtree::register(instance);
-        panes_ui::register(instance);
         dialogs::register(instance);
 
         let win_title = wide_z(&format!(
@@ -503,27 +469,6 @@ pub fn run() {
             {
                 (*raw).activate_cmd_filter();
                 continue;
-            }
-            if msg.message == WM_KEYDOWN
-                && msg.wParam == VK_ESCAPE as usize
-                && (*raw).flyout_pane.is_some()
-                && !(*raw).menu_active
-                && IsWindowEnabled((*raw).hwnd) != 0
-            {
-                let focus = GetFocus();
-                let clear_cmd_filter =
-                    focus == (*raw).cmd_filter && !(&(*raw).cmd_filter_text).is_empty();
-                let clear_sess_filter =
-                    focus == (*raw).search && !(&(*raw).sidebar_filter).is_empty();
-                if clear_sess_filter {
-                    set_text((*raw).search, "");
-                    continue;
-                }
-                if !clear_cmd_filter {
-                    (*raw).hide_flyout();
-                    (*raw).focus_terminal_now();
-                    continue;
-                }
             }
             redirect_typing_to_terminal(raw, &mut msg);
             TranslateMessage(&msg);
@@ -675,11 +620,7 @@ unsafe extern "system" fn frame_proc(
             let combo_open = (id == ID_THEME || id == ID_GROUP) && code != CBN_SELCHANGE;
             let keep_cmd_focus = matches!(
                 id,
-                ID_CM_FILTER
-                    | ID_SESS_PIN
-                    | ID_CMD_PIN
-                    | ID_VIEW_SESS_MGR
-                    | ID_CM_NEW
+                ID_CM_NEW
                     | ID_CM_CUT
                     | ID_CM_COPY
                     | ID_CM_PASTE
@@ -700,10 +641,6 @@ unsafe extern "system" fn frame_proc(
             if id != ID_SEARCH && !combo_open && !keep_cmd_focus {
                 schedule_focus_terminal(hwnd);
             }
-            0
-        }
-        WM_NOTIFY => {
-            (*ptr).on_notify(lparam);
             0
         }
         WM_CLOSE => {
@@ -736,7 +673,15 @@ impl App {
         unsafe {
             let dpi = GetDpiForWindow(hwnd);
             self.dpi = if dpi == 0 { 96 } else { dpi };
-            self.pane_cfg = PaneConfig::load_from_extra(&self.config.extra);
+            if let Some(sw) = self
+                .config
+                .extra
+                .get("sidebarWidth")
+                .or_else(|| self.config.extra.get("paneWidth"))
+                .and_then(|v| v.as_i64())
+            {
+                self.sidebar_width = (sw as i32).clamp(160, 520);
+            }
             if let Some(height) = self
                 .config
                 .extra
@@ -758,13 +703,11 @@ impl App {
             self.apply_theme();
             self.fill_theme_combo();
             self.fill_group_combo();
-            self.rebuild_tree();
-            self.rebuild_cmd_tree();
+            self.rebuild_sidebar_tree();
             self.rebuild_quick_buttons();
             self.layout();
             SetTimer(hwnd, TIMER_ID, 33, None);
-            set_cue(self.search, "Search / 搜索");
-            set_cue(self.cmd_filter, "按文件夹/命令名筛选 <Alt+Y>");
+            set_cue(self.search, "搜索会话 / 命令 <Alt+Y>");
         }
     }
 
@@ -794,6 +737,7 @@ impl App {
             (ID_DATA, "Data"),
             (ID_TFTP, "TFTP"),
             (ID_CREDS, "Creds"),
+            (ID_MACVAULT_BTN, "Passwords"),
             (ID_NOTES, "Notes"),
             (ID_TOOLS, "Tools"),
             (ID_AI, "AI"),
@@ -812,55 +756,13 @@ impl App {
             chrome::subclass_button(h);
             h
         };
-        self.sess_pane = CreateWindowExW(
-            0,
-            panes_ui::PANE_CLASS,
-            w!(""),
-            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            0,
-            0,
-            10,
-            10,
-            self.hwnd,
-            panes_ui::ID_PANE_SESS as usize as HMENU,
-            inst,
-            self.hwnd as *const _,
-        );
-        self.cmd_pane = CreateWindowExW(
-            0,
-            panes_ui::PANE_CLASS,
-            w!(""),
-            WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-            0,
-            0,
-            10,
-            10,
-            self.hwnd,
-            panes_ui::ID_PANE_CMD as usize as HMENU,
-            inst,
-            self.hwnd as *const _,
-        );
-        self.left_strip = CreateWindowExW(
-            0,
-            panes_ui::STRIP_CLASS,
-            w!(""),
-            WS_CHILD | WS_CLIPSIBLINGS,
-            0,
-            0,
-            24,
-            10,
-            self.hwnd,
-            panes_ui::ID_STRIP_LEFT as usize as HMENU,
-            inst,
-            self.hwnd as *const _,
-        );
         for (id, label) in [
             (ID_ADD_SESSION, "+Session"),
             (ID_ADD_FOLDER, "+Folder"),
             (ID_EDIT, "Edit"),
             (ID_DELETE, "Del"),
         ] {
-            self.side_btns.push(mk_btn_in(self.sess_pane, id, label));
+            self.side_btns.push(mk_btn_in(self.hwnd, id, label));
         }
         for id in [
             ID_CM_SEND,
@@ -871,27 +773,27 @@ impl App {
             ID_CM_DEL,
             ID_CM_PROPS,
         ] {
-            self.cmd_toolbar.push(mk_btn_in(self.cmd_pane, id, ""));
+            self.cmd_toolbar.push(mk_btn_in(self.hwnd, id, ""));
         }
-        self.cmd_filter = child(
-            self.cmd_pane,
+        self.search = child(
+            self.hwnd,
             inst,
             w!("EDIT"),
             "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-            ID_CM_FILTER,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_BORDER | ES_AUTOHSCROLL as u32,
+            ID_SEARCH,
         );
-        cmdtree::subclass_cmd_filter(self.cmd_filter);
+        cmdtree::subclass_cmd_filter(self.search);
         self.cmd_tree = CreateWindowExW(
             0,
             cmdtree::CMD_TREE_CLASS,
             w!(""),
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS,
             0,
             0,
             10,
             10,
-            self.cmd_pane,
+            self.hwnd,
             ID_CM_TREE as usize as HMENU,
             inst,
             self.hwnd as *const _,
@@ -903,36 +805,6 @@ impl App {
             "",
             WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
             ID_THEME,
-        );
-        self.search = child(
-            self.sess_pane,
-            inst,
-            w!("EDIT"),
-            "",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
-            ID_SEARCH,
-        );
-        self.tree = CreateWindowExW(
-            0,
-            w!("SysTreeView32"),
-            w!(""),
-            WS_CHILD
-                | WS_VISIBLE
-                | WS_TABSTOP
-                | TVS_HASLINES
-                | TVS_LINESATROOT
-                | TVS_HASBUTTONS
-                | TVS_SHOWSELALWAYS
-                | TVS_FULLROWSELECT
-                | TVS_NOHSCROLL,
-            0,
-            0,
-            10,
-            10,
-            self.sess_pane,
-            ID_TREE as usize as HMENU,
-            inst,
-            null(),
         );
         self.splitter = CreateWindowExW(
             0,
@@ -1115,63 +987,153 @@ impl App {
         let body_y = tool_h;
         let body_h = (q_y - body_y).max(d(40));
 
-        // Ensure flyout state is valid for current pin/visibility/collapse state.
-        if let Some(p) = self.flyout_pane {
-            if self.sidebar_collapsed || !self.pane_cfg.is_auto_hidden(p) {
-                self.flyout_pane = None;
-            }
-        }
-
-        let any_docked = self.notes_docked || self.ai_docked;
-        let lay = compute_layout(&LayoutInput {
-            width: w,
-            body_y,
-            body_h,
-            tab_h,
-            dpi,
-            sidebar_collapsed: self.sidebar_collapsed,
-            pinned: self.pane_cfg.pinned,
-            cmd_visible: self.pane_cfg.cmd_visible,
-            pane_width: self.pane_cfg.width,
-            notes_or_ai_docked: any_docked,
-            notes_dock_width: self.notes_dock_width,
-            flyout: self.flyout_pane,
-        });
-
-        self.left_strip_tabs = lay.left_strip_tabs.clone();
-        if lay.cmd_pane.is_none() {
+        let right = if self.sidebar_collapsed {
             cmdtree::hide_tip(self);
-        }
-
-        let place_rect = |hwnd: HWND, rect: Option<LayoutRect>, top_z: bool| unsafe {
-            if let Some(r) = rect {
-                let z = if top_z { HWND_TOP } else { null_mut() };
-                let mut flags = SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS;
-                if !top_z {
-                    flags |= SWP_NOZORDER;
+            unsafe {
+                ShowWindow(self.splitter, SW_HIDE);
+                ShowWindow(self.search, SW_HIDE);
+                ShowWindow(self.cmd_tree, SW_HIDE);
+                for btn in self.side_btns.iter().chain(self.cmd_toolbar.iter()) {
+                    ShowWindow(*btn, SW_HIDE);
                 }
-                SetWindowPos(hwnd, z, r.left, r.top, r.width().max(1), r.height().max(1), flags);
-                InvalidateRect(hwnd, null(), 0);
-            } else {
-                ShowWindow(hwnd, SW_HIDE);
             }
+            0
+        } else {
+            let side_w = dp(dpi, self.sidebar_width).clamp(d(160), (w - d(200)).max(d(160)));
+            let split_w = d(4);
+            let avail_w = (side_w - d(8)).max(d(40));
+            let gap = d(3);
+
+            // Row 1: +Session / +Folder / Edit / Del
+            let row1_y = body_y + d(4);
+            let row1_h = d(24);
+            let side_labels = ["+Session", "+Folder", "Edit", "Del"];
+            let mut desired: Vec<i32> = side_labels
+                .iter()
+                .map(|s| self.measure_ui(s) + d(12))
+                .collect();
+            let total_w: i32 =
+                desired.iter().sum::<i32>() + gap * (side_labels.len() as i32 - 1);
+            if total_w > avail_w && total_w > 0 {
+                let target_sum = (avail_w - gap * (side_labels.len() as i32 - 1)).max(d(40));
+                let raw_sum: i32 = desired.iter().sum();
+                if raw_sum > 0 {
+                    for bw in &mut desired {
+                        *bw = (*bw * target_sum / raw_sum).max(d(24));
+                    }
+                }
+            } else if total_w < avail_w {
+                let extra = avail_w - total_w;
+                let per = extra / side_labels.len() as i32;
+                for bw in &mut desired {
+                    *bw += per;
+                }
+            }
+            let mut sx = d(4);
+            for (i, btn) in self.side_btns.iter().enumerate() {
+                let bw = if i + 1 == self.side_btns.len() {
+                    (d(4) + avail_w - sx).max(d(24))
+                } else {
+                    desired[i]
+                };
+                unsafe {
+                    ShowWindow(*btn, SW_SHOW);
+                    SetWindowPos(
+                        *btn,
+                        null_mut(),
+                        sx,
+                        row1_y,
+                        bw,
+                        row1_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                }
+                sx += bw + gap;
+            }
+
+            // Row 2: Flat command icon toolbar directly beneath Row 1
+            let row2_y = row1_y + row1_h + d(3);
+            let icon_h = d(24);
+            let n = self.cmd_toolbar.len() as i32;
+            let igap = d(2);
+            let extra_sep = d(6);
+            let total_gaps = igap * (n - 1) + extra_sep * 3;
+            let bw = ((avail_w - total_gaps) / n).clamp(d(20), d(34));
+            let mut ix = d(4);
+            for (i, btn) in self.cmd_toolbar.iter().enumerate() {
+                unsafe {
+                    ShowWindow(*btn, SW_SHOW);
+                    SetWindowPos(
+                        *btn,
+                        null_mut(),
+                        ix,
+                        row2_y,
+                        bw,
+                        icon_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                }
+                ix += bw + igap;
+                if matches!(i, 0 | 1 | 4) {
+                    ix += extra_sep;
+                }
+            }
+
+            // Row 3: Shared search box
+            let search_y = row2_y + icon_h + d(4);
+            let search_h = d(22);
+
+            // Row 4: Unified tree (sessions on top, Command Manager below)
+            let tree_y = search_y + search_h + d(4);
+            let tree_h = (body_y + body_h - tree_y - d(4)).max(1);
+
+            unsafe {
+                ShowWindow(self.search, SW_SHOW);
+                ShowWindow(self.cmd_tree, SW_SHOW);
+                ShowWindow(self.splitter, SW_SHOW);
+                SetWindowPos(
+                    self.search,
+                    null_mut(),
+                    d(4),
+                    search_y,
+                    avail_w,
+                    search_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+                SetWindowPos(
+                    self.cmd_tree,
+                    null_mut(),
+                    d(4),
+                    tree_y,
+                    avail_w,
+                    tree_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+                SetWindowPos(
+                    self.splitter,
+                    null_mut(),
+                    side_w,
+                    body_y,
+                    split_w,
+                    body_h,
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                );
+            }
+            self.update_sidebar_toolbar_states();
+            side_w + split_w
         };
 
-        place_rect(self.left_strip, lay.left_strip, false);
-        place_rect(self.splitter, lay.split, false);
-        place_rect(self.sess_pane, lay.sess_pane, lay.sess_is_flyout);
-        place_rect(self.cmd_pane, lay.cmd_pane, lay.cmd_is_flyout);
-
-        if let Some(r) = lay.sess_pane {
-            self.layout_session_pane_children(r.width(), r.height());
-        }
-        if let Some(r) = lay.cmd_pane {
-            self.layout_cmd_pane_children(r.width(), r.height());
-        }
-
-        let right = lay.center_left;
-        let right_w = (lay.center_right - lay.center_left).max(1);
-        let term_w = lay.term_w;
+        let right_w = (w - right).max(1);
+        let any_docked = self.notes_docked || self.ai_docked;
+        let (term_w, notes_split_x, notes_split_w, notes_dock_x) = if any_docked {
+            let nsw = d(6);
+            let dock_w = dp(dpi, self.notes_dock_width)
+                .clamp(d(240), (right_w - d(160) - nsw).max(d(240)));
+            let tw = (right_w - dock_w - nsw).max(d(120));
+            (tw, Some(right + tw), nsw, right + tw + nsw)
+        } else {
+            (right_w, None, 0, w)
+        };
         let avail_h = body_h - tab_h;
         let cmd_split_h = if self.cmd_bar_visible && avail_h > d(140) {
             d(6)
@@ -1186,9 +1148,9 @@ impl App {
         };
         let term_h = (avail_h - cmd_split_h - cmd_h).max(1);
         self.notes_dock_rect = RECT {
-            left: lay.notes_dock_x,
+            left: notes_dock_x,
             top: body_y,
-            right: lay.center_right,
+            right: w,
             bottom: body_y + tab_h + term_h,
         };
         unsafe {
@@ -1210,14 +1172,14 @@ impl App {
                 term_h,
                 SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
             );
-            if let Some(ns) = lay.notes_split {
+            if let Some(nsx) = notes_split_x {
                 ShowWindow(self.notes_splitter, SW_SHOW);
                 SetWindowPos(
                     self.notes_splitter,
                     null_mut(),
-                    ns.left,
+                    nsx,
                     body_y,
-                    ns.width(),
+                    notes_split_w,
                     tab_h + term_h,
                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
                 );
@@ -1252,28 +1214,6 @@ impl App {
                 ShowWindow(self.cmd_send, SW_HIDE);
                 ShowWindow(self.cmd_clear, SW_HIDE);
             }
-            // Keep any active flyout strictly on top of terminal, tabs, and docked panes.
-            if lay.sess_is_flyout {
-                SetWindowPos(
-                    self.sess_pane,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            } else if lay.cmd_is_flyout {
-                SetWindowPos(
-                    self.cmd_pane,
-                    HWND_TOP,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
-            }
             MoveWindow(self.group_combo, d(6), q_y + d(4), d(110), d(220), 1);
         }
         let mut qx = d(122);
@@ -1283,8 +1223,6 @@ impl App {
             unsafe { MoveWindow(*btn, qx, q_y + d(4), bw, d(24), 1) };
             qx += bw + d(4);
         }
-        let manage = d(4);
-        let _ = manage;
         let mut bx = qx + d(6);
         let mut by = q_y + d(4);
         for (btn, id) in &self.quick_btns {
@@ -1305,7 +1243,6 @@ impl App {
         }
         self.measure_font();
         self.sync_term_grid(false);
-        self.last_layout = Some(lay);
         self.refresh_status();
         self.sync_docked_notes();
         invalidate(self.term);
@@ -1327,385 +1264,6 @@ impl App {
             dialogs::sync_docked_notes(r.left, r.top, rw, rh);
         } else {
             dialogs::sync_docked_ai(r.left, r.top, rw, rh);
-        }
-    }
-
-    fn layout_session_pane_children(&self, pw: i32, ph: i32) {
-        let d = |v: i32| dp(self.dpi, v);
-        let title_h = panes_ui::title_bar_height(self.dpi);
-        let avail_w = (pw - d(8)).max(d(40));
-        let gap = d(3);
-        let pane_y = title_h + d(4);
-        let side_labels = ["+Session", "+Folder", "Edit", "Del"];
-        let text_ws: Vec<i32> = side_labels.iter().map(|l| self.measure_ui(l)).collect();
-        let total_for = |pad: i32| -> i32 {
-            text_ws.iter().map(|w| *w + pad).sum::<i32>() + gap * (side_labels.len() as i32 - 1)
-        };
-        let btn_h = d(22);
-        let btn_area_h = if total_for(d(14)) <= avail_w || total_for(d(8)) <= avail_w {
-            let pad = if total_for(d(14)) <= avail_w { d(14) } else { d(8) };
-            let mut sx = d(4);
-            for (btn, tw) in self.side_btns.iter().zip(text_ws.iter()) {
-                unsafe {
-                    ShowWindow(*btn, SW_SHOW);
-                    SetWindowPos(
-                        *btn,
-                        null_mut(),
-                        sx,
-                        pane_y,
-                        *tw + pad,
-                        btn_h,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                    );
-                }
-                sx += *tw + pad + gap;
-            }
-            btn_h
-        } else {
-            let half_w = ((avail_w - gap) / 2).max(d(20));
-            let right_w = (avail_w - gap - half_w).max(d(20));
-            let row_gap = d(4);
-            for (i, btn) in self.side_btns.iter().enumerate() {
-                let row = (i / 2) as i32;
-                let col = (i % 2) as i32;
-                let bx = d(4) + if col == 0 { 0 } else { half_w + gap };
-                let bw = if col == 0 { half_w } else { right_w };
-                let by = pane_y + row * (btn_h + row_gap);
-                unsafe {
-                    ShowWindow(*btn, SW_SHOW);
-                    SetWindowPos(
-                        *btn,
-                        null_mut(),
-                        bx,
-                        by,
-                        bw,
-                        btn_h,
-                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                    );
-                }
-            }
-            btn_h * 2 + row_gap
-        };
-        let search_y = pane_y + btn_area_h + d(4);
-        let tree_y = search_y + d(22) + d(4);
-        let tree_h = (ph - tree_y - d(4)).max(1);
-        unsafe {
-            ShowWindow(self.search, SW_SHOW);
-            ShowWindow(self.tree, SW_SHOW);
-            SetWindowPos(
-                self.search,
-                null_mut(),
-                d(4),
-                search_y,
-                avail_w,
-                d(22),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-            SetWindowPos(
-                self.tree,
-                null_mut(),
-                d(4),
-                tree_y,
-                avail_w,
-                tree_h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-            RedrawWindow(
-                self.sess_pane,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN,
-            );
-        }
-    }
-
-    fn layout_cmd_pane_children(&self, pw: i32, ph: i32) {
-        let d = |v: i32| dp(self.dpi, v);
-        let title_h = panes_ui::title_bar_height(self.dpi);
-        let avail_w = (pw - d(8)).max(d(40));
-        let pane_y = title_h + d(4);
-        let icon_h = d(24);
-        let n = self.cmd_toolbar.len() as i32;
-        let igap = d(2);
-        let extra_sep = d(4);
-        let total_gaps = igap * (n - 1) + extra_sep * 3;
-        let bw = ((avail_w - total_gaps) / n).clamp(d(20), d(34));
-        let mut ix = d(4);
-        for (i, btn) in self.cmd_toolbar.iter().enumerate() {
-            unsafe {
-                ShowWindow(*btn, SW_SHOW);
-                SetWindowPos(
-                    *btn,
-                    null_mut(),
-                    ix,
-                    pane_y,
-                    bw,
-                    icon_h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                );
-            }
-            ix += bw + igap;
-            if matches!(i, 0 | 1 | 4) {
-                ix += extra_sep;
-            }
-        }
-        let filter_y = pane_y + icon_h + d(4);
-        let tree_y = filter_y + d(22) + d(4);
-        let tree_h = (ph - tree_y - d(4)).max(1);
-        unsafe {
-            ShowWindow(self.cmd_filter, SW_SHOW);
-            ShowWindow(self.cmd_tree, SW_SHOW);
-            SetWindowPos(
-                self.cmd_filter,
-                null_mut(),
-                d(4),
-                filter_y,
-                avail_w,
-                d(22),
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-            SetWindowPos(
-                self.cmd_tree,
-                null_mut(),
-                d(4),
-                tree_y,
-                avail_w,
-                tree_h,
-                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-            );
-            RedrawWindow(
-                self.cmd_pane,
-                null(),
-                null_mut(),
-                RDW_INVALIDATE | RDW_ALLCHILDREN,
-            );
-        }
-        self.update_cmd_toolbar_state();
-    }
-
-    pub(super) fn is_pane_pinned(&self, pane: PaneId) -> bool {
-        self.pane_cfg.is_pinned(pane)
-    }
-
-    pub(super) fn cmd_toolbar_buttons(&self) -> &[HWND] {
-        &self.cmd_toolbar
-    }
-
-    pub(super) fn cmd_pane_hwnd(&self) -> HWND {
-        self.cmd_pane
-    }
-
-    fn pane_title_hover(&self, pane: PaneId) -> panes_ui::TitleHit {
-        match pane {
-            PaneId::Sessions => self.sess_title_hover,
-            PaneId::Commands => self.cmd_title_hover,
-        }
-    }
-
-    fn set_pane_title_hover(&mut self, pane: PaneId, hit: panes_ui::TitleHit) {
-        match pane {
-            PaneId::Sessions => self.sess_title_hover = hit,
-            PaneId::Commands => self.cmd_title_hover = hit,
-        }
-    }
-
-    pub(super) fn on_strip_hover(&mut self, pane: Option<PaneId>) {
-        match pane {
-            Some(p) => {
-                if self.flyout_pane == Some(p) {
-                    self.flyout_hover_target = None;
-                    self.flyout_leave_tick = None;
-                } else if self.flyout_hover_target.map(|(cur, _)| cur) != Some(p) {
-                    self.flyout_hover_target = Some((p, self.tick));
-                }
-            }
-            None => {
-                self.flyout_hover_target = None;
-            }
-        }
-    }
-
-    pub(super) fn show_flyout(&mut self, pane: PaneId) {
-        let can_show = !self.sidebar_collapsed && self.pane_cfg.is_auto_hidden(pane);
-        if !can_show {
-            return;
-        }
-        self.flyout_hover_target = None;
-        self.flyout_leave_tick = None;
-        if self.flyout_pane == Some(pane) {
-            return;
-        }
-        self.flyout_pane = Some(pane);
-        self.update_flyout_windows();
-    }
-
-    pub(super) fn toggle_flyout(&mut self, pane: PaneId) {
-        if self.flyout_pane == Some(pane) {
-            self.hide_flyout();
-        } else {
-            self.show_flyout(pane);
-        }
-    }
-
-    pub(super) fn hide_flyout(&mut self) {
-        self.flyout_hover_target = None;
-        self.flyout_leave_tick = None;
-        if self.flyout_pane.is_none() {
-            return;
-        }
-        self.flyout_pane = None;
-        cmdtree::hide_tip(self);
-        self.update_flyout_windows();
-    }
-
-    /// Shows/hides flyout overlay windows WITHOUT resizing or redrawing the terminal grid.
-    fn update_flyout_windows(&mut self) {
-        if self.hwnd.is_null() {
-            return;
-        }
-        let mut rc: RECT = unsafe { zeroed() };
-        unsafe { GetClientRect(self.hwnd, &mut rc) };
-        let w = rc.right - rc.left;
-        let h = rc.bottom - rc.top;
-        let d = |v: i32| dp(self.dpi, v);
-        let tool_h = d(36);
-        let status_h = d(24);
-        let tab_h = d(28);
-        let q_h = self.quick_bar_height(w);
-        let body_y = tool_h;
-        let body_h = (h - status_h - q_h - body_y).max(d(40));
-        let lay = compute_layout(&LayoutInput {
-            width: w,
-            body_y,
-            body_h,
-            tab_h,
-            dpi: self.dpi,
-            sidebar_collapsed: self.sidebar_collapsed,
-            pinned: self.pane_cfg.pinned,
-            cmd_visible: self.pane_cfg.cmd_visible,
-            pane_width: self.pane_cfg.width,
-            notes_or_ai_docked: self.notes_docked || self.ai_docked,
-            notes_dock_width: self.notes_dock_width,
-            flyout: self.flyout_pane,
-        });
-        unsafe {
-            if !self.pane_cfg.is_pinned(PaneId::Sessions) {
-                if let Some(r) = lay.sess_pane {
-                    SetWindowPos(
-                        self.sess_pane,
-                        HWND_TOP,
-                        r.left,
-                        r.top,
-                        r.width().max(1),
-                        r.height().max(1),
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                    );
-                    self.layout_session_pane_children(r.width(), r.height());
-                    BringWindowToTop(self.sess_pane);
-                } else {
-                    ShowWindow(self.sess_pane, SW_HIDE);
-                }
-            }
-            if !self.pane_cfg.is_pinned(PaneId::Commands) {
-                if let Some(r) = lay.cmd_pane {
-                    SetWindowPos(
-                        self.cmd_pane,
-                        HWND_TOP,
-                        r.left,
-                        r.top,
-                        r.width().max(1),
-                        r.height().max(1),
-                        SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOCOPYBITS,
-                    );
-                    self.layout_cmd_pane_children(r.width(), r.height());
-                    BringWindowToTop(self.cmd_pane);
-                } else {
-                    ShowWindow(self.cmd_pane, SW_HIDE);
-                }
-            }
-            if !self.left_strip.is_null() {
-                InvalidateRect(self.left_strip, null(), 0);
-            }
-        }
-    }
-
-    fn tick_flyout(&mut self) {
-        // 1. Hover-to-open (~250ms = 8 ticks at 33ms).
-        if let Some((pane, start_tick)) = self.flyout_hover_target {
-            let strip = self.left_strip;
-            let mut pt: POINT = unsafe { zeroed() };
-            let mut srect: RECT = unsafe { zeroed() };
-            let over_strip = unsafe {
-                GetCursorPos(&mut pt) != 0
-                    && !strip.is_null()
-                    && IsWindowVisible(strip) != 0
-                    && GetWindowRect(strip, &mut srect) != 0
-                    && pt.x >= srect.left
-                    && pt.x < srect.right
-                    && pt.y >= srect.top
-                    && pt.y < srect.bottom
-            };
-            if !over_strip {
-                self.flyout_hover_target = None;
-            } else if self.tick.wrapping_sub(start_tick) >= 8 {
-                self.show_flyout(pane);
-            }
-        }
-
-        // 2. Auto-hide when mouse leaves flyout + strip after short delay (~400ms = 12 ticks).
-        let Some(active_pane) = self.flyout_pane else {
-            self.flyout_leave_tick = None;
-            return;
-        };
-        unsafe {
-            if self.menu_active
-                || IsWindowEnabled(self.hwnd) == 0
-                || self.cmd_tree_state.dragging
-                || self.cmd_tree_state.sb_dragging
-            {
-                self.flyout_leave_tick = None;
-                return;
-            }
-            let focus = GetFocus();
-            let typing_in_filter = match active_pane {
-                PaneId::Sessions => focus == self.search,
-                PaneId::Commands => focus == self.cmd_filter,
-            };
-            if typing_in_filter {
-                self.flyout_leave_tick = None;
-                return;
-            }
-            let pane_hwnd = match active_pane {
-                PaneId::Sessions => self.sess_pane,
-                PaneId::Commands => self.cmd_pane,
-            };
-            let strip_hwnd = self.left_strip;
-            let mut pt: POINT = zeroed();
-            if GetCursorPos(&mut pt) == 0 {
-                return;
-            }
-            let margin = dp(self.dpi, 4);
-            let in_hwnd = |h: HWND| -> bool {
-                if h.is_null() || IsWindowVisible(h) == 0 {
-                    return false;
-                }
-                let mut r: RECT = zeroed();
-                if GetWindowRect(h, &mut r) == 0 {
-                    return false;
-                }
-                pt.x >= r.left - margin
-                    && pt.x <= r.right + margin
-                    && pt.y >= r.top - margin
-                    && pt.y <= r.bottom + margin
-            };
-            if in_hwnd(pane_hwnd) || in_hwnd(strip_hwnd) {
-                self.flyout_leave_tick = None;
-            } else {
-                let start = *self.flyout_leave_tick.get_or_insert(self.tick);
-                if self.tick.wrapping_sub(start) >= 12 {
-                    self.hide_flyout();
-                }
-            }
         }
     }
 
@@ -1775,7 +1333,6 @@ impl App {
             self.refresh_tftp_dialog();
         }
         cmdtree::tick_tip(self);
-        self.tick_flyout();
     }
 
     fn drain_backend(&mut self) {
@@ -1875,12 +1432,7 @@ impl App {
     fn on_command(&mut self, id: i32, code: u32) -> Deferred {
         if id == ID_SEARCH && code == EN_CHANGE {
             self.sidebar_filter = get_text(self.search);
-            self.rebuild_tree();
-            return Deferred::None;
-        }
-        if id == ID_CM_FILTER && code == EN_CHANGE {
-            self.cmd_filter_text = get_text(self.cmd_filter);
-            self.rebuild_cmd_tree();
+            self.rebuild_sidebar_tree();
             return Deferred::None;
         }
         if id == ID_THEME && code == CBN_SELCHANGE {
@@ -1959,48 +1511,12 @@ impl App {
             ID_SIDEBAR => {
                 self.sidebar_collapsed = !self.sidebar_collapsed;
                 self.config.sidebar_collapsed = self.sidebar_collapsed;
-                if self.sidebar_collapsed {
-                    self.flyout_pane = None;
-                }
                 self.layout();
                 Deferred::None
             }
-            ID_VIEW_CMD_MGR => {
-                let shown = self.pane_cfg.toggle_cmd_visible();
-                self.flyout_pane = None;
-                if shown {
-                    self.sidebar_collapsed = false;
-                    self.config.sidebar_collapsed = false;
-                    // Reveal it: pinned in the column, otherwise as a flyout.
-                    if !self.pane_cfg.is_pinned(PaneId::Commands) {
-                        self.flyout_pane = Some(PaneId::Commands);
-                        self.flyout_leave_tick = None;
-                    }
-                }
-                self.save_pane_config();
-                self.layout();
-                Deferred::None
-            }
-            ID_SESS_PIN => {
-                self.pane_cfg.toggle_pin(PaneId::Sessions);
-                self.flyout_pane = None;
-                self.save_pane_config();
-                self.layout();
-                Deferred::None
-            }
-            ID_CMD_PIN => {
-                self.pane_cfg.toggle_pin(PaneId::Commands);
-                self.flyout_pane = None;
-                self.save_pane_config();
-                self.layout();
-                Deferred::None
-            }
-            ID_VIEW_SESS_MGR => {
-                self.sidebar_collapsed = false;
-                self.config.sidebar_collapsed = false;
-                self.layout();
-                if !self.pane_cfg.is_pinned(PaneId::Sessions) {
-                    self.show_flyout(PaneId::Sessions);
+            ID_SESS_CTX_CONNECT => {
+                if let Some(TreeRef::Session(id)) = self.selected_tree.clone() {
+                    self.connect_session(&id);
                 }
                 Deferred::None
             }
@@ -2026,7 +1542,7 @@ impl App {
             ID_DATA => Deferred::Data,
             ID_TFTP => Deferred::Tftp,
             ID_CREDS => Deferred::Creds,
-            ID_MACVAULT => Deferred::MacVault,
+            ID_MACVAULT | ID_MACVAULT_BTN => Deferred::MacVault,
             ID_MACVAULT_TOGGLE => {
                 let next = !self.onu_vault_enabled();
                 self.set_onu_vault_enabled(next);
@@ -2163,78 +1679,8 @@ impl App {
         }
     }
 
-    fn on_notify(&mut self, lparam: LPARAM) {
-        let hdr = unsafe { &*(lparam as *const NMHDR) };
-        if hdr.hwndFrom != self.tree {
-            return;
-        }
-        if hdr.code == NM_DBLCLK || hdr.code == NM_RETURN {
-            let selected = self.selected_tree.clone().or_else(|| self.tree_selection());
-            if let Some(TreeRef::Session(id)) = selected {
-                if self.flyout_pane == Some(PaneId::Sessions) {
-                    self.hide_flyout();
-                }
-                self.connect_session(&id);
-                schedule_focus_terminal(self.hwnd);
-            }
-        } else if hdr.code == TVN_SELCHANGEDW {
-            self.selected_tree = self.tree_selection();
-        }
-    }
-
-    fn tree_selection(&self) -> Option<TreeRef> {
-        unsafe {
-            let item = SendMessageW(self.tree, TVM_GETNEXTITEM, TVGN_CARET as usize, 0);
-            if item == 0 {
-                return None;
-            }
-            let mut tv: TVITEMW = zeroed();
-            tv.mask = TVIF_PARAM | TVIF_HANDLE;
-            tv.hItem = item;
-            SendMessageW(self.tree, TVM_GETITEMW, 0, &mut tv as *mut _ as isize);
-            self.tree_refs.get(tv.lParam as usize).cloned()
-        }
-    }
-
     fn rebuild_tree(&mut self) {
-        unsafe { SendMessageW(self.tree, TVM_DELETEITEM, 0, TVI_ROOT) };
-        self.tree_refs.clear();
-        let nodes = build_sidebar(
-            &self.store.folders,
-            &self.store.sessions,
-            &self.sidebar_filter,
-        );
-        self.insert_nodes(TVI_ROOT, &nodes);
-    }
-
-    fn insert_nodes(&mut self, parent: HTREEITEM, nodes: &[SidebarNode]) {
-        for node in nodes {
-            match node {
-                SidebarNode::Folder { id, name, children } => {
-                    let item = self.insert_tree(parent, name, TreeRef::Folder(id.clone()));
-                    self.insert_nodes(item, children);
-                    unsafe { SendMessageW(self.tree, TVM_EXPAND, TVE_EXPAND as usize, item) };
-                }
-                SidebarNode::Session { id, label } => {
-                    self.insert_tree(parent, label, TreeRef::Session(id.clone()));
-                }
-            }
-        }
-    }
-
-    fn insert_tree(&mut self, parent: HTREEITEM, label: &str, refer: TreeRef) -> HTREEITEM {
-        let index = self.tree_refs.len();
-        self.tree_refs.push(refer);
-        let mut text = wide_z(label);
-        unsafe {
-            let mut ins: TVINSERTSTRUCTW = zeroed();
-            ins.hParent = parent;
-            ins.hInsertAfter = TVI_LAST;
-            ins.Anonymous.item.mask = TVIF_TEXT | TVIF_PARAM;
-            ins.Anonymous.item.pszText = text.as_mut_ptr();
-            ins.Anonymous.item.lParam = index as isize;
-            SendMessageW(self.tree, TVM_INSERTITEMW, 0, &ins as *const _ as isize)
-        }
+        self.rebuild_sidebar_tree();
     }
 
     fn rebuild_tabs(&mut self) {
@@ -2842,7 +2288,7 @@ impl App {
     }
 
     fn delete_selected(&mut self) {
-        let Some(selected) = self.selected_tree.clone().or_else(|| self.tree_selection()) else {
+        let Some(selected) = self.selected_tree.clone() else {
             self.set_status("Select a session or folder");
             return;
         };
@@ -2871,8 +2317,9 @@ impl App {
                 let _ = self.store.save_sessions();
             }
         }
+        self.selected_row = None;
         self.selected_tree = None;
-        self.rebuild_tree();
+        self.rebuild_sidebar_tree();
     }
 
     fn delete_button(&mut self) {
@@ -3015,8 +2462,7 @@ impl App {
             let enc = tab.session.encoding.clone();
             tab.vault.reset(&enc);
         }
-        self.rebuild_tree();
-        self.rebuild_cmd_tree();
+        self.rebuild_sidebar_tree();
         self.fill_group_combo();
         self.rebuild_quick_buttons();
         self.layout();
@@ -3029,28 +2475,94 @@ impl App {
     }
 
     fn activate_cmd_filter(&mut self) {
-        if !self.pane_cfg.cmd_visible {
-            self.pane_cfg.cmd_visible = true;
-            self.save_pane_config();
+        if self.sidebar_collapsed {
+            self.sidebar_collapsed = false;
+            self.config.sidebar_collapsed = false;
+            self.layout();
         }
-        self.sidebar_collapsed = false;
-        self.config.sidebar_collapsed = false;
-        if !self.pane_cfg.is_pinned(PaneId::Commands) {
-            self.flyout_pane = Some(PaneId::Commands);
-            self.flyout_leave_tick = None;
-        }
-        self.layout();
         unsafe {
-            SetFocus(self.cmd_filter);
-            SendMessageW(self.cmd_filter, EM_SETSEL, 0, -1);
+            SetFocus(self.search);
+            SendMessageW(self.search, EM_SETSEL, 0, -1);
+        }
+    }
+
+    fn sync_selection_from_row(&mut self) {
+        let kind = self.selected_row.as_deref().and_then(|key| {
+            self.sidebar_rows
+                .iter()
+                .find(|r| r.key == key)
+                .map(|r| r.kind.clone())
+        });
+        match kind {
+            Some(UnifiedRowKind::SessionFolder { id, .. }) => {
+                self.selected_tree = Some(TreeRef::Folder(id));
+                self.selected_cmd = None;
+            }
+            Some(UnifiedRowKind::Session { id }) => {
+                self.selected_tree = Some(TreeRef::Session(id));
+                self.selected_cmd = None;
+            }
+            Some(UnifiedRowKind::CmdFolder { id, .. } | UnifiedRowKind::CmdItem { id, .. }) => {
+                self.selected_tree = None;
+                self.selected_cmd = Some(id);
+            }
+            Some(UnifiedRowKind::CmdRoot { .. }) => {
+                self.selected_tree = None;
+                self.selected_cmd = None;
+            }
+            _ => {
+                self.selected_row = None;
+                self.selected_tree = None;
+                self.selected_cmd = None;
+            }
+        }
+    }
+
+    pub(super) fn select_sidebar_row(&mut self, key: Option<String>) {
+        self.selected_row = key;
+        self.sync_selection_from_row();
+        self.update_sidebar_toolbar_states();
+        if !self.cmd_tree.is_null() {
+            invalidate(self.cmd_tree);
         }
     }
 
     pub(super) fn select_cmd_node(&mut self, id: Option<String>) {
-        self.selected_cmd = id;
-        self.update_cmd_toolbar_state();
+        match id {
+            Some(cid) => {
+                self.cmd_root_expanded = true;
+                let key = match find_node(&self.store.commands.items, &cid) {
+                    Some(CommandNode::Folder { .. }) => key_for_cmd_folder(&cid),
+                    _ => key_for_cmd_item(&cid),
+                };
+                self.selected_row = Some(key);
+                self.selected_cmd = Some(cid);
+                self.selected_tree = None;
+            }
+            None => {
+                self.selected_row = None;
+                self.selected_cmd = None;
+                self.selected_tree = None;
+            }
+        }
+        self.update_sidebar_toolbar_states();
         if !self.cmd_tree.is_null() {
             invalidate(self.cmd_tree);
+        }
+    }
+
+    pub(super) fn update_sidebar_toolbar_states(&self) {
+        self.update_cmd_toolbar_state();
+        let has_sess = self.selected_tree.is_some();
+        for (i, btn) in self.side_btns.iter().enumerate() {
+            let enabled = match i {
+                2 | 3 => has_sess, // Edit, Del
+                _ => true,         // +Session, +Folder
+            };
+            unsafe {
+                EnableWindow(*btn, if enabled { 1 } else { 0 });
+                InvalidateRect(*btn, null(), 0);
+            }
         }
     }
 
@@ -3079,25 +2591,32 @@ impl App {
         }
     }
 
-    pub(super) fn rebuild_cmd_tree(&mut self) {
-        self.cmd_rows = flatten_filtered(&self.store.commands.items, &self.cmd_filter_text);
-        if let Some(sel) = self.selected_cmd.as_deref() {
-            if !self.cmd_rows.iter().any(|r| r.id == sel) {
-                self.selected_cmd = None;
-            }
-        }
+    pub(super) fn rebuild_sidebar_tree(&mut self) {
+        self.sidebar_rows = build_unified_rows(
+            &self.store.folders,
+            &self.store.sessions,
+            &self.collapsed_session_folders,
+            &self.store.commands.items,
+            self.cmd_root_expanded,
+            &self.sidebar_filter,
+        );
+        self.sync_selection_from_row();
         cmdtree::clamp_scroll(self);
-        self.update_cmd_toolbar_state();
+        self.update_sidebar_toolbar_states();
         if !self.cmd_tree.is_null() {
             invalidate(self.cmd_tree);
         }
     }
 
+    pub(super) fn rebuild_cmd_tree(&mut self) {
+        self.rebuild_sidebar_tree();
+    }
+
     pub(super) fn cmd_drop_move(&mut self, src_id: &str, target: DropTarget) {
         if move_node(&mut self.store.commands.items, src_id, target) {
             let _ = self.store.save_commands();
-            self.selected_cmd = Some(src_id.to_string());
-            self.rebuild_cmd_tree();
+            self.select_cmd_node(Some(src_id.to_string()));
+            self.rebuild_sidebar_tree();
             cmdtree::ensure_selected_visible(self);
         }
     }
@@ -3136,8 +2655,8 @@ impl App {
                 self.cmd_clipboard = None;
             }
             let _ = self.store.save_commands();
-            self.selected_cmd = Some(new_id);
-            self.rebuild_cmd_tree();
+            self.select_cmd_node(Some(new_id));
+            self.rebuild_sidebar_tree();
             cmdtree::ensure_selected_visible(self);
         } else if clip.is_cut {
             self.set_status("无法将文件夹移动到自身或其子文件夹内");
@@ -3317,13 +2836,46 @@ impl App {
                 }
             }
         }
-        if self.flyout_pane == Some(PaneId::Commands) {
-            self.hide_flyout();
-        }
         self.focus_terminal_now();
     }
 
     pub(super) fn popup_cmd_context(&mut self, pt: POINT) {
+        if let Some(sess_ref) = self.selected_tree.clone() {
+            unsafe {
+                self.menu_labels.clear();
+                let menu = CreatePopupMenu();
+                match sess_ref {
+                    TreeRef::Session(_) => {
+                        append_menu(menu, ID_SESS_CTX_CONNECT, "连接会话", &mut self.menu_labels);
+                        append_separator(menu);
+                        append_menu(menu, ID_EDIT, "编辑...", &mut self.menu_labels);
+                        append_menu(menu, ID_DELETE, "删除", &mut self.menu_labels);
+                        append_separator(menu);
+                        append_menu(menu, ID_ADD_SESSION, "新建会话...", &mut self.menu_labels);
+                        append_menu(menu, ID_ADD_FOLDER, "新建文件夹...", &mut self.menu_labels);
+                    }
+                    TreeRef::Folder(_) => {
+                        append_menu(menu, ID_ADD_SESSION, "新建会话...", &mut self.menu_labels);
+                        append_menu(menu, ID_ADD_FOLDER, "新建文件夹...", &mut self.menu_labels);
+                        append_separator(menu);
+                        append_menu(menu, ID_EDIT, "编辑...", &mut self.menu_labels);
+                        append_menu(menu, ID_DELETE, "删除", &mut self.menu_labels);
+                    }
+                }
+                TrackPopupMenu(
+                    menu,
+                    TPM_LEFTALIGN | TPM_TOPALIGN,
+                    pt.x,
+                    pt.y,
+                    0,
+                    self.hwnd,
+                    null(),
+                );
+                DestroyMenu(menu);
+                self.menu_labels.clear();
+            }
+            return;
+        }
         let sel_node = self
             .selected_cmd
             .as_deref()
@@ -3377,7 +2929,6 @@ impl App {
                 append_menu(menu, ID_CM_CTX_DEL, "删除	Del", &mut self.menu_labels);
                 append_menu(menu, ID_CM_CTX_PROPS, "属性...", &mut self.menu_labels);
             }
-            self.menu_active = true;
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -3387,7 +2938,6 @@ impl App {
                 self.hwnd,
                 null(),
             );
-            self.menu_active = false;
             DestroyMenu(menu);
             self.menu_labels.clear();
         }
@@ -3415,6 +2965,7 @@ impl App {
             "Data",
             tftp,
             "Creds",
+            "Passwords",
             "Notes",
             "Tools",
             "AI",
@@ -3555,12 +3106,20 @@ impl App {
     fn save_config(&mut self) {
         self.config.sidebar_collapsed = self.sidebar_collapsed;
         self.config.quick_button_group = self.quick_group.clone();
-        self.pane_cfg.save_to_extra(&mut self.config.extra);
-        let _ = self.config.save(&self.config_path);
-    }
-
-    pub(super) fn save_pane_config(&mut self) {
-        self.pane_cfg.save_to_extra(&mut self.config.extra);
+        self.config.extra.insert(
+            "sidebarWidth".into(),
+            serde_json::Value::from(self.sidebar_width),
+        );
+        for old_key in [
+            "paneWidth",
+            "panePinned",
+            "cmdMgrVisible",
+            "cmdDock",
+            "sessPinned",
+            "cmdPinned",
+        ] {
+            self.config.extra.remove(old_key);
+        }
         let _ = self.config.save(&self.config_path);
     }
 
@@ -3591,7 +3150,6 @@ impl App {
                 return;
             }
             let old_ui = self.ui_font;
-            let old_vert = self.ui_font_vert;
             self.ui_font_px = ui_px;
             let mut ui_face = w!("Microsoft YaHei UI");
             self.ui_font = create_font(-ui_px.max(11), false, ui_face);
@@ -3608,10 +3166,6 @@ impl App {
                 DeleteObject(self.ui_font as HGDIOBJ);
                 ui_face = w!("Segoe UI");
                 self.ui_font = create_font(-ui_px.max(11), false, ui_face);
-            }
-            self.ui_font_vert = create_rotated_font(-ui_px.max(11), 2700, ui_face);
-            if !old_vert.is_null() {
-                DeleteObject(old_vert as HGDIOBJ);
             }
             self.apply_ui_font();
             dialogs::reapply_ui_font(old_ui, self.ui_font);
@@ -3636,8 +3190,6 @@ impl App {
         }
         for h in [
             self.search,
-            self.tree,
-            self.cmd_filter,
             self.theme_combo,
             self.group_combo,
             self.status,
@@ -3677,6 +3229,30 @@ impl App {
                 let sep_br = CreateSolidBrush(chrome::mix(theme.fg, theme.panel).to_colorref());
                 FillRect(hdc, &sep_rc, sep_br);
                 DeleteObject(sep_br as HGDIOBJ);
+            }
+            // Subtle vertical group separators in the command icon toolbar row
+            if !self.sidebar_collapsed && self.cmd_toolbar.len() >= 6 {
+                let d = |v: i32| dp(self.dpi, v);
+                let line_c = chrome::mix(chrome::mix(theme.fg, theme.panel), theme.panel);
+                let lbr = CreateSolidBrush(line_c.to_colorref());
+                for idx in [0usize, 1, 4] {
+                    let mut brc: RECT = zeroed();
+                    if GetWindowRect(self.cmd_toolbar[idx], &mut brc) != 0 {
+                        let mut pt_tr = POINT { x: brc.right, y: brc.top };
+                        let mut pt_br = POINT { x: brc.right, y: brc.bottom };
+                        ScreenToClient(self.hwnd, &mut pt_tr);
+                        ScreenToClient(self.hwnd, &mut pt_br);
+                        let sx = pt_tr.x + d(4);
+                        let s_rc = RECT {
+                            left: sx,
+                            top: pt_tr.y + d(4),
+                            right: sx + 1,
+                            bottom: (pt_br.y - d(4)).max(pt_tr.y + d(5)),
+                        };
+                        FillRect(hdc, &s_rc, lbr);
+                    }
+                }
+                DeleteObject(lbr as HGDIOBJ);
             }
         }
     }
@@ -3772,12 +3348,7 @@ impl App {
             GetWindowRect(btn, &mut rc);
             self.menu_labels.clear();
             let vault_on = self.onu_vault_enabled();
-            let menu = build_menu(
-                &mut self.menu_labels,
-                vault_on,
-                self.pane_cfg.cmd_visible,
-            );
-            self.menu_active = true;
+            let menu = build_menu(&mut self.menu_labels, vault_on);
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -3787,7 +3358,6 @@ impl App {
                 self.hwnd,
                 null(),
             );
-            self.menu_active = false;
             DestroyMenu(menu);
             self.menu_labels.clear();
             schedule_focus_terminal(self.hwnd);
@@ -3847,26 +3417,6 @@ impl App {
                 &dark as *const i32 as *const _,
                 std::mem::size_of::<i32>() as u32,
             );
-            if !self.tree.is_null() {
-                SendMessageW(
-                    self.tree,
-                    TVM_SETBKCOLOR,
-                    0,
-                    theme.panel.to_colorref() as isize,
-                );
-                SendMessageW(
-                    self.tree,
-                    TVM_SETTEXTCOLOR,
-                    0,
-                    theme.fg.to_colorref() as isize,
-                );
-                SendMessageW(
-                    self.tree,
-                    TVM_SETLINECOLOR,
-                    0,
-                    chrome::mix(theme.fg, theme.panel).to_colorref() as isize,
-                );
-            }
             InvalidateRect(self.hwnd, null(), 1);
             if !self.term.is_null() {
                 InvalidateRect(self.term, null(), 0);
@@ -3884,13 +3434,10 @@ impl App {
                 InvalidateRect(self.notes_splitter, null(), 0);
             }
             for h in [
-                self.sess_pane,
-                self.cmd_pane,
-                self.left_strip,
+                self.search,
                 self.cmd_edit,
                 self.cmd_send,
                 self.cmd_clear,
-                self.cmd_filter,
                 self.cmd_tree,
                 self.cmd_tree_state.tip_hwnd,
             ] {
@@ -4047,21 +3594,15 @@ impl App {
     }
 
     pub(super) fn drag_splitter(&mut self, x: i32) {
-        let left_origin = self
-            .last_layout
-            .as_ref()
-            .and_then(|l| l.left_strip.map(|r| r.right))
-            .unwrap_or(0);
-        let phys = (x - left_origin).max(0);
-        let logical = (phys * 96 / self.dpi.max(1) as i32).clamp(160, 520);
-        if logical != self.pane_cfg.width {
-            self.pane_cfg.width = logical;
+        let logical = (x.max(0) * 96 / self.dpi.max(1) as i32).clamp(160, 520);
+        if logical != self.sidebar_width {
+            self.sidebar_width = logical;
             self.layout();
         }
     }
 
     pub(super) fn save_sidebar_width(&mut self) {
-        self.save_pane_config();
+        self.save_config();
     }
 
     pub(super) fn drag_cmd_splitter(&mut self, y: i32) {
@@ -4101,11 +3642,12 @@ impl App {
         unsafe { GetClientRect(self.hwnd, &mut rc) };
         let w = rc.right - rc.left;
         let d = |v: i32| dp(self.dpi, v);
-        let (center_left, center_right) = self
-            .last_layout
-            .as_ref()
-            .map(|l| (l.center_left, l.center_right))
-            .unwrap_or((0, w));
+        let center_left = if self.sidebar_collapsed {
+            0
+        } else {
+            dp(self.dpi, self.sidebar_width).clamp(d(160), (w - d(200)).max(d(160))) + d(4)
+        };
+        let center_right = w;
         let notes_split_w = d(6);
         let max_phys = (center_right - center_left - notes_split_w - d(160)).max(d(240));
         let desired_phys = (center_right - x - notes_split_w / 2).clamp(d(240), max_phys);
@@ -4224,10 +3766,7 @@ impl App {
                 self.ui_font = null_mut();
                 self.ui_font_px = 0;
             }
-            if !self.ui_font_vert.is_null() {
-                DeleteObject(self.ui_font_vert as HGDIOBJ);
-                self.ui_font_vert = null_mut();
-            }
+
         }
     }
 }
@@ -4285,25 +3824,6 @@ fn dp(dpi: u32, v: i32) -> i32 {
     (v * dpi as i32 + 48) / 96
 }
 
-unsafe fn create_rotated_font(height: i32, escapement: i32, face: PCWSTR) -> HFONT {
-    CreateFontW(
-        height,
-        0,
-        escapement,
-        escapement,
-        FW_NORMAL as i32,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET as u32,
-        OUT_DEFAULT_PRECIS as u32,
-        CLIP_DEFAULT_PRECIS as u32,
-        CLEARTYPE_QUALITY as u32,
-        (DEFAULT_PITCH | FF_SWISS) as u32,
-        face,
-    )
-}
-
 unsafe fn create_font(height: i32, mono: bool, face: PCWSTR) -> HFONT {
     CreateFontW(
         height,
@@ -4344,11 +3864,7 @@ unsafe fn font_face_contains(hwnd: HWND, font: HFONT, needle: &str) -> bool {
     name.contains(&needle.to_lowercase())
 }
 
-unsafe fn build_menu(
-    labels: &mut Vec<String>,
-    onu_vault_on: bool,
-    cmd_visible: bool,
-) -> HMENU {
+unsafe fn build_menu(labels: &mut Vec<String>, onu_vault_on: bool) -> HMENU {
     let bar = CreatePopupMenu();
     let file = CreatePopupMenu();
     append_menu(file, ID_QUICK, "Quick Connect", labels);
@@ -4365,17 +3881,6 @@ unsafe fn build_menu(
     append_menu(session, ID_LOG, "Log...", labels);
     let view = CreatePopupMenu();
     append_menu(view, ID_SIDEBAR, "Toggle Sidebar", labels);
-    append_menu(view, ID_VIEW_SESS_MGR, "会话管理", labels);
-    append_menu(
-        view,
-        ID_VIEW_CMD_MGR,
-        if cmd_visible {
-            "✓ 命令管理"
-        } else {
-            "   命令管理"
-        },
-        labels,
-    );
     append_separator(view);
     append_menu(view, ID_TS, "Toggle Timestamps", labels);
     append_menu(view, ID_CMD_TOGGLE, "Toggle Command Bar", labels);
@@ -4691,10 +4196,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::AddSession => dialogs::session(hwnd, None, false),
         Deferred::AddFolder => dialogs::folder(hwnd, None),
         Deferred::Edit => {
-            let selected = (*ptr)
-                .selected_tree
-                .clone()
-                .or_else(|| (*ptr).tree_selection());
+            let selected = (*ptr).selected_tree.clone();
             match selected {
                 Some(TreeRef::Session(id)) => dialogs::session(hwnd, Some(&id), false),
                 Some(TreeRef::Folder(id)) if is_virtual_folder(&id) => {
@@ -4705,7 +4207,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
             }
         }
         Deferred::Delete => {
-            if (*ptr).selected_tree.is_none() && (*ptr).tree_selection().is_none() {
+            if (*ptr).selected_tree.is_none() {
                 (*ptr).set_status("Select a session or folder");
             } else if confirm(hwnd, "Delete the selected item?") {
                 (*ptr).delete_selected();
@@ -4839,6 +4341,41 @@ impl App {
         }
     }
 
+    /// Status text of the active tab for the password manager, and the
+    /// (MAC, port) to preselect when that tab knows its device MAC.
+    pub(super) fn mac_vault_tab_status(&self) -> (String, Option<(String, u16)>) {
+        let enabled = self.onu_vault_enabled();
+        let Some(tab) = self.active() else {
+            let st = macvault_ui::TabVault::new("utf-8").describe(enabled, false, "");
+            return (st.text, None);
+        };
+        let st = tab.vault.describe(
+            enabled,
+            tab.status == ConnStatus::Connected,
+            &tab.session.protocol,
+        );
+        let text = format!("标签「{}」\r\n{}", tab.session.name, st.text);
+        (text, st.device)
+    }
+
+    /// After an import, refresh every connected tab's stored credentials.
+    pub(super) fn sync_all_vault_sessions(&mut self) {
+        let loaded = matches!(self.vault_state, macvault_ui::VaultState::Loaded(_));
+        if !loaded {
+            return;
+        }
+        for tab in &mut self.tabs {
+            let Some(mac) = tab.vault.mac.clone() else {
+                continue;
+            };
+            let rec = match &self.vault_state {
+                macvault_ui::VaultState::Loaded(v) => v.get(&mac, tab.vault.port).cloned(),
+                _ => None,
+            };
+            tab.vault.session.sync_record(rec);
+        }
+    }
+
     pub(super) fn vault_path(&self) -> std::path::PathBuf {
         self.store.data_dir.join(macvault_ui::VAULT_FILE_NAME)
     }
@@ -4948,11 +4485,31 @@ impl App {
         local: std::net::SocketAddr,
         peer: std::net::SocketAddr,
     ) {
-        if !self.onu_vault_enabled() {
-            return;
-        }
         let port = peer.port();
-        if port != 23 && port != 26 {
+        let endpoints = match (macvault_ui::to_ipv4(local.ip()), macvault_ui::to_ipv4(peer.ip())) {
+            (Some(l), Some(p)) => Some(macvault_ui::MacLookup { mac: None, failure: None, local: l, peer: p }),
+            _ => None,
+        };
+        let skip = if !self.onu_vault_enabled() {
+            Some("自动保存并填充已关闭，本次连接不记录".to_string())
+        } else if port != 23 && port != 26 {
+            Some(format!("端口 {port} 不是 23/26，本次连接不记录"))
+        } else if endpoints.is_none() {
+            Some("连接地址不是 IPv4，无法按 MAC 记录".to_string())
+        } else {
+            self.ensure_vault_loaded();
+            match &self.vault_state {
+                macvault_ui::VaultState::Loaded(_) => None,
+                macvault_ui::VaultState::Broken(e) => Some(format!("密码库无法读取，本次连接不记录：{e}")),
+                macvault_ui::VaultState::Unloaded => Some("密码库未加载，本次连接不记录".to_string()),
+            }
+        };
+        if let Some(reason) = skip {
+            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                let enc = tab.session.encoding.clone();
+                tab.vault.mark_skipped(&enc, reason, endpoints);
+                tab.vault.port = port;
+            }
             return;
         }
         let (Some(local_v4), Some(peer_v4)) = (
@@ -4961,10 +4518,6 @@ impl App {
         ) else {
             return;
         };
-        self.ensure_vault_loaded();
-        if !matches!(self.vault_state, macvault_ui::VaultState::Loaded(_)) {
-            return;
-        }
         let vault_path = self.vault_path();
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
             return;
@@ -4974,17 +4527,18 @@ impl App {
         tab.vault.startup = Some(omnicrt_native::macvault::StartupBuffer::new());
         tab.vault.port = port;
         tab.vault.vault_path = vault_path;
+        tab.vault.lookup_pending = true;
         let gen = tab.vault.generation;
         let tx = self.arp_tx.clone();
         let hwnd_raw = self.hwnd as isize;
         std::thread::Builder::new()
             .name("onu-arp".into())
             .spawn(move || {
-                let mac = macvault_ui::resolve_on_link(local_v4, peer_v4);
+                let lookup = macvault_ui::resolve_on_link(local_v4, peer_v4);
                 let _ = tx.send(macvault_ui::ArpResult {
                     tab_id,
                     generation: gen,
-                    mac,
+                    lookup,
                 });
                 if hwnd_raw != 0 {
                     unsafe {
@@ -5000,6 +4554,13 @@ impl App {
             if !self.onu_vault_enabled() {
                 continue;
             }
+            if !self.tabs.iter().any(|t| {
+                t.id == res.tab_id
+                    && t.status == ConnStatus::Connected
+                    && t.vault.generation == res.generation
+            }) {
+                continue;
+            }
             let current_path = self.vault_path();
             let (port, startup) = {
                 let Some(tab) = self.tabs.iter_mut().find(|t| t.id == res.tab_id) else {
@@ -5013,7 +4574,15 @@ impl App {
                 }
                 (tab.vault.port, tab.vault.startup.take())
             };
-            let Some(mac) = res.mac else {
+            let Some(mac) = res.lookup.mac.clone() else {
+                let hint = format!("ONU 密码：{}", res.lookup.describe());
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == res.tab_id) {
+                    tab.vault.lookup = Some(res.lookup);
+                    tab.vault.lookup_pending = false;
+                }
+                if self.active().map(|t| t.id) == Some(res.tab_id) {
+                    self.set_status(&hint);
+                }
                 continue;
             };
             let stored = match &self.vault_state {
@@ -5028,6 +4597,8 @@ impl App {
                     continue;
                 }
                 tab.vault.mac = Some(mac.clone());
+                tab.vault.lookup = Some(res.lookup);
+                tab.vault.lookup_pending = false;
                 tab.vault.session =
                     omnicrt_native::macvault::LoginSession::new(Some(&mac), port, stored);
                 match startup {

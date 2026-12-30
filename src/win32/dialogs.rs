@@ -125,6 +125,9 @@ const D_MV_PW1: i32 = 211;
 const D_MV_PW2: i32 = 212;
 const D_MV_NOTE: i32 = 213;
 const D_MV_SAVE: i32 = 214;
+const D_MV_IMPORT: i32 = 215;
+const D_MV_EXPORT: i32 = 216;
+const D_MV_CONN: i32 = 217;
 static AI_CFG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
@@ -457,7 +460,7 @@ pub fn cmd_rename(owner: HWND, node_id: &str) {
 }
 
 pub fn mac_vault(owner: HWND) {
-    let mut dlg = open_dialog(owner, "ONU 密码管理", 680, 460);
+    let mut dlg = open_dialog(owner, "ONU 密码管理", 760, 580);
     unsafe {
         build_mac_vault(dlg.hwnd, &mut dlg);
     }
@@ -1394,6 +1397,8 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         D_MV_SAVE => mac_vault_save(dlg),
         D_MV_COPY_L1 => mac_vault_copy(dlg, false),
         D_MV_COPY_L2 => mac_vault_copy(dlg, true),
+        D_MV_IMPORT => mac_vault_transfer(dlg, false),
+        D_MV_EXPORT => mac_vault_transfer(dlg, true),
         D_TOOLS_LAUNCH => {
             launch_current_ext_tool(dlg);
         }
@@ -6566,8 +6571,19 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
     let row_h = d(24);
     let cb_px = d(DIALOG_CHECKBOX_PX);
 
+    // Row 0: active tab connection / MAC / capture status
+    let conn = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "",
+        WS_CHILD | WS_VISIBLE,
+        D_MV_CONN,
+    );
+    MoveWindow(conn, pad, pad, inner_w, d(72), 1);
+
     // Row 1: Search box + Auto-save/fill toggle
-    let y0 = pad;
+    let y0 = pad + d(72) + gap;
     let lbl_search = child(hwnd, inst(), w!("STATIC"), "搜索", WS_CHILD | WS_VISIBLE, 0);
     let search = child(
         hwnd,
@@ -6639,6 +6655,10 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
     MoveWindow(GetDlgItem(hwnd, D_MV_DEL), pad + d(82), btn_y, d(60), btn_h, 1);
     MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L1), pad + d(150), btn_y, d(104), btn_h, 1);
     MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L2), pad + d(262), btn_y, d(104), btn_h, 1);
+    place_button(hwnd, D_MV_IMPORT, "导入…", 0, 0, 72);
+    place_button(hwnd, D_MV_EXPORT, "导出…", 0, 0, 72);
+    MoveWindow(GetDlgItem(hwnd, D_MV_IMPORT), pad + d(374), btn_y, d(72), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_EXPORT), pad + d(454), btn_y, d(72), btn_h, 1);
 
     let show_chk = child(
         hwnd,
@@ -6805,6 +6825,98 @@ unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
         broken: false,
     };
     refresh_mac_vault_list(dlg, true);
+    mac_vault_show_tab_status(dlg, conn, true);
+}
+
+/// Show the active tab's connection, MAC lookup and capture status. On open,
+/// preselect the record for that tab's device, or prefill MAC and port.
+fn mac_vault_show_tab_status(dlg: &mut Dialog, conn: HWND, preselect: bool) {
+    let Some((text, device)) = with_app(dlg.owner).map(|a| a.mac_vault_tab_status()) else {
+        return;
+    };
+    set_text(conn, &text);
+    if !preselect {
+        return;
+    }
+    let Some((mac, port)) = device else {
+        return;
+    };
+    let exists = with_app(dlg.owner)
+        .and_then(|a| a.vault_records_search("").ok())
+        .is_some_and(|v| v.iter().any(|r| r.mac == mac && r.port == port));
+    let Kind::MacVault {
+        search,
+        list,
+        mac: mac_ed,
+        port: port_ed,
+        user,
+        pw1,
+        pw2,
+        note,
+        status,
+        shown_keys,
+        selected_key,
+        broken,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    if *broken {
+        return;
+    }
+    if exists {
+        if !shown_keys.contains(&(mac.clone(), port)) {
+            set_text(*search, "");
+            *selected_key = Some((mac.clone(), port));
+            refresh_mac_vault_list(dlg, true);
+            return;
+        }
+        let status = *status;
+        if let Some(i) = shown_keys.iter().position(|k| *k == (mac.clone(), port)) {
+            unsafe {
+                SendMessageW(*list, LB_SETCURSEL, i, 0);
+            }
+            load_selected_mac_vault(dlg);
+        }
+        set_text(status, &format!("已选中当前连接设备 {}（端口 {}）的记录", mac, port));
+    } else {
+        *selected_key = None;
+        unsafe {
+            SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
+        }
+        set_text(*mac_ed, &mac);
+        set_text(*port_ed, &port.to_string());
+        set_text(*user, "");
+        set_text(*pw1, "");
+        set_text(*pw2, "");
+        set_text(*note, "");
+        set_text(
+            *status,
+            &format!("当前连接设备 {}（端口 {}）还没有记录，可手动填写后保存", mac, port),
+        );
+    }
+}
+
+fn mac_vault_transfer(dlg: &mut Dialog, export: bool) {
+    let result = with_app(dlg.owner).and_then(|app| {
+        if export {
+            super::macvault_ui::export_vault(app, dlg.hwnd)
+        } else {
+            super::macvault_ui::import_vault(app, dlg.hwnd)
+        }
+    });
+    let Some(msg) = result else {
+        return;
+    };
+    if !export {
+        refresh_mac_vault_list(dlg, true);
+    }
+    if let Kind::MacVault { status, broken, .. } = &dlg.kind {
+        if !*broken || export {
+            set_text(*status, &msg);
+        }
+    }
 }
 
 fn refresh_mac_vault_list(dlg: &mut Dialog, sync_editor: bool) {

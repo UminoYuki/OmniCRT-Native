@@ -204,6 +204,204 @@ fn session_matches_filter(session: &SessionConfig, filter: &str) -> bool {
         || session.protocol.to_lowercase().contains(filter)
 }
 
+
+use crate::cmdmgr::{flatten_filtered, CommandAction, CommandNode};
+use std::collections::HashSet;
+
+pub const CMD_ROOT_KEY: &str = "__cmd_root__";
+pub const CMD_EMPTY_HINT_KEY: &str = "__cmd_empty_hint__";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UnifiedRowKind {
+    SessionFolder {
+        id: String,
+        expanded: bool,
+    },
+    Session {
+        id: String,
+    },
+    CmdRoot {
+        expanded: bool,
+    },
+    CmdFolder {
+        id: String,
+        expanded: bool,
+    },
+    CmdItem {
+        id: String,
+        action: CommandAction,
+        description: String,
+    },
+    CmdEmptyHint,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnifiedRow {
+    pub key: String,
+    pub name: String,
+    pub depth: usize,
+    pub kind: UnifiedRowKind,
+}
+
+impl UnifiedRow {
+    pub fn is_selectable(&self) -> bool {
+        !matches!(self.kind, UnifiedRowKind::CmdEmptyHint)
+    }
+
+    pub fn is_folder_like(&self) -> bool {
+        matches!(
+            self.kind,
+            UnifiedRowKind::SessionFolder { .. }
+                | UnifiedRowKind::CmdRoot { .. }
+                | UnifiedRowKind::CmdFolder { .. }
+        )
+    }
+
+    pub fn is_expanded(&self) -> bool {
+        match &self.kind {
+            UnifiedRowKind::SessionFolder { expanded, .. }
+            | UnifiedRowKind::CmdRoot { expanded }
+            | UnifiedRowKind::CmdFolder { expanded, .. } => *expanded,
+            _ => false,
+        }
+    }
+
+    pub fn cmd_id(&self) -> Option<&str> {
+        match &self.kind {
+            UnifiedRowKind::CmdFolder { id, .. } | UnifiedRowKind::CmdItem { id, .. } => {
+                Some(id.as_str())
+            }
+            _ => None,
+        }
+    }
+
+    pub fn description(&self) -> &str {
+        match &self.kind {
+            UnifiedRowKind::CmdItem { description, .. } => description.as_str(),
+            _ => "",
+        }
+    }
+}
+
+pub fn key_for_session_folder(id: &str) -> String {
+    format!("sf:{id}")
+}
+
+pub fn key_for_session(id: &str) -> String {
+    format!("s:{id}")
+}
+
+pub fn key_for_cmd_folder(id: &str) -> String {
+    format!("cf:{id}")
+}
+
+pub fn key_for_cmd_item(id: &str) -> String {
+    format!("c:{id}")
+}
+
+pub fn build_unified_rows(
+    folders: &[FolderConfig],
+    sessions: &[SessionConfig],
+    collapsed_session_folders: &HashSet<String>,
+    commands: &[CommandNode],
+    cmd_root_expanded: bool,
+    filter: &str,
+) -> Vec<UnifiedRow> {
+    let filtering = !filter.trim().is_empty();
+    let mut out = Vec::new();
+    let sess_nodes = build_sidebar(folders, sessions, filter);
+    flatten_session_nodes(&sess_nodes, 0, filtering, collapsed_session_folders, &mut out);
+
+    let root_expanded = filtering || cmd_root_expanded;
+    out.push(UnifiedRow {
+        key: CMD_ROOT_KEY.to_string(),
+        name: "命令管理".to_string(),
+        depth: 0,
+        kind: UnifiedRowKind::CmdRoot {
+            expanded: root_expanded,
+        },
+    });
+
+    if root_expanded {
+        let cmd_rows = flatten_filtered(commands, filter);
+        if cmd_rows.is_empty() {
+            out.push(UnifiedRow {
+                key: CMD_EMPTY_HINT_KEY.to_string(),
+                name: if filtering {
+                    "无匹配命令".to_string()
+                } else {
+                    "暂无命令 · 点上方 + 或右键新建".to_string()
+                },
+                depth: 1,
+                kind: UnifiedRowKind::CmdEmptyHint,
+            });
+        } else {
+            for r in cmd_rows {
+                if r.is_folder {
+                    out.push(UnifiedRow {
+                        key: key_for_cmd_folder(&r.id),
+                        name: r.name,
+                        depth: r.depth + 1,
+                        kind: UnifiedRowKind::CmdFolder {
+                            id: r.id,
+                            expanded: r.expanded,
+                        },
+                    });
+                } else {
+                    out.push(UnifiedRow {
+                        key: key_for_cmd_item(&r.id),
+                        name: r.name,
+                        depth: r.depth + 1,
+                        kind: UnifiedRowKind::CmdItem {
+                            id: r.id,
+                            action: r.action,
+                            description: r.description,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    out
+}
+
+fn flatten_session_nodes(
+    nodes: &[SidebarNode],
+    depth: usize,
+    filtering: bool,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<UnifiedRow>,
+) {
+    for node in nodes {
+        match node {
+            SidebarNode::Folder { id, name, children } => {
+                let expanded = filtering || !collapsed.contains(id);
+                out.push(UnifiedRow {
+                    key: key_for_session_folder(id),
+                    name: name.clone(),
+                    depth,
+                    kind: UnifiedRowKind::SessionFolder {
+                        id: id.clone(),
+                        expanded,
+                    },
+                });
+                if expanded {
+                    flatten_session_nodes(children, depth + 1, filtering, collapsed, out);
+                }
+            }
+            SidebarNode::Session { id, label } => {
+                out.push(UnifiedRow {
+                    key: key_for_session(id),
+                    name: label.clone(),
+                    depth,
+                    kind: UnifiedRowKind::Session { id: id.clone() },
+                });
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -310,5 +508,53 @@ mod tests {
         let tree = build_sidebar(&folders, &sessions, "");
         assert_eq!(child_labels(&tree, "Lab"), vec!["[SSH] Core"]);
         assert!(child_labels(&tree, "Other").is_empty());
+    }
+
+    #[test]
+    fn unified_rows_put_sessions_above_commands_and_show_empty_hint() {
+        let folders = vec![folder("f1", "Lab", "")];
+        let sessions = vec![session("s1", "Core", "f1", "", "10.0.0.1")];
+        let rows = build_unified_rows(&folders, &sessions, &HashSet::new(), &[], true, "");
+        assert_eq!(rows.len(), 4);
+        assert!(matches!(rows[0].kind, UnifiedRowKind::SessionFolder { ref id, expanded: true } if id == "f1"));
+        assert_eq!(rows[0].depth, 0);
+        assert!(matches!(rows[1].kind, UnifiedRowKind::Session { ref id } if id == "s1"));
+        assert_eq!(rows[1].depth, 1);
+        assert!(matches!(rows[2].kind, UnifiedRowKind::CmdRoot { expanded: true }));
+        assert_eq!(rows[2].name, "命令管理");
+        assert!(matches!(rows[3].kind, UnifiedRowKind::CmdEmptyHint));
+        assert!(!rows[3].is_selectable());
+    }
+
+    #[test]
+    fn unified_rows_filter_both_and_expand_collapsed_groups() {
+        let folders = vec![folder("f1", "Lab", "")];
+        let sessions = vec![
+            session("s1", "OLT-1", "f1", "", "10.0.0.1"),
+            session("s2", "Core", "f1", "", "10.0.0.2"),
+        ];
+        let mut collapsed = HashSet::new();
+        collapsed.insert("f1".to_string());
+        let cmds = vec![CommandNode::Command {
+            id: "c1".into(),
+            name: "OLT status".into(),
+            action: CommandAction::Send,
+            content: "display ont info".into(),
+            description: String::new(),
+            extra: serde_json::Map::new(),
+        }];
+        // Collapsed when unfiltered
+        let unfiltered = build_unified_rows(&folders, &sessions, &collapsed, &cmds, false, "");
+        assert_eq!(unfiltered.len(), 2);
+        assert!(matches!(unfiltered[0].kind, UnifiedRowKind::SessionFolder { expanded: false, .. }));
+        assert!(matches!(unfiltered[1].kind, UnifiedRowKind::CmdRoot { expanded: false }));
+
+        // Filtering auto-expands both session folders and command root
+        let filtered = build_unified_rows(&folders, &sessions, &collapsed, &cmds, false, "olt");
+        assert_eq!(filtered.len(), 4);
+        assert!(matches!(filtered[1].kind, UnifiedRowKind::Session { ref id } if id == "s1"));
+        assert!(matches!(filtered[2].kind, UnifiedRowKind::CmdRoot { expanded: true }));
+        assert!(matches!(filtered[3].kind, UnifiedRowKind::CmdItem { ref id, .. } if id == "c1"));
+        assert_eq!(filtered[3].depth, 1);
     }
 }
