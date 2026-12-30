@@ -17,5 +17,12 @@
   "scrollbackLines": 1500,
   "onuPasswordVault": true,
   "appLog": true,
-  "aiRedactWords": []
+  "aiRedactWords": [],
+  "sendBar": {
+    "interval": "0",
+    "unit": "ms",
+    "cr": true,
+    "lf": false,
+    "loopCount": ""
+  }
 }

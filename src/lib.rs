@@ -19,6 +19,7 @@ pub mod logger;
 pub mod maclookup;
 pub mod macvault;
 pub mod script;
+pub mod sendbar;
 pub mod serial;
 pub mod sidebar;
 pub mod ssh;

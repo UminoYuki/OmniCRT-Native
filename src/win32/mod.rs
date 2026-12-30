@@ -40,6 +40,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 const TIMER_ID: usize = 1;
+const TIMER_SEND: usize = 2;
 const CF_UNICODETEXT: u32 = 13;
 
 const ID_QUICK: i32 = 1001;
@@ -76,6 +77,18 @@ const ID_APPLOG_TOGGLE: i32 = 1031;
 const ID_LANG_AUTO: i32 = 1032;
 const ID_LANG_ZH: i32 = 1033;
 const ID_LANG_EN: i32 = 1034;
+const ID_SB_INTERVAL: i32 = 1035;
+const ID_SB_UNIT: i32 = 1036;
+const ID_SB_LOOP: i32 = 1037;
+const ID_SB_LOOP_COUNT: i32 = 1038;
+const ID_SB_CR: i32 = 1039;
+const ID_SB_LF: i32 = 1040;
+const ID_SB_SELECTED: i32 = 1041;
+const ID_SB_STEP: i32 = 1042;
+const ID_CMD_EDIT: i32 = 1043;
+const CMD_BAR_DEFAULT_H: i32 = 116;
+const CMD_BAR_MIN_H: i32 = 100;
+const ES_NOHIDESEL: u32 = 0x0100;
 const ID_EXT_TOOL_BASE: i32 = 4200;
 pub(super) const ID_TERM_COPY: i32 = 4101;
 pub(super) const ID_TERM_AI_PARSE: i32 = 4102;
@@ -159,6 +172,22 @@ pub struct App {
     cmd_clear: HWND,
     cmd_bar_visible: bool,
     cmd_bar_height: i32,
+    sb_interval_label: HWND,
+    sb_interval: HWND,
+    sb_unit: HWND,
+    sb_loop: HWND,
+    sb_loop_count: HWND,
+    sb_cr: HWND,
+    sb_lf: HWND,
+    sb_selected: HWND,
+    sb_step: HWND,
+    sb_loop_on: bool,
+    sb_cr_on: bool,
+    sb_lf_on: bool,
+    sb_selected_on: bool,
+    sb_unit_s: bool,
+    send_job: Option<omnicrt_native::sendbar::SendJob>,
+    step_cursor: omnicrt_native::sendbar::StepCursor,
     theme_combo: HWND,
     group_combo: HWND,
     status: HWND,
@@ -294,6 +323,7 @@ fn focus_term_unless_search(app: &App) {
         let focus = GetFocus();
         if focus == app.search
             || focus == app.cmd_edit
+            || app.is_sendbar_edit(focus)
             || focus == app.cmd_tree
             || dialogs::is_notes_hwnd_or_child(focus)
         {
@@ -319,7 +349,7 @@ unsafe fn redirect_typing_to_terminal(app: *mut App, msg: &mut MSG) {
     if target != app.hwnd && IsChild(app.hwnd, target) == 0 {
         return;
     }
-    if target == app.term || target == app.search || target == app.cmd_edit || target == app.cmd_tree || dialogs::is_notes_hwnd_or_child(target) {
+    if target == app.term || target == app.search || target == app.cmd_edit || app.is_sendbar_edit(target) || target == app.cmd_tree || dialogs::is_notes_hwnd_or_child(target) {
         return;
     }
     if combo_list_is_open(target) {
@@ -595,7 +625,23 @@ pub fn run() {
         cmd_send: null_mut(),
         cmd_clear: null_mut(),
         cmd_bar_visible: true,
-        cmd_bar_height: 82,
+        cmd_bar_height: CMD_BAR_DEFAULT_H,
+        sb_interval_label: null_mut(),
+        sb_interval: null_mut(),
+        sb_unit: null_mut(),
+        sb_loop: null_mut(),
+        sb_loop_count: null_mut(),
+        sb_cr: null_mut(),
+        sb_lf: null_mut(),
+        sb_selected: null_mut(),
+        sb_step: null_mut(),
+        sb_loop_on: false,
+        sb_cr_on: true,
+        sb_lf_on: false,
+        sb_selected_on: false,
+        sb_unit_s: false,
+        send_job: None,
+        step_cursor: omnicrt_native::sendbar::StepCursor::default(),
         theme_combo: null_mut(),
         group_combo: null_mut(),
         status: null_mut(),
@@ -800,6 +846,9 @@ unsafe extern "system" fn frame_proc_dispatch(
             let dis = &*(lparam as *const windows_sys::Win32::UI::Controls::DRAWITEMSTRUCT);
             if dis.CtlType == windows_sys::Win32::UI::Controls::ODT_MENU {
                 chrome::paint_dialog_menu(&*ptr, dis);
+            } else if (*ptr).is_sendbar_check(dis.CtlID as i32) {
+                let checked = (*ptr).sendbar_checked(dis.CtlID as i32);
+                chrome::paint_sendbar_check(&*ptr, dis, checked);
             } else {
                 chrome::paint_button(&*ptr, dis);
             }
@@ -845,7 +894,11 @@ unsafe extern "system" fn frame_proc_dispatch(
             0
         }
         WM_TIMER => {
-            (*ptr).on_timer();
+            if wparam == TIMER_SEND {
+                (*ptr).on_send_timer();
+            } else {
+                (*ptr).on_timer();
+            }
             0
         }
         WM_APP_FOCUS_TERM => {
@@ -876,6 +929,7 @@ unsafe extern "system" fn frame_proc_dispatch(
                 // main window itself.
                 if from_tool
                     && focus != (*ptr).cmd_edit
+                    && !(*ptr).is_sendbar_edit(focus)
                     && focus != (*ptr).search
                 {
                     focus_session_terminal(&*ptr);
@@ -912,7 +966,7 @@ unsafe extern "system" fn frame_proc_dispatch(
             // so a nested WM_TIMER cannot alias `&mut App`.
             let deferred = (*ptr).on_command(id, code);
             run_deferred(ptr, deferred);
-            let combo_open = (id == ID_THEME || id == ID_GROUP) && code != CBN_SELCHANGE;
+            let combo_open = (id == ID_THEME || id == ID_GROUP || id == ID_SB_UNIT) && code != CBN_SELCHANGE;
             let keep_cmd_focus = matches!(
                 id,
                 ID_CM_NEW
@@ -941,6 +995,20 @@ unsafe extern "system" fn frame_proc_dispatch(
                 schedule_session_focus(hwnd);
             } else if (id == ID_THEME || id == ID_GROUP) && code == CBN_SELCHANGE {
                 schedule_session_focus(hwnd);
+            } else if matches!(
+                id,
+                ID_SB_INTERVAL
+                    | ID_SB_UNIT
+                    | ID_SB_LOOP
+                    | ID_SB_LOOP_COUNT
+                    | ID_SB_CR
+                    | ID_SB_LF
+                    | ID_SB_SELECTED
+                    | ID_SB_STEP
+            ) || id == ID_CMD_SEND
+                || id == ID_CMD_CLEAR
+            {
+                // Keep focus in the command bar while editing send options.
             } else if id != ID_SEARCH && !combo_open && !keep_cmd_focus {
                 schedule_focus_terminal(hwnd);
             }
@@ -962,6 +1030,7 @@ unsafe extern "system" fn frame_proc_dispatch(
             }
             dialogs::close_notes();
             KillTimer(hwnd, TIMER_ID);
+            KillTimer(hwnd, TIMER_SEND);
             (*ptr).drop_backbuf();
             (*ptr).drop_fonts();
             (*ptr).drop_brushes();
@@ -993,7 +1062,7 @@ impl App {
                 .get("cmdBarHeight")
                 .and_then(|v| v.as_i64())
             {
-                self.cmd_bar_height = (height as i32).clamp(56, 1200);
+                self.cmd_bar_height = (height as i32).clamp(CMD_BAR_MIN_H, 1200);
             }
             if let Some(width) = self
                 .config
@@ -1004,6 +1073,7 @@ impl App {
                 self.notes_dock_width = (width as i32).clamp(240, 900);
             }
             self.create_children();
+            self.create_sendbar_controls(GetModuleHandleW(null()));
             chrome::subclass_combo(self.theme_combo);
             chrome::subclass_combo(self.group_combo);
             self.recreate_fonts();
@@ -1181,8 +1251,9 @@ impl App {
                 | WS_VSCROLL
                 | ES_MULTILINE as u32
                 | ES_AUTOVSCROLL as u32
-                | ES_WANTRETURN as u32,
-            0,
+                | ES_WANTRETURN as u32
+                | ES_NOHIDESEL,
+            ID_CMD_EDIT,
         );
         self.cmd_send = mk_btn_in(self.hwnd, ID_CMD_SEND, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CmdSend));
         self.cmd_clear = mk_btn_in(self.hwnd, ID_CMD_CLEAR, omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CmdClear));
@@ -1445,9 +1516,11 @@ impl App {
         } else {
             0
         };
-        let max_cmd_h = (avail_h - cmd_split_h - d(80)).max(d(56));
+        let max_cmd_h = (avail_h - cmd_split_h - d(80)).max(d(CMD_BAR_MIN_H));
         let cmd_h = if cmd_split_h > 0 {
-            d(self.cmd_bar_height).clamp(d(56), max_cmd_h)
+            let extra_rows = (self.sendbar_rows(right_w) - 1).max(0);
+            let min_h = d(CMD_BAR_MIN_H + 27 * extra_rows);
+            d(self.cmd_bar_height).clamp(min_h, max_cmd_h.max(min_h))
         } else {
             0
         };
@@ -1495,15 +1568,19 @@ impl App {
                 let split_y = body_y + tab_h + term_h;
                 let cmd_y = split_y + cmd_split_h + d(3);
                 let inner_h = (cmd_h - d(6)).max(d(40));
-                let btn_w = d(68);
-                let btn_h = ((inner_h - d(4)) / 2).clamp(d(22), d(34));
+                let rows = self.sendbar_rows(right_w);
+                let row_h = d(24);
+                let controls_h = rows * row_h + (rows - 1) * d(3) + d(4);
+                let edit_h = (inner_h - controls_h).max(d(48));
+                let btn_w = self.sendbar_action_width();
+                let btn_h = ((edit_h - d(4)) / 2).clamp(d(22), d(34));
                 let edit_w = (right_w - btn_w - d(14)).max(1);
                 ShowWindow(self.cmd_splitter, SW_SHOW);
                 ShowWindow(self.cmd_edit, SW_SHOW);
                 ShowWindow(self.cmd_send, SW_SHOW);
                 ShowWindow(self.cmd_clear, SW_SHOW);
                 MoveWindow(self.cmd_splitter, right, split_y, right_w, cmd_split_h, 1);
-                MoveWindow(self.cmd_edit, right + d(4), cmd_y, edit_w, inner_h, 1);
+                MoveWindow(self.cmd_edit, right + d(4), cmd_y, edit_w, edit_h, 1);
                 MoveWindow(self.cmd_send, right + right_w - btn_w - d(4), cmd_y, btn_w, btn_h, 1);
                 MoveWindow(
                     self.cmd_clear,
@@ -1513,11 +1590,13 @@ impl App {
                     btn_h,
                     1,
                 );
+                self.layout_sendbar(right, cmd_y + edit_h + d(3), right_w, rows, row_h);
             } else {
                 ShowWindow(self.cmd_splitter, SW_HIDE);
                 ShowWindow(self.cmd_edit, SW_HIDE);
                 ShowWindow(self.cmd_send, SW_HIDE);
                 ShowWindow(self.cmd_clear, SW_HIDE);
+                self.show_sendbar(false);
             }
             MoveWindow(self.group_combo, d(6), q_y + d(4), d(110), d(220), 1);
         }
@@ -1623,6 +1702,7 @@ impl App {
 
     fn on_timer(&mut self) {
         self.drain_backend();
+        self.check_send_job_target();
         self.tick = self.tick.wrapping_add(1);
         let blink = self.active().map(|t| t.cursor_blink).unwrap_or(false);
         if blink && self.tick % 15 == 0 {
@@ -1674,6 +1754,7 @@ impl App {
                         }
                     }
                     self.set_status(&localize_status_message(&message));
+                    self.check_send_job_target();
                     self.rebuild_tabs();
                     dirty = true;
                 }
@@ -1740,6 +1821,10 @@ impl App {
     }
 
     fn on_command(&mut self, id: i32, code: u32) -> Deferred {
+        if id == ID_CMD_EDIT && code == EN_CHANGE {
+            self.step_cursor.reset();
+            return Deferred::None;
+        }
         if id == ID_SEARCH && code == EN_CHANGE {
             self.sidebar_filter = get_text(self.search);
             self.rebuild_sidebar_tree();
@@ -1908,11 +1993,44 @@ impl App {
             ID_TOOLS_MANAGE => Deferred::ToolsManage,
             ID_AI => Deferred::Ai,
             ID_CMD_SEND => {
-                self.send_cmd_bar();
+                if self.send_job.is_some() {
+                    self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
+                } else {
+                    self.send_cmd_bar();
+                }
                 Deferred::None
             }
             ID_CMD_CLEAR => {
                 set_text(self.cmd_edit, "");
+                self.step_cursor.reset();
+                Deferred::None
+            }
+            ID_SB_STEP => {
+                // Owner-drawn buttons report a fast second click as BN_DOUBLECLICKED.
+                if code == BN_CLICKED || code == 5 {
+                    self.send_next_line();
+                }
+                Deferred::None
+            }
+            ID_SB_LOOP | ID_SB_CR | ID_SB_LF | ID_SB_SELECTED => {
+                if code == BN_CLICKED || code == 5 {
+                    self.toggle_sendbar_check(id);
+                }
+                Deferred::None
+            }
+            ID_SB_UNIT => {
+                if code == CBN_SELCHANGE {
+                    let idx = combo_index(self.sb_unit);
+                    self.sb_unit_s = idx == 1;
+                    self.save_sendbar_config();
+                }
+                Deferred::None
+            }
+            ID_SB_INTERVAL | ID_SB_LOOP_COUNT => {
+                // EN_KILLFOCUS: EN_CHANGE also fires while loading, before the other fields exist.
+                if code == 0x0200 {
+                    self.save_sendbar_config();
+                }
                 Deferred::None
             }
             ID_CMD_TOGGLE => {
@@ -2135,25 +2253,11 @@ impl App {
         let Some(tab) = self.active() else {
             return;
         };
-        if tab.status != ConnStatus::Connected || data.is_empty() {
+        if data.is_empty() {
             return;
         }
         let id = tab.id;
-        let mut vault_actions = None;
-        if let Some(tab) = self.active_mut() {
-            tab.parser.screen_mut().set_scrollback(0);
-            tab.selection = None;
-            let actions = tab.vault.feed_input_bytes(&data);
-            if !actions.is_empty() {
-                vault_actions = Some((tab.vault.generation, actions));
-            }
-        }
-        self.backend.send(BackendCmd::Input { id, data });
-        self.applog_vault_events(id);
-        if let Some((gen, actions)) = vault_actions {
-            self.handle_macvault_actions(id, gen, actions);
-        }
-        invalidate(self.term);
+        self.send_input_to(id, data);
     }
 
     fn open_tab(&mut self, session: SessionConfig) {
@@ -2455,27 +2559,6 @@ impl App {
         }
     }
 
-    fn send_cmd_bar(&mut self) {
-        let raw = get_text(self.cmd_edit);
-        if raw.is_empty() {
-            self.set_status(omnicrt_native::i18n::pick("命令框为空", "Command box is empty"));
-            return;
-        }
-        let connected = self
-            .active()
-            .map(|t| t.status == ConnStatus::Connected)
-            .unwrap_or(false);
-        if !connected {
-            self.set_status(omnicrt_native::i18n::pick("请先连接会话再发送命令", "Connect a session before sending commands"));
-            return;
-        }
-        let mut normalized = raw.replace("\r\n", "\r").replace('\n', "\r");
-        if !normalized.ends_with('\r') {
-            normalized.push('\r');
-        }
-        self.send_input(normalized.into_bytes());
-    }
-
     fn toggle_timestamps(&mut self) {
         if let Some(tab) = self.active_mut() {
             tab.timestamps = !tab.timestamps;
@@ -2510,6 +2593,12 @@ impl App {
             return;
         }
         let id = self.tabs[self.active].id;
+        if self.send_job.as_ref().map(|j| j.tab_id) == Some(id) {
+            self.stop_send_job(omnicrt_native::i18n::pick(
+                "目标会话已关闭，发送已停止",
+                "Target session closed; sending stopped",
+            ));
+        }
         self.backend.send(BackendCmd::Disconnect { id });
         let mut closed = self.tabs.remove(self.active);
         closed.script_log.clear();
@@ -3428,8 +3517,8 @@ impl App {
         for (btn, label) in self.qbar_btns.iter().zip(qbar_labels.iter()) {
             set_text(*btn, label);
         }
-        set_text(self.cmd_send, tr(Text::CmdSend));
         set_text(self.cmd_clear, tr(Text::CmdClear));
+        self.relang_sendbar();
         set_cue(self.search, tr(Text::SearchPlaceholder));
         self.fill_group_combo();
         self.rebuild_sidebar_tree();
@@ -3597,6 +3686,9 @@ impl App {
     }
 
     fn save_config(&mut self) {
+        if !self.sb_interval.is_null() {
+            self.save_sendbar_config();
+        }
         self.config.sidebar_collapsed = self.sidebar_collapsed;
         self.config.quick_button_group = self.quick_group.clone();
         self.config.extra.insert(
@@ -3686,6 +3778,11 @@ impl App {
             self.theme_combo,
             self.group_combo,
             self.status,
+            self.cmd_edit,
+            self.sb_interval_label,
+            self.sb_interval,
+            self.sb_unit,
+            self.sb_loop_count,
         ] {
             if !h.is_null() {
                 SendMessageW(h, WM_SETFONT, font, 1);
@@ -3927,8 +4024,8 @@ impl App {
             let was_dark = previous.map(|p| p != "light");
             if was_dark.unwrap_or(false) != (dark != 0) {
                 dialogs::apply_control_theme(
-                    &[self.theme_combo, self.group_combo],
-                    &[self.cmd_edit, self.search],
+                    &[self.theme_combo, self.group_combo, self.sb_unit],
+                    &[self.cmd_edit, self.search, self.sb_interval, self.sb_loop_count],
                     dark != 0,
                 );
             }
@@ -4116,9 +4213,9 @@ impl App {
         let q_h = self.quick_bar_height(w);
         let q_y = h - status_h - q_h;
         let cmd_split_h = d(6);
-        let max_phys = (q_y - tool_h - tab_h - cmd_split_h - d(80)).max(d(56));
-        let desired_phys = (q_y - y - cmd_split_h / 2).clamp(d(56), max_phys);
-        let logical = (desired_phys * 96 / self.dpi.max(1) as i32).clamp(56, 1200);
+        let max_phys = (q_y - tool_h - tab_h - cmd_split_h - d(80)).max(d(CMD_BAR_MIN_H));
+        let desired_phys = (q_y - y - cmd_split_h / 2).clamp(d(CMD_BAR_MIN_H), max_phys);
+        let logical = (desired_phys * 96 / self.dpi.max(1) as i32).clamp(CMD_BAR_MIN_H, 1200);
         if logical != self.cmd_bar_height {
             self.cmd_bar_height = logical;
             self.layout();
@@ -4533,6 +4630,7 @@ pub(super) fn invalidate(hwnd: HWND) {
         unsafe { InvalidateRect(hwnd, null(), 0) };
     }
 }
+
 
 pub(super) unsafe fn child(
     parent: HWND,
@@ -5323,6 +5421,607 @@ impl App {
             }
         }
     }
+
+    pub(super) fn send_job_running(&self) -> bool {
+        self.send_job.is_some()
+    }
+
+    fn is_sendbar_edit(&self, hwnd: HWND) -> bool {
+        !hwnd.is_null()
+            && (hwnd == self.sb_interval || hwnd == self.sb_loop_count || hwnd == self.sb_unit)
+    }
+
+    fn is_sendbar_check(&self, id: i32) -> bool {
+        matches!(id, ID_SB_LOOP | ID_SB_CR | ID_SB_LF | ID_SB_SELECTED)
+    }
+
+    fn sendbar_checked(&self, id: i32) -> bool {
+        match id {
+            ID_SB_LOOP => self.sb_loop_on,
+            ID_SB_CR => self.sb_cr_on,
+            ID_SB_LF => self.sb_lf_on,
+            ID_SB_SELECTED => self.sb_selected_on,
+            _ => false,
+        }
+    }
+
+    fn sendbar_controls(&self) -> [HWND; 9] {
+        [
+            self.sb_interval_label,
+            self.sb_interval,
+            self.sb_unit,
+            self.sb_loop,
+            self.sb_loop_count,
+            self.sb_cr,
+            self.sb_lf,
+            self.sb_selected,
+            self.sb_step,
+        ]
+    }
+
+    unsafe fn create_sendbar_controls(&mut self, inst: HINSTANCE) {
+        use omnicrt_native::i18n::pick;
+        let mk = |class: PCWSTR, label: &str, style: u32, id: i32| {
+            child(self.hwnd, inst, class, label, style, id)
+        };
+        let stat = WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | 0x0200;
+        let edit = WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_CLIPSIBLINGS
+            | WS_BORDER
+            | ES_AUTOHSCROLL as u32;
+        let btn = WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | BS_OWNERDRAW as u32;
+        self.sb_interval_label = mk(w!("STATIC"), pick("行间隔", "Interval"), stat, 0);
+        self.sb_interval = mk(w!("EDIT"), "0", edit, ID_SB_INTERVAL);
+        self.sb_unit = mk(
+            w!("COMBOBOX"),
+            "",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+            ID_SB_UNIT,
+        );
+        self.sb_loop = mk(w!("BUTTON"), pick("循环", "Loop"), btn, ID_SB_LOOP);
+        chrome::subclass_button(self.sb_loop);
+        self.sb_loop_count = mk(w!("EDIT"), "", edit, ID_SB_LOOP_COUNT);
+        self.sb_cr = mk(w!("BUTTON"), pick("回车", "CR"), btn, ID_SB_CR);
+        chrome::subclass_button(self.sb_cr);
+        self.sb_lf = mk(w!("BUTTON"), pick("换行", "LF"), btn, ID_SB_LF);
+        chrome::subclass_button(self.sb_lf);
+        self.sb_selected = mk(w!("BUTTON"), pick("发送所选", "Send selected"), btn, ID_SB_SELECTED);
+        chrome::subclass_button(self.sb_selected);
+        self.sb_step = mk(w!("BUTTON"), pick("逐行发送", "Send line by line"), btn, ID_SB_STEP);
+        chrome::subclass_button(self.sb_step);
+        chrome::subclass_combo(self.sb_unit);
+        self.fill_sendbar_units();
+        set_cue(self.sb_loop_count, pick("次数", "Count"));
+        self.load_sendbar_config();
+    }
+
+    fn fill_sendbar_units(&self) {
+        use omnicrt_native::i18n::pick;
+        unsafe {
+            SendMessageW(self.sb_unit, CB_RESETCONTENT, 0, 0);
+        }
+        combo_add(self.sb_unit, pick("毫秒", "ms"));
+        combo_add(self.sb_unit, pick("秒", "s"));
+        unsafe {
+            SendMessageW(self.sb_unit, CB_SETCURSEL, if self.sb_unit_s { 1 } else { 0 }, 0);
+        }
+    }
+
+    fn load_sendbar_config(&mut self) {
+        let Some(obj) = self.config.extra.get("sendBar").and_then(|v| v.as_object()) else {
+            set_text(self.sb_interval, "0");
+            return;
+        };
+        if let Some(v) = obj.get("interval") {
+            let text = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => "0".into(),
+            };
+            set_text(self.sb_interval, &text);
+        } else {
+            set_text(self.sb_interval, "0");
+        }
+        if let Some(u) = obj.get("unit").and_then(|v| v.as_str()) {
+            self.sb_unit_s = omnicrt_native::sendbar::Unit::from_config(u)
+                == omnicrt_native::sendbar::Unit::S;
+        }
+        if let Some(v) = obj.get("cr").and_then(|v| v.as_bool()) {
+            self.sb_cr_on = v;
+        }
+        if let Some(v) = obj.get("lf").and_then(|v| v.as_bool()) {
+            self.sb_lf_on = v;
+        }
+        if let Some(v) = obj.get("loopCount") {
+            let text = match v {
+                serde_json::Value::String(s) => s.clone(),
+                serde_json::Value::Number(n) => n.to_string(),
+                _ => String::new(),
+            };
+            set_text(self.sb_loop_count, &text);
+        }
+        self.sb_loop_on = false;
+        self.sb_selected_on = false;
+        self.fill_sendbar_units();
+    }
+
+    fn save_sendbar_config(&mut self) {
+        let mut obj = serde_json::Map::new();
+        obj.insert("interval".into(), serde_json::Value::String(get_text(self.sb_interval)));
+        obj.insert(
+            "unit".into(),
+            serde_json::Value::String(if self.sb_unit_s { "s" } else { "ms" }.into()),
+        );
+        obj.insert("cr".into(), serde_json::Value::Bool(self.sb_cr_on));
+        obj.insert("lf".into(), serde_json::Value::Bool(self.sb_lf_on));
+        obj.insert(
+            "loopCount".into(),
+            serde_json::Value::String(get_text(self.sb_loop_count)),
+        );
+        let value = serde_json::Value::Object(obj);
+        if self.config.extra.get("sendBar") == Some(&value) {
+            return;
+        }
+        self.config.extra.insert("sendBar".into(), value);
+        let _ = self.config.save(&self.config_path);
+    }
+
+    fn toggle_sendbar_check(&mut self, id: i32) {
+        match id {
+            ID_SB_LOOP => self.sb_loop_on = !self.sb_loop_on,
+            ID_SB_CR => self.sb_cr_on = !self.sb_cr_on,
+            ID_SB_LF => self.sb_lf_on = !self.sb_lf_on,
+            ID_SB_SELECTED => self.sb_selected_on = !self.sb_selected_on,
+            _ => {}
+        }
+        if id == ID_SB_SELECTED {
+            self.step_cursor.reset();
+        }
+        if matches!(id, ID_SB_CR | ID_SB_LF) {
+            self.save_sendbar_config();
+        }
+        let hwnd = match id {
+            ID_SB_LOOP => self.sb_loop,
+            ID_SB_CR => self.sb_cr,
+            ID_SB_LF => self.sb_lf,
+            ID_SB_SELECTED => self.sb_selected,
+            _ => null_mut(),
+        };
+        invalidate(hwnd);
+    }
+
+    fn relang_sendbar(&mut self) {
+        use omnicrt_native::i18n::pick;
+        set_text(self.sb_interval_label, pick("行间隔", "Interval"));
+        set_text(self.sb_loop, pick("循环", "Loop"));
+        set_cue(self.sb_loop_count, pick("次数", "Count"));
+        set_text(self.sb_cr, pick("回车", "CR"));
+        set_text(self.sb_lf, pick("换行", "LF"));
+        set_text(self.sb_selected, pick("发送所选", "Send selected"));
+        set_text(self.sb_step, pick("逐行发送", "Send line by line"));
+        self.fill_sendbar_units();
+        self.refresh_send_button();
+        for h in self.sendbar_controls() {
+            invalidate(h);
+        }
+    }
+
+    fn refresh_send_button(&mut self) {
+        use omnicrt_native::i18n::{pick, tr, Text};
+        let label = if self.send_job.is_some() {
+            pick("停止", "Stop")
+        } else {
+            tr(Text::CmdSend)
+        };
+        set_text(self.cmd_send, label);
+        invalidate(self.cmd_send);
+        unsafe {
+            EnableWindow(self.sb_step, if self.send_job.is_some() { 0 } else { 1 });
+        }
+        invalidate(self.sb_step);
+    }
+
+    fn sendbar_action_width(&self) -> i32 {
+        let d = |v: i32| dp(self.dpi, v);
+        let send = omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CmdSend);
+        let stop = omnicrt_native::i18n::pick("停止", "Stop");
+        let clear = omnicrt_native::i18n::tr(omnicrt_native::i18n::Text::CmdClear);
+        let w = self
+            .measure_ui(send)
+            .max(self.measure_ui(stop))
+            .max(self.measure_ui(clear));
+        (w + d(18)).max(d(68))
+    }
+
+    fn sendbar_item_widths(&self) -> [i32; 9] {
+        let d = |v: i32| dp(self.dpi, v);
+        let label = self.measure_ui(&get_text(self.sb_interval_label)) + d(6);
+        let interval = d(52);
+        let unit = self
+            .measure_ui(omnicrt_native::i18n::pick("毫秒", "ms"))
+            .max(self.measure_ui(omnicrt_native::i18n::pick("秒", "s")))
+            + d(28);
+        let check = |h: HWND| self.measure_ui(&get_text(h)) + d(26);
+        let step = self.measure_ui(&get_text(self.sb_step)) + d(18);
+        [
+            label,
+            interval,
+            unit,
+            check(self.sb_loop),
+            (self.measure_ui(omnicrt_native::i18n::pick("次数", "Count")) + d(16)).max(d(44)),
+            check(self.sb_cr),
+            check(self.sb_lf),
+            check(self.sb_selected),
+            step.max(d(72)),
+        ]
+    }
+
+    fn sendbar_rows(&self, right_w: i32) -> i32 {
+        let d = |v: i32| dp(self.dpi, v);
+        let widths = self.sendbar_item_widths();
+        let gap = d(4);
+        let total: i32 = widths.iter().sum::<i32>() + gap * (widths.len() as i32 - 1) + d(8);
+        if total <= right_w {
+            1
+        } else {
+            2
+        }
+    }
+
+    fn show_sendbar(&self, show: bool) {
+        let cmd = if show { SW_SHOW } else { SW_HIDE };
+        for h in self.sendbar_controls() {
+            unsafe { ShowWindow(h, cmd) };
+        }
+    }
+
+    fn layout_sendbar(&self, right: i32, y: i32, right_w: i32, rows: i32, row_h: i32) {
+        let d = |v: i32| dp(self.dpi, v);
+        self.show_sendbar(true);
+        let widths = self.sendbar_item_widths();
+        let gap = d(4);
+        let handles = self.sendbar_controls();
+        let mut x = right + d(4);
+        let mut row = 0;
+        let limit = right + right_w - d(4);
+        // Split point for two rows: after the loop count box.
+        let split_after = 4;
+        for (i, h) in handles.iter().enumerate() {
+            if rows > 1 && i == split_after + 1 {
+                row = 1;
+                x = right + d(4);
+            }
+            let mut w = widths[i];
+            if x + w > limit {
+                w = (limit - x).max(d(12));
+            }
+            let yy = y + row * (row_h + d(3));
+            let hh = if i == 2 { d(180) } else { row_h };
+            unsafe { MoveWindow(*h, x, yy, w, hh, 1) };
+            x += w + gap;
+        }
+    }
+
+    fn cmd_edit_utf16(&self) -> Vec<u16> {
+        unsafe {
+            let len = GetWindowTextLengthW(self.cmd_edit);
+            if len <= 0 {
+                return Vec::new();
+            }
+            let mut buf = vec![0u16; len as usize + 1];
+            let n = GetWindowTextW(self.cmd_edit, buf.as_mut_ptr(), buf.len() as i32);
+            buf.truncate(n.max(0) as usize);
+            buf
+        }
+    }
+
+    fn cmd_selection(&self) -> (u32, u32) {
+        let mut a = 0u32;
+        let mut b = 0u32;
+        unsafe {
+            SendMessageW(
+                self.cmd_edit,
+                EM_GETSEL,
+                &mut a as *mut u32 as usize,
+                &mut b as *mut u32 as isize,
+            );
+        }
+        (a, b)
+    }
+
+    /// Text to send, plus UTF-16 base offset of that text inside the edit.
+    fn sendbar_source(&mut self, announce_empty_selection: bool) -> Option<(String, u32)> {
+        let buf = self.cmd_edit_utf16();
+        if self.sb_selected_on {
+            let (a, b) = self.cmd_selection();
+            if a == b {
+                if announce_empty_selection {
+                    self.set_status(omnicrt_native::i18n::pick(
+                        "没有选中内容，未发送",
+                        "Nothing selected; nothing sent",
+                    ));
+                }
+                return None;
+            }
+            let slice = omnicrt_native::sendbar::slice_utf16(&buf, a, b);
+            let base = a.min(b);
+            return Some((String::from_utf16_lossy(&slice), base));
+        }
+        let text = String::from_utf16_lossy(&buf);
+        if text.is_empty() {
+            if announce_empty_selection {
+                self.set_status(omnicrt_native::i18n::pick("命令框为空", "Command box is empty"));
+            }
+            return None;
+        }
+        Some((text, 0))
+    }
+
+    fn tab_connected(&self, id: u64) -> bool {
+        self.tabs
+            .iter()
+            .any(|t| t.id == id && t.status == ConnStatus::Connected)
+    }
+
+    fn send_input_to(&mut self, id: u64, data: Vec<u8>) -> bool {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == id) else {
+            return false;
+        };
+        if self.tabs[idx].status != ConnStatus::Connected {
+            return false;
+        }
+        if data.is_empty() {
+            return true;
+        }
+        let mut vault_actions = None;
+        {
+            let tab = &mut self.tabs[idx];
+            tab.parser.screen_mut().set_scrollback(0);
+            tab.selection = None;
+            let actions = tab.vault.feed_input_bytes(&data);
+            if !actions.is_empty() {
+                vault_actions = Some((tab.vault.generation, actions));
+            }
+        }
+        self.backend.send(BackendCmd::Input { id, data });
+        self.applog_vault_events(id);
+        if let Some((gen, actions)) = vault_actions {
+            self.handle_macvault_actions(id, gen, actions);
+        }
+        if self.tabs.get(self.active).map(|t| t.id) == Some(id) {
+            invalidate(self.term);
+        }
+        true
+    }
+
+    fn send_cmd_bar(&mut self) {
+        let Some((raw, _)) = self.sendbar_source(true) else {
+            return;
+        };
+        let Some(tab_id) = self.active().map(|t| t.id) else {
+            self.set_status(omnicrt_native::i18n::pick(
+                "请先连接会话再发送命令",
+                "Connect a session before sending commands",
+            ));
+            return;
+        };
+        if !self.tab_connected(tab_id) {
+            self.set_status(omnicrt_native::i18n::pick(
+                "请先连接会话再发送命令",
+                "Connect a session before sending commands",
+            ));
+            return;
+        }
+        let unit = if self.sb_unit_s {
+            omnicrt_native::sendbar::Unit::S
+        } else {
+            omnicrt_native::sendbar::Unit::Ms
+        };
+        let interval = omnicrt_native::sendbar::parse_interval_ms(&get_text(self.sb_interval), unit);
+        let looping = self.sb_loop_on;
+        let loop_count = if looping {
+            omnicrt_native::sendbar::parse_loop_count(&get_text(self.sb_loop_count))
+        } else {
+            0
+        };
+        self.save_sendbar_config();
+        let lines = omnicrt_native::sendbar::split_lines(&raw);
+        if lines.is_empty() {
+            self.set_status(omnicrt_native::i18n::pick("命令框为空", "Command box is empty"));
+            return;
+        }
+        let job = omnicrt_native::sendbar::SendJob::new(
+            tab_id,
+            lines,
+            self.sb_cr_on,
+            self.sb_lf_on,
+            interval,
+            looping,
+            loop_count,
+        );
+        self.send_job = Some(job);
+        self.refresh_send_button();
+        self.advance_send_job();
+    }
+
+    fn on_send_timer(&mut self) {
+        unsafe { KillTimer(self.hwnd, TIMER_SEND) };
+        self.advance_send_job();
+    }
+
+    fn advance_send_job(&mut self) {
+        let Some(tab_id) = self.send_job.as_ref().map(|j| j.tab_id) else {
+            return;
+        };
+        if !self.tab_connected(tab_id) {
+            self.stop_send_job(omnicrt_native::i18n::pick(
+                "目标会话已断开，发送已停止",
+                "Target session disconnected; sending stopped",
+            ));
+            return;
+        }
+        let step = self.send_job.as_mut().map(|j| j.next());
+        match step {
+            Some(omnicrt_native::sendbar::Step::Send { bytes, wait_ms }) => {
+                if !self.send_input_to(tab_id, bytes) {
+                    self.stop_send_job(omnicrt_native::i18n::pick(
+                        "目标会话已断开，发送已停止",
+                        "Target session disconnected; sending stopped",
+                    ));
+                    return;
+                }
+                let (round, line, total) = self
+                    .send_job
+                    .as_ref()
+                    .map(|j| j.progress())
+                    .unwrap_or((1, 1, 1));
+                match wait_ms {
+                    Some(ms) => {
+                        let msg = if omnicrt_native::i18n::is_zh() {
+                            format!("发送中：第 {round} 轮，第 {line}/{total} 行")
+                        } else {
+                            format!("Sending: round {round}, line {line}/{total}")
+                        };
+                        self.set_status(&msg);
+                        unsafe {
+                            SetTimer(self.hwnd, TIMER_SEND, ms.clamp(10, 3_600_000) as u32, None);
+                        }
+                    }
+                    None => {
+                        self.send_job = None;
+                        unsafe { KillTimer(self.hwnd, TIMER_SEND) };
+                        self.refresh_send_button();
+                        let msg = if omnicrt_native::i18n::is_zh() {
+                            format!("发送完成：第 {round} 轮，第 {line}/{total} 行")
+                        } else {
+                            format!("Send finished: round {round}, line {line}/{total}")
+                        };
+                        // Keep the old silent success for a plain one-shot send.
+                        if round > 1 || total > 1 {
+                            self.set_status(&msg);
+                        }
+                    }
+                }
+            }
+            _ => {
+                self.send_job = None;
+                self.refresh_send_button();
+            }
+        }
+    }
+
+    fn stop_send_job(&mut self, reason: &str) {
+        if self.send_job.is_none() {
+            return;
+        }
+        self.send_job = None;
+        unsafe { KillTimer(self.hwnd, TIMER_SEND) };
+        self.refresh_send_button();
+        self.set_status(reason);
+    }
+
+    fn check_send_job_target(&mut self) {
+        if let Some(id) = self.send_job.as_ref().map(|j| j.tab_id) {
+            if !self.tab_connected(id) {
+                self.stop_send_job(omnicrt_native::i18n::pick(
+                    "目标会话已断开，发送已停止",
+                    "Target session disconnected; sending stopped",
+                ));
+            }
+        }
+    }
+
+    fn send_next_line(&mut self) {
+        if self.send_job.is_some() {
+            return;
+        }
+        let full = get_text(self.cmd_edit);
+        let (sel_a, sel_b) = self.cmd_selection();
+        self.step_cursor.sync_content(&full);
+        // Keep walking the range the user picked; our own highlight replaces it.
+        let kept = if self.sb_selected_on && self.step_cursor.last_caret == Some(sel_b) {
+            self.step_cursor.range
+        } else {
+            None
+        };
+        let (raw, base) = match kept {
+            Some((a, b)) => {
+                let buf = self.cmd_edit_utf16();
+                (String::from_utf16_lossy(&omnicrt_native::sendbar::slice_utf16(&buf, a, b)), a)
+            }
+            None => {
+                let Some(src) = self.sendbar_source(true) else {
+                    return;
+                };
+                if self.sb_selected_on {
+                    self.step_cursor.reset();
+                    self.step_cursor.range = Some((sel_a.min(sel_b), sel_a.max(sel_b)));
+                }
+                src
+            }
+        };
+        let Some(tab_id) = self.active().map(|t| t.id) else {
+            self.set_status(omnicrt_native::i18n::pick(
+                "请先连接会话再发送命令",
+                "Connect a session before sending commands",
+            ));
+            return;
+        };
+        if !self.tab_connected(tab_id) {
+            self.set_status(omnicrt_native::i18n::pick(
+                "请先连接会话再发送命令",
+                "Connect a session before sending commands",
+            ));
+            return;
+        }
+        let lines = omnicrt_native::sendbar::split_lines(&raw);
+        let ranges = omnicrt_native::sendbar::line_ranges_utf16(&raw);
+        if lines.is_empty() || ranges.is_empty() {
+            return;
+        }
+        let caret = sel_b;
+        let mut caret_line = omnicrt_native::sendbar::line_of_offset(&ranges, sel_a.saturating_sub(base));
+        // Typing or pasting leaves the caret at the end; start from the top then.
+        let at_end = sel_a as usize >= full.encode_utf16().count();
+        if self.sb_selected_on || (self.step_cursor.next.is_none() && at_end) {
+            caret_line = 0;
+        }
+        let idx = self.step_cursor.pick(caret, caret_line, lines.len());
+        let bytes = omnicrt_native::sendbar::line_bytes(&lines[idx], self.sb_cr_on, self.sb_lf_on);
+        if !self.send_input_to(tab_id, bytes) {
+            self.set_status(omnicrt_native::i18n::pick(
+                "请先连接会话再发送命令",
+                "Connect a session before sending commands",
+            ));
+            return;
+        }
+        let (s, e) = ranges[idx.min(ranges.len() - 1)];
+        let sel_s = base + s;
+        let sel_e = base + e;
+        unsafe {
+            SendMessageW(self.cmd_edit, EM_SETSEL, sel_s as usize, sel_e as isize);
+            SendMessageW(self.cmd_edit, 0x00B7, 0, 0); // EM_SCROLLCARET
+        }
+        let (_, caret_after) = self.cmd_selection();
+        let (next, wrapped) = self.step_cursor.advance(idx, lines.len(), caret_after);
+        let n = idx + 1;
+        let total = lines.len();
+        let msg = if wrapped {
+            if omnicrt_native::i18n::is_zh() {
+                format!("已发送第 {n}/{total} 行，已回到第 1 行")
+            } else {
+                format!("Sent line {n}/{total}; wrapped back to line 1")
+            }
+        } else if omnicrt_native::i18n::is_zh() {
+            format!("已发送第 {n}/{total} 行，下一行 {}", next + 1)
+        } else {
+            format!("Sent line {n}/{total}; next is line {}", next + 1)
+        };
+        self.set_status(&msg);
+    }
+
 }
 
 /// Deferred out of any `&mut App` borrow so MessageBoxW's nested message loop

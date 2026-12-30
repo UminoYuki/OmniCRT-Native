@@ -262,7 +262,14 @@ pub(super) fn button_label(app: &App, id: i32) -> String {
         ID_NOTES => tr(Text::TbNotes).into(),
         ID_AI => tr(Text::TbAi).into(),
         ID_TOOLS => tr(Text::TbTools).into(),
-        ID_CMD_SEND => tr(Text::CmdSend).into(),
+        ID_CMD_SEND => {
+            if app.send_job_running() {
+                omnicrt_native::i18n::pick("停止", "Stop").into()
+            } else {
+                tr(Text::CmdSend).into()
+            }
+        }
+        ID_SB_STEP => omnicrt_native::i18n::pick("逐行发送", "Send line by line").into(),
         ID_CMD_CLEAR => tr(Text::CmdClear).into(),
         ID_ADD_SESSION => tr(Text::SideAddSession).into(),
         ID_ADD_FOLDER => tr(Text::SideAddFolder).into(),
@@ -787,6 +794,58 @@ pub unsafe fn paint_dialog_button(app: &App, dis: &DRAWITEMSTRUCT, primary: bool
         &mut text_rc,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
     );
+}
+
+
+pub unsafe fn paint_sendbar_check(app: &App, dis: &DRAWITEMSTRUCT, checked: bool) {
+    let theme = theme_by_id(app.active_theme_id());
+    let bg = CreateSolidBrush(theme.panel.to_colorref());
+    FillRect(dis.hDC, &dis.rcItem, bg);
+    DeleteObject(bg as HGDIOBJ);
+    let dpi = app.dpi;
+    let box_sz = dp(dpi, 14).max(12);
+    let top = dis.rcItem.top + ((dis.rcItem.bottom - dis.rcItem.top) - box_sz) / 2;
+    let box_rc = RECT {
+        left: dis.rcItem.left + dp(dpi, 2),
+        top,
+        right: dis.rcItem.left + dp(dpi, 2) + box_sz,
+        bottom: top + box_sz,
+    };
+    let colors = omnicrt_native::theme::dialog_colors(theme);
+    let fill = if checked { colors.accent } else { colors.field };
+    let border = if dis.itemState & ODS_FOCUS != 0 || button_hovered(dis.hwndItem) {
+        colors.accent
+    } else {
+        colors.border
+    };
+    fill_round(dis.hDC, &box_rc, fill, border);
+    if checked {
+        let pen = CreatePen(PS_SOLID, dp(dpi, 2).max(1), Rgb::new(0xff, 0xff, 0xff).to_colorref());
+        let old = SelectObject(dis.hDC, pen as HGDIOBJ);
+        let x = box_rc.left;
+        let y = box_rc.top;
+        MoveToEx(dis.hDC, x + box_sz / 5, y + box_sz / 2, null_mut());
+        LineTo(dis.hDC, x + box_sz * 2 / 5, y + box_sz * 3 / 4);
+        LineTo(dis.hDC, x + box_sz * 4 / 5, y + box_sz / 4);
+        SelectObject(dis.hDC, old);
+        DeleteObject(pen as HGDIOBJ);
+    }
+    let mut buf = [0u16; 64];
+    let n = GetWindowTextW(dis.hwndItem, buf.as_mut_ptr(), buf.len() as i32);
+    SetBkMode(dis.hDC, TRANSPARENT as i32);
+    SetTextColor(dis.hDC, theme.fg.to_colorref());
+    SelectObject(dis.hDC, app.ui_font as HGDIOBJ);
+    let mut text_rc = dis.rcItem;
+    text_rc.left = box_rc.right + dp(dpi, 4);
+    if n > 0 {
+        DrawTextW(
+            dis.hDC,
+            buf.as_ptr(),
+            n,
+            &mut text_rc,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+        );
+    }
 }
 
 pub unsafe fn paint_dialog_check(app: &App, dis: &DRAWITEMSTRUCT, checked: bool) {

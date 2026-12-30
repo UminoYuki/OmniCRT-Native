@@ -7,7 +7,7 @@ Designed as a small-binary replacement for an Electron-based SecureCRT-style cli
 
 **OmniCRT Native** is a Windows x64 desktop application (`x86_64-pc-windows-msvc`).
 It is not a web app: no Electron, no WebView2, no browser engine, no Node.js.
-The current version (`v0.5.9`) is shown in the top-left window title bar.
+The current version (`v0.5.10`) is shown in the top-left window title bar.
 
 ## Features
 
@@ -18,7 +18,7 @@ The current version (`v0.5.9`) is shown in the top-left window title bar.
 - Streaming **UTF-8 / GBK (CP936) / GB2312 / Big5** decoding so split CJK packets never corrupt
 - Win32 + GDI window with embedded ComCtl32 v6 manifest and native dark controls/scrollbars. Terminal text uses `CreateFontW` (`Cascadia Mono`, then Consolas); controls use Microsoft YaHei UI. Per-monitor v2 DPI awareness keeps the window sharp on HiDPI displays.
 - Session bookmarks compatible with legacy OmniCRT `data/` JSON (`sessions.json`, `folders.json`, `buttons.json`)
-- Resizable multi-line **Command Bar** (`Enter` inserts newline, `Send` dispatches) and SecureCRT-style **Quick Buttons** (`\r`, `\n`, `\p` 1s non-blocking pause, `\e`, `\b`, `\t`, `\0`, `\\`, `\xNN`)
+- Resizable multi-line **Command Bar** (`Enter` inserts newline, `Send` dispatches) with line interval, loop, CR/LF, send selected and send line by line, plus SecureCRT-style **Quick Buttons** (`\r`, `\n`, `\p` 1s non-blocking pause, `\e`, `\b`, `\t`, `\0`, `\\`, `\xNN`)
 - **Unified sidebar & Command Manager** stored in `<dataDir>/commands.json`: sessions above, commands and scripts below. One search box (`Alt+Y`) filters both; double-click or press `Enter` to connect a session or send a command. The sidebar icons send, create commands, cut, copy, paste, delete and open properties for the selected entry.
 - **ONU Password Manager (`Passwords`)**: for IPv4 Telnet devices on the same subnet (ports 23 and 26), saves credentials after a successful login, keyed by device MAC and port, and fills them in on later connections. Auto-login and auto-enable can be switched per record. Passwords are encrypted with Windows DPAPI in `<dataDir>/onu-credentials.json`; CSV and JSON import/export are supported (exports contain plaintext passwords).
 - **Command Notes (`Notes`)** stored in `<dataDir>/notes.json`: modeless floating or right-side docked panel with draggable splitter, default + custom categories, multi-tag filtering & search, clipboard-only copy (never auto-sends to terminal), font zoom (`Ctrl + wheel`, `Ctrl + +/-`, `Ctrl + 0`, `A-`/`A+`), and JSON bulk import/export.
@@ -34,7 +34,7 @@ The current version (`v0.5.9`) is shown in the top-left window title bar.
 |---|---|---|
 | Runtime | Chromium + Node.js | Native Rust, Win32 + GDI |
 | Typical idle RAM | 150–400 MB | Low-memory native Working Set (~5–20 MB) |
-| Binary | 80–200 MB unpacked | ~2.76 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.5.9) |
+| Binary | 80–200 MB unpacked | ~2.76 MB (`x86_64-pc-windows-msvc` release `.exe`, v0.5.10) |
 | SSH | Native addon or JS | `russh` with the `ring` backend (no OpenSSL, no aws-lc) |
 
 Release profile: `opt-level = "z"`, fat LTO, one codegen unit, stripped symbols, `panic = "abort"`. SSH and Telnet share one lazily started Tokio thread (`net-io`). `scrollbackLines` in `config.json` defaults to 1500 and is clamped to 100–50000.
