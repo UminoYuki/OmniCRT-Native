@@ -124,7 +124,7 @@ Commands and scripts in the sidebar **命令管理** section. Written whenever t
           "id": "cmd-example",
           "name": "Show version",
           "action": "send",
-          "content": "display version",
+          "content": "display version\\r",
           "description": "Show device version"
         }
       ]
@@ -143,7 +143,7 @@ Commands and scripts in the sidebar **命令管理** section. Written whenever t
 | `expanded` | folder | Whether the folder is expanded (default `true`). |
 | `children` | folder | Nested folders and commands (default `[]`). |
 | `action` | command | `"send"` (default) or `"script"`. |
-| `content` | command | Command text or script source (default empty). `send` converts line breaks to CR, applies the same escapes as quick buttons, and appends a final CR if needed. |
+| `content` | command | Command text or script source (default empty). `send` converts line breaks to CR, and applies the same escapes as quick buttons. No final CR is appended; end the content with `\r` or a line break to execute it. |
 | `description` | command | Optional tooltip text (default empty). |
 
 On load, a bare array of nodes is also accepted; the next save writes the object form. Command content is stored as plain text.

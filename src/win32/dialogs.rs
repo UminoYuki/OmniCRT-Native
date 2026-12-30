@@ -2702,7 +2702,7 @@ unsafe fn build_cmd_item(dlg: &mut Dialog, editing_id: Option<&str>, default_par
         hwnd,
         inst(),
         w!("STATIC"),
-        "多行粘贴原样发送，末尾自动补回车；支持 \\r \\n \\t \\p(暂停1秒) \\e \\b \\\\",
+        "原样发送，需要回车请写 \\r；支持 \\r \\n \\t \\p(暂停1秒) \\e \\b \\\\",
         WS_CHILD | WS_VISIBLE,
         0,
     );

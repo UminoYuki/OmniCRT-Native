@@ -837,13 +837,13 @@ pub fn first_command_id(rows: &[FlatRow]) -> Option<String> {
 /// - Literal `\r\n` and `\n` (from multi-line pasting) are sent as `\r` (Enter).
 /// - Supports SecureCRT escapes `\r`, `\n`, `\t`, `\e`, `\b`, `\0`, `\p`, `\xNN`, `\\`.
 /// - Unknown escape sequences (e.g. `\U` in Windows paths) stay literal.
-/// - Auto-appends a trailing `\r` unless the content already ends with a newline or `\r`.
+/// - No trailing `\r` is appended; add `\r` or a final line break to execute.
 pub fn prepare_send_steps(content: &str) -> Vec<SendStep> {
     if content.is_empty() {
         return Vec::new();
     }
     let normalized = content.replace("\r\n", "\r").replace('\n', "\r");
-    unescape_steps(&normalized, true)
+    unescape_steps(&normalized, false)
 }
 
 #[cfg(test)]
@@ -996,17 +996,17 @@ mod tests {
     #[test]
     fn prepare_send_steps_handles_multiline_and_escapes() {
         assert!(prepare_send_steps("").is_empty());
-        // Auto-appends final \r
+        // Sends verbatim, without an automatic final \r
         assert_eq!(
             prepare_send_steps("display version"),
-            vec![SendStep::Bytes(b"display version\r".to_vec())]
+            vec![SendStep::Bytes(b"display version".to_vec())]
         );
-        // Does not double-append when ending with literal newline
+        // Keeps an explicit final line break
         assert_eq!(
             prepare_send_steps("cmd1\r\ncmd2\r\n"),
             vec![SendStep::Bytes(b"cmd1\rcmd2\r".to_vec())]
         );
-        // Does not double-append when ending with escaped \r
+        // Keeps an explicit escaped \r
         assert_eq!(
             prepare_send_steps(r"system-view\r"),
             vec![SendStep::Bytes(b"system-view\r".to_vec())]
@@ -1017,7 +1017,7 @@ mod tests {
             vec![
                 SendStep::Bytes(br"cd C:\Users\demo".to_vec()),
                 SendStep::PauseMs(1000),
-                SendStep::Bytes(b"dir\r".to_vec()),
+                SendStep::Bytes(b"dir".to_vec()),
             ]
         );
     }
