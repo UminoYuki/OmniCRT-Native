@@ -107,6 +107,8 @@ const D_AI_GETKEY: i32 = 80;
 const D_AI_TEST: i32 = 81;
 const D_AI_CFG: i32 = 82;
 const D_AI_DEVICE: i32 = 83;
+const D_AI_WORDS: i32 = 84;
+const D_AI_SAFETY: i32 = 85;
 static AI_CFG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
@@ -237,6 +239,10 @@ enum Kind {
         docked: bool,
         filtered_ids: Vec<String>,
         selected_id: Option<String>,
+    },
+    AiWords {
+        edit: HWND,
+        result: *mut Option<String>,
     },
     NoteCategory {
         name: HWND,
@@ -1163,6 +1169,8 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
             D_AI_GETKEY => ai_open_key_page(dlg),
             D_AI_TEST => ai_test_connection(dlg),
             D_AI_CFG => ai_set_cfg_open(dlg, !AI_CFG_OPEN.load(Ordering::Relaxed)),
+            D_AI_WORDS => ai_edit_words(dlg),
+            D_AI_SAFETY => ai_show_safety(dlg),
             D_AI_SEND => ai_send(dlg),
             D_AI_PASTE => {
                 if let (Kind::Ai { input, .. }, Some(clip)) = (&dlg.kind, clipboard_get()) {
@@ -1537,6 +1545,12 @@ fn commit(dlg: &mut Dialog, id: i32) {
         }
         Kind::Script { .. } => dlg.done = true,
         Kind::Tftp { .. } => dlg.done = true,
+        Kind::AiWords { edit, result } => {
+            unsafe {
+                *(*result) = Some(get_text(*edit));
+            }
+            dlg.done = true;
+        }
         Kind::NoteCategory { name, result } => {
             let val = get_text(*name).trim().to_string();
             if !val.is_empty() {
@@ -4660,7 +4674,7 @@ fn enter_commits(dlg: &Dialog) -> bool {
 fn commit_default(dlg: &mut Dialog) {
     let id = match &dlg.kind {
         Kind::Session { quick: true, .. } => D_CONNECT,
-        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } | Kind::NoteCategory { .. } => D_OK,
+        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } | Kind::NoteCategory { .. } | Kind::AiWords { .. } => D_OK,
         Kind::Data { .. } => D_APPLY,
         Kind::Script { .. }
         | Kind::Tftp { .. }
@@ -5082,6 +5096,8 @@ unsafe fn build_ai(hwnd: HWND, dlg: &mut Dialog, docked: bool) {
     place_button(hwnd, D_AI_PASTE, "粘贴", 0, 0, 60);
     place_button(hwnd, D_AI_CLEAR, "清空", 0, 0, 60);
     place_button(hwnd, D_AI_SEND, "预览并发送", 0, 0, 110);
+    place_button(hwnd, D_AI_SAFETY, "安全说明", 0, 0, 76);
+    place_button(hwnd, D_AI_WORDS, "脱敏词", 0, 0, 84);
 
     let lbl_out = st("AI 回答（占位符已在本地还原）");
     let output = ed(
@@ -5288,6 +5304,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
         GetDlgItem(hwnd, D_AI_GETKEY),
         GetDlgItem(hwnd, D_AI_TEST),
         GetDlgItem(hwnd, D_AI_SAVE_CFG),
+        GetDlgItem(hwnd, D_AI_WORDS),
     ];
     for h in cfg_ctrls {
         ShowWindow(h, if cfg_open { SW_SHOW } else { SW_HIDE });
@@ -5307,6 +5324,7 @@ unsafe fn layout_ai(dlg: &Dialog) {
         let test_w2 = d(84);
         btn(D_AI_SAVE_CFG, pad + inner_w - save_w, y, save_w);
         btn(D_AI_TEST, pad + inner_w - save_w - gap - test_w2, y, test_w2);
+        btn(D_AI_WORDS, pad, y, d(84));
         y += btn_h + gap;
     }
     let _ = test_w;
@@ -5349,7 +5367,9 @@ unsafe fn layout_ai(dlg: &Dialog) {
     btn(D_AI_SEND, pad + inner_w - send_w, y5, send_w);
     btn(D_AI_CLEAR, pad + inner_w - send_w - gap - small, y5, small);
     btn(D_AI_PASTE, pad + inner_w - send_w - gap * 2 - small * 2, y5, small);
-    mv(*counter, pad, y5 + d(5), inner_w - send_w - small * 2 - gap * 3, d(20));
+    let safety_w = d(76);
+    btn(D_AI_SAFETY, pad + inner_w - send_w - gap * 3 - small * 2 - safety_w, y5, safety_w);
+    mv(*counter, pad, y5 + d(5), inner_w - send_w - small * 2 - safety_w - gap * 4, d(20));
     let y6 = y5 + btn_h + gap;
     mv(ctrls[5], pad, y6, inner_w, d(20));
     let y7 = y6 + out_lbl;
@@ -5498,7 +5518,8 @@ fn ai_send(dlg: &mut Dialog) {
     }
     let max = ai_max_chars(dlg.owner);
     let mode = AiMode::from_index(mode_idx);
-    let red = match omnicrt_native::ai::prepare(&input_s, max) {
+    let words = ai_redact_words(dlg.owner);
+    let red = match omnicrt_native::ai::prepare_with(&input_s, max, &words) {
         Ok(r) => r,
         Err(b) => {
             let msg = b.message();
@@ -5517,6 +5538,7 @@ fn ai_send(dlg: &mut Dialog) {
             "MAC" => "MAC",
             "SN" => "SN",
             "EMAIL" => "邮箱",
+            "KW" => "自定义词",
             "ID" => "账号/标识",
             _ => "密码/密钥",
         };
@@ -5541,8 +5563,9 @@ fn ai_send(dlg: &mut Dialog) {
         endpoint.path
     );
     let preview = format!(
-        "将发送到：{where_}{}\n模型：{model_s}　模式：{}\n设备：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
+        "将发送到：{where_}{}\n数据去向：{}\n模型：{model_s}　模式：{}\n设备：{}\n{red_summary}\n\n———— 实际发出的内容 ————\n{}\n\n确认发送？",
         if endpoint.is_local() { "（本机模型，不出网）" } else { "" },
+        omnicrt_native::ai::data_destination(&base_s),
         mode.label(),
         if device_s.is_empty() { "不限".to_string() } else { device_s.clone() },
         red.text
@@ -5975,4 +5998,78 @@ pub fn ai_with_text(owner: HWND, text: &str, mode: Option<usize>, send: bool) {
             ai_set_status(dlg, "已填入终端选中内容，可在后面补充问题再发送");
         }
     }
+}
+
+
+fn ai_redact_words(owner: HWND) -> Vec<String> {
+    with_app(owner)
+        .and_then(|a| a.config.extra.get("aiRedactWords").and_then(|v| v.as_array()).cloned())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+        .unwrap_or_default()
+}
+
+fn ai_show_safety(dlg: &Dialog) {
+    let base_s = match &dlg.kind {
+        Kind::Ai { base, .. } => get_text(*base).trim().to_string(),
+        _ => return,
+    };
+    let text = omnicrt_native::ai::security_notice(&base_s, ai_redact_words(dlg.owner).len(), ai_max_chars(dlg.owner));
+    let body = wide_z(&text);
+    let title = wide_z("AI 助手 · 数据安全说明");
+    unsafe { MessageBoxW(dlg.hwnd, body.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION) };
+}
+
+fn ai_edit_words(dlg: &mut Dialog) {
+    let current = ai_redact_words(dlg.owner);
+    let mut picked: Option<String> = None;
+    let res_ptr: *mut Option<String> = &mut picked;
+    let mut modal = open_dialog(dlg.owner, "自定义脱敏词 / Redaction Words", 420, 400);
+    unsafe {
+        let hwnd = modal.hwnd;
+        wide_label(hwnd, "一行一个（也可用逗号分隔），不区分大小写，发送前替换为 <KW_n>：", 12, 12, 390);
+        wide_label(hwnd, "适合填客户名、站点名、项目代号；英文至少 3 字符，中文至少 2 字。", 12, 34, 390);
+        let edit = child(
+            hwnd,
+            inst(),
+            w!("EDIT"),
+            "",
+            WS_CHILD
+                | WS_VISIBLE
+                | WS_TABSTOP
+                | WS_BORDER
+                | WS_VSCROLL
+                | ES_MULTILINE as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_WANTRETURN as u32,
+            0,
+        );
+        MoveWindow(edit, d(12), d(60), d(380), d(250), 1);
+        set_text(edit, &current.join("\r\n"));
+        place_button(hwnd, D_OK, "保存", 240, 322, 72);
+        place_button(hwnd, D_CANCEL, "取消", 320, 322, 72);
+        apply_font(modal.owner, hwnd);
+        modal.kind = Kind::AiWords { edit, result: res_ptr };
+        SetFocus(edit);
+    }
+    pump(dlg.owner, &mut modal);
+    unsafe {
+        SetForegroundWindow(dlg.hwnd);
+    }
+    let Some(text) = picked else {
+        return;
+    };
+    let (words, short) = omnicrt_native::ai::parse_redact_words(&text);
+    let n = words.len();
+    if let Some(app) = with_app(dlg.owner) {
+        app.config.extra.insert("aiRedactWords".into(), words.into());
+        let _ = app.config.save(&app.config_path);
+    }
+    let mut msg = format!("已保存 {n} 个脱敏词");
+    if short > 0 {
+        msg.push_str(&format!("，忽略 {short} 个过短的词"));
+    }
+    if n >= omnicrt_native::ai::MAX_REDACT_WORDS {
+        msg.push_str(&format!("（最多 {} 个）", omnicrt_native::ai::MAX_REDACT_WORDS));
+    }
+    ai_set_status(dlg, &msg);
 }

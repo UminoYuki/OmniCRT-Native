@@ -242,8 +242,78 @@ pub fn check_input(input: &str, max_chars: usize) -> Result<(), Blocked> {
 
 /// Validate input then redact it. Never returns unredacted text on success.
 pub fn prepare(input: &str, max_chars: usize) -> Result<Redacted, Blocked> {
+    prepare_with(input, max_chars, &[])
+}
+
+/// Like [`prepare`], plus the user's own redaction words (customer/site names).
+pub fn prepare_with(input: &str, max_chars: usize, words: &[String]) -> Result<Redacted, Blocked> {
     check_input(input, max_chars)?;
-    Ok(redact(input.trim()))
+    Ok(redact_with(input.trim(), words))
+}
+
+pub const MAX_REDACT_WORDS: usize = 200;
+const MAX_REDACT_WORD_CHARS: usize = 64;
+
+/// Parse the redaction-word editor text: one word per line (commas also
+/// split). Returns the kept words and how many were dropped as too short
+/// (ASCII < 3 chars, others < 2) — short words would shred normal output.
+pub fn parse_redact_words(text: &str) -> (Vec<String>, usize) {
+    let mut out: Vec<String> = Vec::new();
+    let mut short = 0;
+    for raw in text.split(|c| matches!(c, '\n' | '\r' | ',' | '，' | ';' | '；')) {
+        let w: String = raw.trim().chars().take(MAX_REDACT_WORD_CHARS).collect();
+        if w.is_empty() {
+            continue;
+        }
+        let min = if w.is_ascii() { 3 } else { 2 };
+        if w.chars().count() < min {
+            short += 1;
+            continue;
+        }
+        let low = w.to_lowercase();
+        if out.iter().any(|o| o.to_lowercase() == low) {
+            continue;
+        }
+        out.push(w);
+        if out.len() >= MAX_REDACT_WORDS {
+            break;
+        }
+    }
+    (out, short)
+}
+
+fn lc(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
+}
+
+/// Case-insensitive replace of user words with `<KW_n>`; longest word wins.
+fn redact_words(text: &str, words: &[String], ctx: &mut Ctx) -> String {
+    let mut ws: Vec<Vec<char>> = words
+        .iter()
+        .map(|w| w.trim().chars().map(lc).collect::<Vec<_>>())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if ws.is_empty() {
+        return text.to_string();
+    }
+    ws.sort_by(|a, b| b.len().cmp(&a.len()));
+    let chars: Vec<char> = text.chars().collect();
+    let low: Vec<char> = chars.iter().map(|c| lc(*c)).collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    'outer: while i < chars.len() {
+        for w in &ws {
+            if low[i..].starts_with(w) {
+                let orig: String = chars[i..i + w.len()].iter().collect();
+                out.push_str(&ctx.tag("KW", &orig));
+                i += w.len();
+                continue 'outer;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    out
 }
 
 const SECRET_KEYS: &[&str] = &[
@@ -655,7 +725,12 @@ fn redact_patterns(text: &str, ctx: &mut Ctx) -> String {
 }
 
 pub fn redact(input: &str) -> Redacted {
+    redact_with(input, &[])
+}
+
+pub fn redact_with(input: &str, words: &[String]) -> Redacted {
     let mut ctx = Ctx { map: Vec::new() };
+    let input = redact_words(input, words, &mut ctx);
     let mut lines = Vec::new();
     for line in input.split('\n') {
         lines.push(redact_line_keywords(line, &mut ctx));
@@ -780,6 +855,58 @@ pub const AI_PRESETS: &[AiPreset] = &[
         note: "按量付费，价格便宜",
     },
 ];
+
+/// Where data sent to `base` ends up, in one line for the UI.
+pub fn data_destination(base: &str) -> String {
+    let Ok(e) = parse_endpoint(base) else {
+        return "未配置接口".into();
+    };
+    if e.is_local() {
+        return "本机模型，数据不出这台电脑".into();
+    }
+    let h = e.host.to_ascii_lowercase();
+    let known: &[(&str, &str)] = &[
+        ("bigmodel.cn", "智谱 AI（国内云服务）"),
+        ("groq.com", "Groq（境外云服务）"),
+        ("googleapis.com", "Google Gemini（境外云服务；免费档数据可能被用于训练模型）"),
+        ("openrouter.ai", "OpenRouter（境外云服务，会转发给实际模型的提供方）"),
+        ("siliconflow.cn", "硅基流动（国内云服务）"),
+        ("deepseek.com", "DeepSeek（国内云服务）"),
+    ];
+    for (suffix, label) in known {
+        if h == *suffix || h.ends_with(&format!(".{suffix}")) {
+            return (*label).to_string();
+        }
+    }
+    format!("自定义接口 {}，数据政策请自行确认", e.host)
+}
+
+/// Body of the in-app「安全说明」dialog.
+pub fn security_notice(base: &str, word_count: usize, max_chars: usize) -> String {
+    format!(
+        "【会发出去什么】\n\
+• 只发送 AI 输入框里的文字，不读取终端历史、会话日志、会话配置和密码。\n\
+• 从终端右键解析时，只发送你划选的那一段。\n\
+• 每次发送前都会弹出预览，预览里就是实际发出的全部内容。\n\n\
+【发送前在本机脱敏】\n\
+• 自动替换：IPv4/IPv6、MAC、GPON SN、邮箱、长十六进制串，以及 password、user、community、psk 等字段后面的值。\n\
+• 自定义脱敏词：当前 {word_count} 个（「设置」→「脱敏词」里维护客户名、站点名等）。\n\
+• 替换成 <IP_1>、<KW_1> 这样的占位符，回答回来后在本机还原，服务商只看到占位符。\n\n\
+【直接拦截，不会发送】\n\
+• 私钥、证书、PuTTY 密钥文件；超长编码串（疑似密钥、配置导出或固件）；超过 {max_chars} 字的内容。\n\n\
+【传输与存储】\n\
+• 远程接口强制 https，明文 http 只允许连本机模型（如 Ollama）。\n\
+• API Key 用 Windows DPAPI 加密保存，只有本机当前账户能解密；按服务商分开保存，不会发给别家。\n\
+• 每次请求记入本地 ai-audit.log，只记录脱敏后的内容，超过 1 MB 自动轮转。\n\
+• AI 回答只能复制、填入命令框或存为笔记，绝不会自动下发到设备。\n\n\
+【局限，请注意】\n\
+• 脱敏按规则匹配，认不出没加进脱敏词的客户名、站点名、description 描述、VLAN 命名等业务信息。\n\
+• 脱敏后的内容仍会到达服务商，各家对数据的保存和使用政策不同。\n\
+• 真正敏感的现网配置，请切换到「Ollama 本机」，数据不出这台电脑。\n\n\
+【当前数据去向】\n{}",
+        data_destination(base)
+    )
+}
 
 /// Index into [`AI_PRESETS`] whose host and port match `base`, if any.
 pub fn preset_for_base(base: &str) -> Option<usize> {
@@ -1140,5 +1267,38 @@ mod tests {
         let b = vec![0u8, 1, 0xab, 0xff];
         assert_eq!(from_hex(&to_hex(&b)).unwrap(), b);
         assert!(from_hex("abc").is_none());
+    }
+
+    #[test]
+    fn custom_words_redact_case_insensitive_and_restore() {
+        let words = vec!["Acmec".to_string(), "华南一号站".to_string()];
+        let r = redact_with("ACMEC-OLT-01 at 华南一号站, peer acmec", &words);
+        assert!(!r.text.to_lowercase().contains("acmec"));
+        assert!(!r.text.contains("华南一号站"));
+        assert!(r.text.contains("<KW_"));
+        let back = restore(&r.text, &r.map);
+        assert_eq!(back, "ACMEC-OLT-01 at 华南一号站, peer acmec");
+    }
+
+    #[test]
+    fn longest_word_wins() {
+        let words = vec!["Zeta".to_string(), "Zeta Norte".to_string()];
+        let r = redact_with("site Zeta Norte", &words);
+        assert_eq!(r.map.len(), 1);
+        assert_eq!(r.map[0].1, "Zeta Norte");
+    }
+
+    #[test]
+    fn parse_words_drops_short_and_dupes() {
+        let (w, short) = parse_redact_words("Acmec\r\nab\n移\n华南站\nacmec, Globexco；  \n");
+        assert_eq!(w, vec!["Acmec", "华南站", "Globexco"]);
+        assert_eq!(short, 2);
+    }
+
+    #[test]
+    fn destination_labels() {
+        assert!(data_destination("http://127.0.0.1:11434/v1").contains("不出"));
+        assert!(data_destination("https://api.deepseek.com/v1").contains("DeepSeek"));
+        assert!(data_destination("https://llm.example.com/v1").contains("自定义"));
     }
 }
