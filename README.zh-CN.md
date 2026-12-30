@@ -4,7 +4,7 @@
 
 面向网络工程与设备测试场景的轻量、低内存、纯原生 Rust 桌面终端客户端，定位为 Electron 版 SecureCRT 风格客户端的极小体积替代方案。
 
-**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.5.12`，单文件可执行程序约 **2.76 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
+**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.5.13`，单文件可执行程序约 **2.76 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
 
 ## 核心特性
 
@@ -33,7 +33,7 @@
 |---|---|---|
 | 运行时 | Chromium + Node.js | 纯原生 Rust + Win32 / GDI |
 | 常规空闲内存 | 150–400 MB | 极低原生内存占用（约 5–20 MB） |
-| 产物体积 | 80–200 MB（解压后） | 约 2.76 MB（`v0.5.12` MSVC Release 单文件 `.exe`） |
+| 产物体积 | 80–200 MB（解压后） | 约 2.76 MB（`v0.5.13` MSVC Release 单文件 `.exe`） |
 | SSH 实现 | 原生插件或 JS | `russh` + `ring`（无 OpenSSL / aws-lc） |
 
 ## 构建（Windows x64）

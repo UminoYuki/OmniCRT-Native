@@ -1021,7 +1021,14 @@ unsafe extern "system" fn frame_proc_dispatch(
                 || id == ID_CMD_CLEAR
             {
                 // Keep focus in the command bar while editing send options.
-            } else if id != ID_SEARCH && !combo_open && !keep_cmd_focus {
+            } else if id != ID_SEARCH
+                && id != ID_CMD_EDIT
+                && code == BN_CLICKED
+                && !combo_open
+                && !keep_cmd_focus
+            {
+                // Only real clicks: focus notifications (EN_KILLFOCUS) arrive mid
+                // mouse-down, and moving focus then cancels the button press.
                 schedule_focus_terminal(hwnd);
             }
             0
@@ -1838,9 +1845,6 @@ impl App {
     }
 
     fn on_command(&mut self, id: i32, code: u32) -> Deferred {
-        if id == ID_CMD_EDIT && code == EN_CHANGE {
-            return Deferred::None;
-        }
         if id == ID_SEARCH && code == EN_CHANGE {
             self.sidebar_filter = get_text(self.search);
             self.rebuild_sidebar_tree();
@@ -2037,7 +2041,11 @@ impl App {
                 Deferred::Ai
             }
             ID_CMD_SEND => {
-                if self.send_job.is_some() {
+                if code == 5 && self.send_job.is_none() {
+                    // Owner-drawn buttons report a fast second click as BN_DOUBLECLICKED.
+                    self.start_send_job(omnicrt_native::sendbar::Mode::Batch);
+                } else if code != BN_CLICKED {
+                } else if self.send_job.is_some() {
                     if !self.job_line_mode {
                         self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
                     }
@@ -2051,7 +2059,9 @@ impl App {
                 Deferred::None
             }
             ID_SB_STEP => {
-                if code == BN_CLICKED {
+                if code == 5 && self.send_job.is_none() {
+                    self.start_send_job(omnicrt_native::sendbar::Mode::Lines);
+                } else if code == BN_CLICKED {
                     if self.send_job.is_some() {
                         if self.job_line_mode {
                             self.stop_send_job(omnicrt_native::i18n::pick("已停止发送", "Sending stopped"));
@@ -5985,9 +5995,15 @@ impl App {
         use omnicrt_native::i18n::pick;
         use omnicrt_native::sendbar::{self, Mode};
         let Some((raw, base)) = self.sendbar_source(true) else {
+            omnicrt_native::applog::usage(if self.sb_selected_on {
+                "command bar send refused: nothing selected"
+            } else {
+                "command bar send refused: empty"
+            });
             return;
         };
         let Some(tab_id) = self.active().map(|t| t.id) else {
+            omnicrt_native::applog::usage("command bar send refused: not connected");
             self.set_status(pick(
                 "请先连接会话再发送命令",
                 "Connect a session before sending commands",
@@ -5995,6 +6011,7 @@ impl App {
             return;
         };
         if !self.tab_connected(tab_id) {
+            omnicrt_native::applog::usage("command bar send refused: not connected");
             self.set_status(pick(
                 "请先连接会话再发送命令",
                 "Connect a session before sending commands",
@@ -6007,6 +6024,7 @@ impl App {
             sendbar::Unit::Ms
         };
         let Some(interval) = sendbar::parse_interval_ms(&get_text(self.sb_interval), unit) else {
+            omnicrt_native::applog::usage("command bar send refused: invalid interval");
             self.set_status(pick(
                 "间隔不是有效数字，未发送",
                 "Interval is not a valid number; nothing sent",
@@ -6016,6 +6034,7 @@ impl App {
         let looping = self.sb_loop_on;
         let loop_count = if looping {
             let Some(n) = sendbar::parse_loop_count(&get_text(self.sb_loop_count)) else {
+                omnicrt_native::applog::usage("command bar send refused: invalid loop count");
                 self.set_status(pick(
                     "循环次数不是有效数字，未发送",
                     "Loop count is not a valid number; nothing sent",
