@@ -110,6 +110,21 @@ const D_AI_CFG: i32 = 82;
 const D_AI_DEVICE: i32 = 83;
 const D_AI_WORDS: i32 = 84;
 const D_AI_SAFETY: i32 = 85;
+const D_MV_SEARCH: i32 = 200;
+const D_MV_AUTO: i32 = 201;
+const D_MV_LIST: i32 = 202;
+const D_MV_NEW: i32 = 203;
+const D_MV_DEL: i32 = 204;
+const D_MV_COPY_L1: i32 = 205;
+const D_MV_COPY_L2: i32 = 206;
+const D_MV_SHOW_PW: i32 = 207;
+const D_MV_MAC: i32 = 208;
+const D_MV_PORT: i32 = 209;
+const D_MV_USER: i32 = 210;
+const D_MV_PW1: i32 = 211;
+const D_MV_PW2: i32 = 212;
+const D_MV_NOTE: i32 = 213;
+const D_MV_SAVE: i32 = 214;
 static AI_CFG_OPEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 const WM_APP_AI_DONE: u32 = WM_APP + 43;
 const NOTES_FONT_MIN: i32 = 10;
@@ -276,6 +291,20 @@ enum Kind {
         status: HWND,
         selected_id: Option<String>,
     },
+    MacVault {
+        search: HWND,
+        list: HWND,
+        mac: HWND,
+        port: HWND,
+        user: HWND,
+        pw1: HWND,
+        pw2: HWND,
+        note: HWND,
+        status: HWND,
+        shown_keys: Vec<(String, u16)>,
+        selected_key: Option<(String, u16)>,
+        broken: bool,
+    },
     Ai {
         ctrls: Vec<HWND>,
         base: HWND,
@@ -425,6 +454,18 @@ pub fn cmd_rename(owner: HWND, node_id: &str) {
     let mut dlg = open_dialog(owner, "重命名", 400, 155);
     unsafe { build_cmd_rename(&mut dlg, node_id) };
     pump(owner, &mut dlg);
+}
+
+pub fn mac_vault(owner: HWND) {
+    let mut dlg = open_dialog(owner, "ONU 密码管理", 680, 460);
+    unsafe {
+        build_mac_vault(dlg.hwnd, &mut dlg);
+    }
+    pump(owner, &mut dlg);
+    if let Kind::MacVault { pw1, pw2, .. } = &dlg.kind {
+        set_text(*pw1, "");
+        set_text(*pw2, "");
+    }
 }
 
 pub fn creds(owner: HWND) {
@@ -1273,6 +1314,14 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         launch_current_ext_tool(dlg);
         return;
     }
+    if id == D_MV_SEARCH && code == EN_CHANGE {
+        refresh_mac_vault_list(dlg, false);
+        return;
+    }
+    if id == D_MV_LIST && code == LBN_SELCHANGE {
+        load_selected_mac_vault(dlg);
+        return;
+    }
     if code != BN_CLICKED && id != D_OK && id != D_CANCEL {
         // Menu-less dialog buttons still report BN_CLICKED. Ignore edits.
         if id != D_CISCO && id != D_HUAWEI && id != D_PING {
@@ -1284,6 +1333,11 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         put_check(dlg, id, next);
         if let Some(hwnd) = checkbox_hwnd(dlg, id) {
             unsafe { InvalidateRect(hwnd, null(), 1) };
+        }
+        if id == D_MV_AUTO {
+            mac_vault_toggle_auto(dlg, next);
+        } else if id == D_MV_SHOW_PW {
+            mac_vault_toggle_show_pw(dlg, next);
         }
         return;
     }
@@ -1335,6 +1389,11 @@ fn on_dialog_command(dlg: &mut Dialog, id: i32, code: u32) {
         D_TOOLS_SAVE => {
             ext_tools_save(dlg);
         }
+        D_MV_NEW => mac_vault_new(dlg),
+        D_MV_DEL => mac_vault_delete(dlg),
+        D_MV_SAVE => mac_vault_save(dlg),
+        D_MV_COPY_L1 => mac_vault_copy(dlg, false),
+        D_MV_COPY_L2 => mac_vault_copy(dlg, true),
         D_TOOLS_LAUNCH => {
             launch_current_ext_tool(dlg);
         }
@@ -1756,7 +1815,7 @@ fn commit(dlg: &mut Dialog, id: i32) {
             }
             dlg.done = true;
         }
-        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } | Kind::ExtTools { .. } | Kind::Ai { .. } => dlg.done = true,
+        Kind::SessionLog { .. } | Kind::Creds { .. } | Kind::Notes { .. } | Kind::ExtTools { .. } | Kind::MacVault { .. } | Kind::Ai { .. } => dlg.done = true,
     }
 }
 
@@ -5027,13 +5086,13 @@ unsafe fn color_dialog(dlg: &Dialog, hdc: HDC, label: bool) -> LRESULT {
 }
 
 fn is_checkbox_id(id: i32) -> bool {
-    matches!(id, 70 | 71 | 72 | 73 | 74 | 117 | 121 | 122 | 125 | 128)
+    matches!(id, 70 | 71 | 72 | 73 | 74 | 117 | 121 | 122 | 125 | 128 | D_MV_AUTO | D_MV_SHOW_PW)
 }
 
 fn is_primary_id(id: i32) -> bool {
     matches!(
         id,
-        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE | D_TOOLS_SAVE | D_AI_SEND
+        D_OK | D_CONNECT | D_SAVE_CONNECT | D_APPLY | D_RUN | D_TFTP_TOGGLE | D_LOG_TOGGLE | D_NOTES_SAVE | D_TOOLS_SAVE | D_AI_SEND | D_MV_SAVE
     )
 }
 
@@ -5050,6 +5109,7 @@ fn checkbox_hwnd(dlg: &Dialog, id: i32) -> Option<HWND> {
         Kind::Button { send_enter, .. } if id == 70 => Some(*send_enter),
         Kind::Tftp { .. } if matches!(id, 71 | 72 | 73) => checkbox_by_id(dlg.hwnd, id),
         Kind::SessionLog { .. } if id == 74 => checkbox_by_id(dlg.hwnd, id),
+        Kind::MacVault { .. } if matches!(id, D_MV_AUTO | D_MV_SHOW_PW) => checkbox_by_id(dlg.hwnd, id),
         _ => None,
     }
 }
@@ -5082,6 +5142,7 @@ fn enter_commits(dlg: &Dialog) -> bool {
         | Kind::Creds { .. }
         | Kind::Notes { .. }
         | Kind::ExtTools { .. }
+        | Kind::MacVault { .. }
         | Kind::Ai { .. } => false,
         _ => true,
     })
@@ -5099,6 +5160,7 @@ fn commit_default(dlg: &mut Dialog) {
         | Kind::Creds { .. }
         | Kind::Notes { .. }
         | Kind::ExtTools { .. }
+        | Kind::MacVault { .. }
         | Kind::Ai { .. } => return,
     };
     commit(dlg, id);
@@ -6490,4 +6552,566 @@ fn ai_edit_words(dlg: &mut Dialog) {
         msg.push_str(&format!("（最多 {} 个）", omnicrt_native::ai::MAX_REDACT_WORDS));
     }
     ai_set_status(dlg, &msg);
+}
+
+
+unsafe fn build_mac_vault(hwnd: HWND, dlg: &mut Dialog) {
+    let mut rc: RECT = zeroed();
+    GetClientRect(hwnd, &mut rc);
+    let cw = (rc.right - rc.left).max(d(650));
+    let ch = (rc.bottom - rc.top).max(d(410));
+    let pad = d(12);
+    let gap = d(8);
+    let inner_w = cw - pad * 2;
+    let row_h = d(24);
+    let cb_px = d(DIALOG_CHECKBOX_PX);
+
+    // Row 1: Search box + Auto-save/fill toggle
+    let y0 = pad;
+    let lbl_search = child(hwnd, inst(), w!("STATIC"), "搜索", WS_CHILD | WS_VISIBLE, 0);
+    let search = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_MV_SEARCH,
+    );
+    set_cue_banner(search, "按 MAC、用户名、端口或备注筛选");
+    let auto_chk = child(
+        hwnd,
+        inst(),
+        w!("BUTTON"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        D_MV_AUTO,
+    );
+    super::chrome::subclass_button(auto_chk);
+    let auto_lbl = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "自动保存并填充 (Telnet 23/26)",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    let auto_lbl_w = d(205);
+    let search_lbl_w = d(34);
+    let search_w = (inner_w - search_lbl_w - gap - cb_px - d(6) - auto_lbl_w - d(12)).max(d(180));
+    MoveWindow(lbl_search, pad, y0 + d(4), search_lbl_w, d(18), 1);
+    MoveWindow(search, pad + search_lbl_w + gap, y0, search_w, row_h, 1);
+    let auto_x = pad + inner_w - auto_lbl_w - d(6) - cb_px;
+    MoveWindow(auto_chk, auto_x, y0 + (row_h - cb_px) / 2, cb_px, cb_px, 1);
+    MoveWindow(auto_lbl, auto_x + cb_px + d(6), y0 + d(4), auto_lbl_w, d(18), 1);
+
+    let auto_on = with_app(dlg.owner)
+        .map(|a| a.onu_vault_enabled())
+        .unwrap_or(true);
+    put_check(dlg, D_MV_AUTO, auto_on);
+
+    // Row 2: Record list
+    let list_y = y0 + row_h + gap;
+    let list_h = d(146);
+    let list = child(
+        hwnd,
+        inst(),
+        w!("LISTBOX"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | LBS_NOTIFY as u32
+            | LBS_NOINTEGRALHEIGHT as u32,
+        D_MV_LIST,
+    );
+    MoveWindow(list, pad, list_y, inner_w, list_h, 1);
+
+    // Row 3: Action buttons + Show plaintext toggle
+    let btn_y = list_y + list_h + gap;
+    let btn_h = d(26);
+    place_button(hwnd, D_MV_NEW, "+ 新增", 0, 0, 74);
+    place_button(hwnd, D_MV_DEL, "删除", 0, 0, 60);
+    place_button(hwnd, D_MV_COPY_L1, "复制一级密码", 0, 0, 104);
+    place_button(hwnd, D_MV_COPY_L2, "复制二级密码", 0, 0, 104);
+    MoveWindow(GetDlgItem(hwnd, D_MV_NEW), pad, btn_y, d(74), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_DEL), pad + d(82), btn_y, d(60), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L1), pad + d(150), btn_y, d(104), btn_h, 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_COPY_L2), pad + d(262), btn_y, d(104), btn_h, 1);
+
+    let show_chk = child(
+        hwnd,
+        inst(),
+        w!("BUTTON"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW as u32,
+        D_MV_SHOW_PW,
+    );
+    super::chrome::subclass_button(show_chk);
+    let show_lbl = child(hwnd, inst(), w!("STATIC"), "显示明文密码", WS_CHILD | WS_VISIBLE, 0);
+    let show_lbl_w = d(96);
+    let show_x = pad + inner_w - show_lbl_w - d(6) - cb_px;
+    MoveWindow(show_chk, show_x, btn_y + (btn_h - cb_px) / 2, cb_px, cb_px, 1);
+    MoveWindow(show_lbl, show_x + cb_px + d(6), btn_y + d(5), show_lbl_w, d(18), 1);
+    put_check(dlg, D_MV_SHOW_PW, false);
+
+    // Row 4: MAC + Port + Username
+    let y1 = btn_y + btn_h + d(10);
+    let lbl_w = d(68);
+    let lbl_mac = child(hwnd, inst(), w!("STATIC"), "MAC 地址", WS_CHILD | WS_VISIBLE, 0);
+    let mac = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_MV_MAC,
+    );
+    set_cue_banner(mac, "00:11:22:AA:BB:CC");
+    let lbl_port = child(hwnd, inst(), w!("STATIC"), "端口", WS_CHILD | WS_VISIBLE, 0);
+    let port = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "23",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_MV_PORT,
+    );
+    let lbl_user = child(hwnd, inst(), w!("STATIC"), "用户名", WS_CHILD | WS_VISIBLE, 0);
+    let user = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_MV_USER,
+    );
+    let mac_w = d(190);
+    let port_lbl_w = d(36);
+    let port_w = d(62);
+    let user_lbl_w = d(48);
+    let mut x = pad;
+    MoveWindow(lbl_mac, x, y1 + d(4), lbl_w, d(18), 1);
+    x += lbl_w + d(6);
+    MoveWindow(mac, x, y1, mac_w, row_h, 1);
+    x += mac_w + d(12);
+    MoveWindow(lbl_port, x, y1 + d(4), port_lbl_w, d(18), 1);
+    x += port_lbl_w + d(6);
+    MoveWindow(port, x, y1, port_w, row_h, 1);
+    x += port_w + d(12);
+    MoveWindow(lbl_user, x, y1 + d(4), user_lbl_w, d(18), 1);
+    x += user_lbl_w + d(6);
+    MoveWindow(user, x, y1, (pad + inner_w - x).max(d(80)), row_h, 1);
+
+    // Row 5: L1 Password + L2 Password (both masked by default)
+    let y2 = y1 + row_h + gap;
+    let lbl_pw1 = child(hwnd, inst(), w!("STATIC"), "一级密码", WS_CHILD | WS_VISIBLE, 0);
+    let pw1 = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | ES_AUTOHSCROLL as u32
+            | ES_PASSWORD as u32,
+        D_MV_PW1,
+    );
+    let lbl_pw2 = child(hwnd, inst(), w!("STATIC"), "二级密码", WS_CHILD | WS_VISIBLE, 0);
+    let pw2 = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | ES_AUTOHSCROLL as u32
+            | ES_PASSWORD as u32,
+        D_MV_PW2,
+    );
+    set_cue_banner(pw2, "可选，en / enable 密码");
+    let half_w = (inner_w - d(12)) / 2;
+    let pw1_w = (half_w - lbl_w - d(6)).max(d(100));
+    MoveWindow(lbl_pw1, pad, y2 + d(4), lbl_w, d(18), 1);
+    MoveWindow(pw1, pad + lbl_w + d(6), y2, pw1_w, row_h, 1);
+    let rx = pad + half_w + d(12);
+    MoveWindow(lbl_pw2, rx, y2 + d(4), lbl_w, d(18), 1);
+    MoveWindow(pw2, rx + lbl_w + d(6), y2, (pad + inner_w - (rx + lbl_w + d(6))).max(d(100)), row_h, 1);
+
+    // Row 6: Note
+    let y3 = y2 + row_h + gap;
+    let lbl_note = child(hwnd, inst(), w!("STATIC"), "备注", WS_CHILD | WS_VISIBLE, 0);
+    let note = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        D_MV_NOTE,
+    );
+    set_cue_banner(note, "可选，设备型号或备注");
+    MoveWindow(lbl_note, pad, y3 + d(4), lbl_w, d(18), 1);
+    MoveWindow(note, pad + lbl_w + d(6), y3, inner_w - lbl_w - d(6), row_h, 1);
+
+    // Row 7: Vault file hint
+    let y4 = y3 + row_h + gap;
+    let path_hint = with_app(dlg.owner)
+        .map(|a| format!("DPAPI 本机用户加密存储：{}", a.vault_path().display()))
+        .unwrap_or_default();
+    let lbl_path = child(hwnd, inst(), w!("STATIC"), &path_hint, WS_CHILD | WS_VISIBLE, 0);
+    MoveWindow(lbl_path, pad, y4, inner_w, d(18), 1);
+
+    // Bottom Row: Status + Save + Close
+    let bottom_y = ch - pad - d(28);
+    let save_w = d(80);
+    let close_w = d(76);
+    let status = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "选择记录可编辑、复制或删除；点「+ 新增」手动录入",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    place_button(hwnd, D_MV_SAVE, "保存", 0, 0, 80);
+    place_button(hwnd, D_CANCEL, "关闭", 0, 0, 76);
+    MoveWindow(status, pad, bottom_y + d(5), inner_w - save_w - close_w - gap * 2, d(20), 1);
+    MoveWindow(GetDlgItem(hwnd, D_MV_SAVE), pad + inner_w - save_w - close_w - gap, bottom_y, save_w, d(28), 1);
+    MoveWindow(GetDlgItem(hwnd, D_CANCEL), pad + inner_w - close_w, bottom_y, close_w, d(28), 1);
+
+    apply_font(dlg.owner, hwnd);
+    if let Some(colors) = dialog_palette(dlg) {
+        let theme_w = wide_z(if colors.dark { "DarkMode_Explorer" } else { "Explorer" });
+        let _ = SetWindowTheme(list, theme_w.as_ptr(), null());
+    }
+
+    dlg.kind = Kind::MacVault {
+        search,
+        list,
+        mac,
+        port,
+        user,
+        pw1,
+        pw2,
+        note,
+        status,
+        shown_keys: Vec::new(),
+        selected_key: None,
+        broken: false,
+    };
+    refresh_mac_vault_list(dlg, true);
+}
+
+fn refresh_mac_vault_list(dlg: &mut Dialog, sync_editor: bool) {
+    let Kind::MacVault {
+        search,
+        list,
+        status,
+        shown_keys,
+        selected_key,
+        broken,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    let query = get_text(*search);
+    let result = with_app(dlg.owner)
+        .map(|a| a.vault_records_search(&query))
+        .unwrap_or_else(|| Ok(Vec::new()));
+
+    unsafe {
+        SendMessageW(*list, LB_RESETCONTENT, 0, 0);
+    }
+    shown_keys.clear();
+
+    match result {
+        Ok(records) => {
+            *broken = false;
+            let mut select_idx: Option<usize> = None;
+            for (idx, rec) in records.iter().enumerate() {
+                let row = wide_z(&super::macvault_ui::format_record_row(rec));
+                unsafe {
+                    SendMessageW(*list, LB_ADDSTRING, 0, row.as_ptr() as LPARAM);
+                }
+                let key = (rec.mac.clone(), rec.port);
+                if selected_key.as_ref() == Some(&key) {
+                    select_idx = Some(idx);
+                }
+                shown_keys.push(key);
+            }
+            if select_idx.is_none() && !records.is_empty() && sync_editor {
+                select_idx = Some(0);
+            }
+            if let Some(i) = select_idx {
+                unsafe {
+                    SendMessageW(*list, LB_SETCURSEL, i, 0);
+                }
+                if sync_editor {
+                    load_selected_mac_vault(dlg);
+                }
+            } else if sync_editor {
+                *selected_key = None;
+            }
+        }
+        Err(err) => {
+            *broken = true;
+            set_text(*status, &format!("密码库损坏或无法解密（原文件已保留）：{err}"));
+            unsafe {
+                EnableWindow(GetDlgItem(dlg.hwnd, D_MV_SAVE), 0);
+                EnableWindow(GetDlgItem(dlg.hwnd, D_MV_DEL), 0);
+            }
+        }
+    }
+}
+
+fn load_selected_mac_vault(dlg: &mut Dialog) {
+    let Kind::MacVault {
+        list,
+        mac,
+        port,
+        user,
+        pw1,
+        pw2,
+        note,
+        shown_keys,
+        selected_key,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    let idx = unsafe { SendMessageW(*list, LB_GETCURSEL, 0, 0) };
+    if idx < 0 || (idx as usize) >= shown_keys.len() {
+        return;
+    }
+    let key = shown_keys[idx as usize].clone();
+    let rec = with_app(dlg.owner).and_then(|a| {
+        a.vault_records_search("")
+            .ok()
+            .and_then(|v| v.into_iter().find(|r| r.mac == key.0 && r.port == key.1))
+    });
+    if let Some(r) = rec {
+        set_text(*mac, &r.mac);
+        set_text(*port, &r.port.to_string());
+        set_text(*user, &r.username);
+        set_text(*pw1, r.password.expose());
+        set_text(
+            *pw2,
+            r.enable_password
+                .as_ref()
+                .map(|s| s.expose())
+                .unwrap_or(""),
+        );
+        set_text(*note, r.note.as_deref().unwrap_or(""));
+        *selected_key = Some(key);
+    }
+}
+
+fn mac_vault_new(dlg: &mut Dialog) {
+    let Kind::MacVault {
+        list,
+        mac,
+        port,
+        user,
+        pw1,
+        pw2,
+        note,
+        status,
+        selected_key,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    *selected_key = None;
+    unsafe {
+        SendMessageW(*list, LB_SETCURSEL, usize::MAX, 0);
+    }
+    set_text(*mac, "");
+    set_text(*port, "23");
+    set_text(*user, "");
+    set_text(*pw1, "");
+    set_text(*pw2, "");
+    set_text(*note, "");
+    set_text(*status, "请输入 MAC、端口、用户名和密码后点「保存」");
+    unsafe {
+        SetFocus(*mac);
+    }
+}
+
+fn mac_vault_save(dlg: &mut Dialog) {
+    let Kind::MacVault {
+        mac,
+        port,
+        user,
+        pw1,
+        pw2,
+        note,
+        status,
+        selected_key,
+        broken,
+        ..
+    } = &mut dlg.kind
+    else {
+        return;
+    };
+    if *broken {
+        return;
+    }
+    let mac_raw = get_text(*mac);
+    let port_raw = get_text(*port);
+    let user_raw = get_text(*user);
+    let pw1_raw = get_text(*pw1);
+    let pw2_raw = get_text(*pw2);
+    let note_raw = get_text(*note);
+
+    let Ok(port_num) = port_raw.trim().parse::<u16>() else {
+        set_text(*status, "端口必须是 1~65535 的数字");
+        return;
+    };
+    if port_num == 0 {
+        set_text(*status, "端口必须是 1~65535 的数字");
+        return;
+    }
+    let Ok(mut rec) = omnicrt_native::macvault::Record::new(
+        mac_raw.trim(),
+        port_num,
+        user_raw.trim(),
+        pw1_raw.as_str(),
+    ) else {
+        set_text(*status, "请填写合法的 MAC 地址、用户名和一级密码");
+        return;
+    };
+    if !pw2_raw.is_empty() {
+        rec.enable_password = Some(omnicrt_native::macvault::Secret::new(pw2_raw));
+    }
+    let note_trim = note_raw.trim();
+    if !note_trim.is_empty() {
+        rec.note = Some(note_trim.to_string());
+    }
+    let old_key = selected_key.clone();
+    let new_key = (rec.mac.clone(), rec.port);
+    let res = with_app(dlg.owner)
+        .map(|a| a.vault_upsert_record(old_key, rec))
+        .unwrap_or_else(|| Err("无法访问主窗口".into()));
+    match res {
+        Ok(()) => {
+            *selected_key = Some(new_key.clone());
+            set_text(*status, &format!("已保存 {}（端口 {}）", new_key.0, new_key.1));
+            refresh_mac_vault_list(dlg, true);
+        }
+        Err(e) => {
+            set_text(*status, &format!("保存失败：{e}"));
+        }
+    }
+}
+
+fn mac_vault_delete(dlg: &mut Dialog) {
+    let (key, status_hwnd, broken) = match &dlg.kind {
+        Kind::MacVault {
+            selected_key,
+            status,
+            broken,
+            ..
+        } => (selected_key.clone(), *status, *broken),
+        _ => return,
+    };
+    if broken {
+        return;
+    }
+    let Some((mac, port)) = key else {
+        set_text(status_hwnd, "请先在列表中选择一条记录");
+        return;
+    };
+    let msg = format!("确定删除 {}（端口 {}）的密码记录？", mac, port);
+    if !confirm(dlg.hwnd, &msg) {
+        return;
+    }
+    let res = with_app(dlg.owner)
+        .map(|a| a.vault_delete_record(&mac, port))
+        .unwrap_or_else(|| Err("无法访问主窗口".into()));
+    match res {
+        Ok(()) => {
+            if let Kind::MacVault {
+                mac: m_ed,
+                port: p_ed,
+                user,
+                pw1,
+                pw2,
+                note,
+                selected_key,
+                ..
+            } = &mut dlg.kind
+            {
+                *selected_key = None;
+                set_text(*m_ed, "");
+                set_text(*p_ed, "23");
+                set_text(*user, "");
+                set_text(*pw1, "");
+                set_text(*pw2, "");
+                set_text(*note, "");
+            }
+            set_text(status_hwnd, &format!("已删除 {}（端口 {}）", mac, port));
+            refresh_mac_vault_list(dlg, true);
+        }
+        Err(e) => {
+            set_text(status_hwnd, &format!("删除失败：{e}"));
+        }
+    }
+}
+
+fn mac_vault_copy(dlg: &Dialog, enable_pw: bool) {
+    let Kind::MacVault {
+        pw1, pw2, status, ..
+    } = &dlg.kind
+    else {
+        return;
+    };
+    let (ctrl, label) = if enable_pw {
+        (*pw2, "二级密码")
+    } else {
+        (*pw1, "一级密码")
+    };
+    let val = get_text(ctrl);
+    if val.is_empty() {
+        set_text(*status, &format!("{label}为空"));
+    } else {
+        clipboard_set(dlg.hwnd, &val);
+        set_text(*status, &format!("已复制{label}到剪贴板"));
+    }
+}
+
+fn mac_vault_toggle_auto(dlg: &Dialog, on: bool) {
+    if let Some(app) = with_app(dlg.owner) {
+        app.set_onu_vault_enabled(on);
+    }
+    if let Kind::MacVault { status, .. } = &dlg.kind {
+        set_text(
+            *status,
+            if on {
+                "已开启自动保存并填充（下次连接生效）"
+            } else {
+                "已关闭自动保存并填充（已保存记录保留）"
+            },
+        );
+    }
+}
+
+fn mac_vault_toggle_show_pw(dlg: &Dialog, show: bool) {
+    let Kind::MacVault { pw1, pw2, .. } = &dlg.kind else {
+        return;
+    };
+    let ch: usize = if show { 0 } else { 0x25CF };
+    unsafe {
+        SendMessageW(*pw1, EM_SETPASSWORDCHAR, ch, 0);
+        SendMessageW(*pw2, EM_SETPASSWORDCHAR, ch, 0);
+        InvalidateRect(*pw1, null(), 1);
+        InvalidateRect(*pw2, null(), 1);
+    }
 }

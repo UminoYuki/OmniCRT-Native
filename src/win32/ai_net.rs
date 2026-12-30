@@ -150,11 +150,12 @@ fn blob(data: &[u8]) -> CRYPT_INTEGER_BLOB {
     }
 }
 
-/// Encrypt with DPAPI bound to the current Windows user.
-pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+const ONU_VAULT_ENTROPY: &[u8] = b"OmniCRT-Native/onu-mac-vault/v1";
+
+fn protect_with(plain: &[u8], entropy_bytes: &[u8]) -> Option<Vec<u8>> {
     unsafe {
         let input = blob(plain);
-        let entropy = blob(ENTROPY);
+        let entropy = blob(entropy_bytes);
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
         if CryptProtectData(&input, null(), &entropy, null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) == 0 {
             return None;
@@ -165,10 +166,10 @@ pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+fn unprotect_with(cipher: &[u8], entropy_bytes: &[u8]) -> Option<Vec<u8>> {
     unsafe {
         let input = blob(cipher);
-        let entropy = blob(ENTROPY);
+        let entropy = blob(entropy_bytes);
         let mut out = CRYPT_INTEGER_BLOB { cbData: 0, pbData: null_mut() };
         if CryptUnprotectData(&input, null_mut(), &entropy, null(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out) == 0 {
             return None;
@@ -178,4 +179,22 @@ pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
         LocalFree(out.pbData as HLOCAL);
         Some(v)
     }
+}
+
+/// Encrypt with DPAPI bound to the current Windows user.
+pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
+    protect_with(plain, ENTROPY)
+}
+
+pub fn unprotect(cipher: &[u8]) -> Option<Vec<u8>> {
+    unprotect_with(cipher, ENTROPY)
+}
+
+/// DPAPI encryption isolated for the ONU MAC password vault.
+pub fn protect_onu_vault(plain: &[u8]) -> Option<Vec<u8>> {
+    protect_with(plain, ONU_VAULT_ENTROPY)
+}
+
+pub fn unprotect_onu_vault(cipher: &[u8]) -> Option<Vec<u8>> {
+    unprotect_with(cipher, ONU_VAULT_ENTROPY)
 }

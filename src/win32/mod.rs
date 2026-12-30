@@ -7,6 +7,7 @@ mod chrome;
 mod cmdtree;
 mod dialogs;
 mod keys;
+mod macvault_ui;
 mod term;
 
 use omnicrt_native::backend::{Backend, BackendCmd, BackendEvt, ConnStatus};
@@ -64,6 +65,8 @@ const ID_NOTES: i32 = 1023;
 const ID_TOOLS: i32 = 1024;
 const ID_TOOLS_MANAGE: i32 = 1025;
 const ID_AI: i32 = 1026;
+const ID_MACVAULT: i32 = 1027;
+const ID_MACVAULT_TOGGLE: i32 = 1028;
 const ID_EXT_TOOL_BASE: i32 = 4200;
 pub(super) const ID_TERM_COPY: i32 = 4101;
 pub(super) const ID_TERM_AI_PARSE: i32 = 4102;
@@ -105,6 +108,8 @@ const ID_CM_CTX_PROPS: i32 = 4510;
 const ID_CM_CTX_COPY_CONTENT: i32 = 4511;
 const ID_CM_CTX_FILL_CMD: i32 = 4512;
 const WM_APP_FOCUS_TERM: u32 = WM_APP + 20;
+const WM_APP_MACVAULT_ARP: u32 = WM_APP + 60;
+const WM_APP_MACVAULT_ASK: u32 = WM_APP + 61;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SidebarPane {
@@ -147,6 +152,7 @@ pub(super) struct Tab {
     script_running: bool,
     reconnect_hint_pending: bool,
     reconnect_hint_shown: bool,
+    vault: macvault_ui::TabVault,
 }
 
 pub struct App {
@@ -226,6 +232,11 @@ pub struct App {
     pub(super) ai_docked: bool,
     pub(super) notes_dock_width: i32,
     notes_dock_rect: RECT,
+    vault_state: macvault_ui::VaultState,
+    arp_tx: crossbeam_channel::Sender<macvault_ui::ArpResult>,
+    arp_rx: crossbeam_channel::Receiver<macvault_ui::ArpResult>,
+    pending_vault_updates: std::collections::VecDeque<macvault_ui::PendingVaultUpdate>,
+    asking_vault_update: bool,
 }
 
 // windows-sys 0.59 exposes SetProcessWorkingSetSizeEx, not the older
@@ -324,6 +335,7 @@ pub fn run() {
     let data_dir = config.resolved_data_dir(&config_path);
     let store = Store::load(data_dir);
     let backend = Backend::spawn();
+    let (arp_tx, arp_rx) = crossbeam_channel::unbounded();
 
     let app = Box::new(App {
         hwnd: null_mut(),
@@ -406,6 +418,11 @@ pub fn run() {
             right: 0,
             bottom: 0,
         },
+        vault_state: macvault_ui::VaultState::Unloaded,
+        arp_tx,
+        arp_rx,
+        pending_vault_updates: std::collections::VecDeque::new(),
+        asking_vault_update: false,
     });
     let raw = Box::into_raw(app);
 
@@ -562,6 +579,14 @@ unsafe extern "system" fn frame_proc(
         }
         WM_APP_FOCUS_TERM => {
             focus_term_unless_search(&*ptr);
+            0
+        }
+        WM_APP_MACVAULT_ARP => {
+            (*ptr).drain_arp();
+            0
+        }
+        WM_APP_MACVAULT_ASK => {
+            process_pending_vault_update(ptr);
             0
         }
         WM_ACTIVATE => {
@@ -1383,6 +1408,7 @@ impl App {
     }
 
     fn drain_backend(&mut self) {
+        self.drain_arp();
         let mut dirty = false;
         while let Some(evt) = self.backend.try_recv() {
             match evt {
@@ -1398,6 +1424,8 @@ impl App {
                         match status {
                             ConnStatus::Disconnected | ConnStatus::Error => {
                                 tab.reconnect_hint_pending = true;
+                                let enc = tab.session.encoding.clone();
+                                tab.vault.reset(&enc);
                             }
                             ConnStatus::Connected => {
                                 tab.reconnect_hint_pending = false;
@@ -1412,9 +1440,20 @@ impl App {
                     self.rebuild_tabs();
                     dirty = true;
                 }
+                BackendEvt::TelnetPeer { id, local, peer } => {
+                    self.on_telnet_peer(id, local, peer);
+                }
                 BackendEvt::Data { id, text, .. } => {
+                    let mut vault_actions = None;
                     if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == id) {
                         feed_tab(tab, &text);
+                        let actions = tab.vault.feed_output(&text);
+                        if !actions.is_empty() {
+                            vault_actions = Some((tab.vault.generation, actions));
+                        }
+                    }
+                    if let Some((gen, actions)) = vault_actions {
+                        self.handle_macvault_actions(id, gen, actions);
                     }
                     dirty = true;
                 }
@@ -1574,6 +1613,12 @@ impl App {
             ID_DATA => Deferred::Data,
             ID_TFTP => Deferred::Tftp,
             ID_CREDS => Deferred::Creds,
+            ID_MACVAULT => Deferred::MacVault,
+            ID_MACVAULT_TOGGLE => {
+                let next = !self.onu_vault_enabled();
+                self.set_onu_vault_enabled(next);
+                Deferred::None
+            }
             ID_NOTES => Deferred::Notes,
             ID_TOOLS => {
                 if self.store.tools.is_empty() {
@@ -1890,11 +1935,19 @@ impl App {
             return;
         }
         let id = tab.id;
+        let mut vault_actions = None;
         if let Some(tab) = self.active_mut() {
             tab.parser.screen_mut().set_scrollback(0);
             tab.selection = None;
+            let actions = tab.vault.feed_input_bytes(&data);
+            if !actions.is_empty() {
+                vault_actions = Some((tab.vault.generation, actions));
+            }
         }
         self.backend.send(BackendCmd::Input { id, data });
+        if let Some((gen, actions)) = vault_actions {
+            self.handle_macvault_actions(id, gen, actions);
+        }
         invalidate(self.term);
     }
 
@@ -1951,6 +2004,7 @@ impl App {
             script_running: false,
             reconnect_hint_pending: false,
             reconnect_hint_shown: false,
+            vault: macvault_ui::TabVault::new(&session.encoding),
         });
         self.active = self.tabs.len() - 1;
         self.recreate_fonts();
@@ -2023,14 +2077,18 @@ impl App {
             tab.status_msg = "Reconnecting…".into();
             tab.reconnect_hint_pending = false;
             tab.title = format!("{} · {}", tab.session.name, status_label(tab.status));
+            let enc = tab.session.encoding.clone();
+            tab.vault.reset(&enc);
         }
         self.rebuild_tabs();
         self.refresh_status();
     }
 
     fn disconnect(&mut self) {
-        if let Some(tab) = self.active() {
+        if let Some(tab) = self.active_mut() {
             let id = tab.id;
+            let enc = tab.session.encoding.clone();
+            tab.vault.reset(&enc);
             self.backend.send(BackendCmd::Disconnect { id });
         }
     }
@@ -2287,7 +2345,15 @@ impl App {
         };
         match button.action.as_str() {
             "hex" => match parse_hex(&button.content) {
-                Ok(bytes) => self.send_input(bytes),
+                Ok(bytes) => {
+                    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+                        if let Some(tab) = self.active_mut() {
+                            let enc = tab.session.encoding.clone();
+                            tab.vault.reset(&enc);
+                        }
+                    }
+                    self.send_input(bytes);
+                }
                 Err(err) => self.set_status(&err),
             },
             "script" => self.run_script(&button.content),
@@ -2313,6 +2379,8 @@ impl App {
                         if let Some(tab) = self.active_mut() {
                             tab.parser.screen_mut().set_scrollback(0);
                             tab.selection = None;
+                            let enc = tab.session.encoding.clone();
+                            tab.vault.reset(&enc);
                         }
                         let tx = self.backend.sender();
                         std::thread::spawn(move || {
@@ -2355,6 +2423,8 @@ impl App {
         }
         tab.script_running = true;
         tab.script_log.clear();
+        let enc = tab.session.encoding.clone();
+        tab.vault.reset(&enc);
         let id = tab.id;
         self.backend.send(BackendCmd::RunScript {
             id,
@@ -2537,6 +2607,12 @@ impl App {
     pub(super) fn reload_store(&mut self) {
         let dir = self.config.resolved_data_dir(&self.config_path);
         self.store = Store::load(dir);
+        self.vault_state = macvault_ui::VaultState::Unloaded;
+        self.pending_vault_updates.clear();
+        for tab in &mut self.tabs {
+            let enc = tab.session.encoding.clone();
+            tab.vault.reset(&enc);
+        }
         self.rebuild_tree();
         self.rebuild_cmd_tree();
         self.fill_group_combo();
@@ -2728,9 +2804,16 @@ impl App {
                 }
             }
             if !bytes.is_empty() {
+                let actions = tab.vault.feed_input_bytes(&bytes);
+                let gen = tab.vault.generation;
                 self.backend.send(BackendCmd::Input { id, data: bytes });
+                if !actions.is_empty() {
+                    self.handle_macvault_actions(id, gen, actions);
+                }
             }
         } else {
+            let enc = tab.session.encoding.clone();
+            tab.vault.reset(&enc);
             let tx = self.backend.sender();
             std::thread::spawn(move || {
                 for step in steps {
@@ -2780,6 +2863,8 @@ impl App {
                         let tab = &mut self.tabs[idx];
                         tab.script_running = true;
                         tab.script_log.clear();
+                        let enc = tab.session.encoding.clone();
+                        tab.vault.reset(&enc);
                         let tid = tab.id;
                         self.backend.send(BackendCmd::RunScript {
                             id: tid,
@@ -3274,7 +3359,8 @@ impl App {
             let mut rc: RECT = zeroed();
             GetWindowRect(btn, &mut rc);
             self.menu_labels.clear();
-            let menu = build_menu(&mut self.menu_labels);
+            let vault_on = self.onu_vault_enabled();
+            let menu = build_menu(&mut self.menu_labels, vault_on);
             TrackPopupMenu(
                 menu,
                 TPM_LEFTALIGN | TPM_TOPALIGN,
@@ -3813,7 +3899,7 @@ unsafe fn font_face_contains(hwnd: HWND, font: HFONT, needle: &str) -> bool {
     name.contains(&needle.to_lowercase())
 }
 
-unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
+unsafe fn build_menu(labels: &mut Vec<String>, onu_vault_on: bool) -> HMENU {
     let bar = CreatePopupMenu();
     let file = CreatePopupMenu();
     append_menu(file, ID_QUICK, "Quick Connect", labels);
@@ -3838,6 +3924,17 @@ unsafe fn build_menu(labels: &mut Vec<String>) -> HMENU {
     append_menu(tools, ID_DATA, "Data Source", labels);
     append_menu(tools, ID_TFTP, "TFTP Server", labels);
     append_menu(tools, ID_CREDS, "Telnet Creds", labels);
+    append_menu(tools, ID_MACVAULT, "ONU 密码管理...", labels);
+    append_menu(
+        tools,
+        ID_MACVAULT_TOGGLE,
+        if onu_vault_on {
+            "✓ 自动保存并填充 ONU 密码"
+        } else {
+            "   自动保存并填充 ONU 密码"
+        },
+        labels,
+    );
     append_menu(tools, ID_NOTES, "Command Notes", labels);
     append_menu(tools, ID_TOOLS_MANAGE, "External Tools...", labels);
     append_menu(tools, ID_AI, "AI Assistant", labels);
@@ -4096,6 +4193,7 @@ enum Deferred {
     Data,
     Tftp,
     Creds,
+    MacVault,
     Notes,
     ToolsManage,
     Ai,
@@ -4124,6 +4222,7 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
         Deferred::Data => dialogs::data_source(hwnd),
         Deferred::Tftp => dialogs::tftp(hwnd),
         Deferred::Creds => dialogs::creds(hwnd),
+        Deferred::MacVault => dialogs::mac_vault(hwnd),
         Deferred::Notes => dialogs::notes(hwnd),
         Deferred::ToolsManage => dialogs::ext_tools(hwnd),
         Deferred::Ai => dialogs::ai(hwnd),
@@ -4248,5 +4347,423 @@ fn feed_tab(tab: &mut Tab, text: &str) {
                 tab.stamps.add_scrolled(1);
             }
         }
+    }
+}
+
+
+impl App {
+    pub(super) fn onu_vault_enabled(&self) -> bool {
+        self.config
+            .extra
+            .get("onuPasswordVault")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true)
+    }
+
+    pub(super) fn set_onu_vault_enabled(&mut self, on: bool) {
+        self.config.extra.insert(
+            "onuPasswordVault".to_string(),
+            serde_json::Value::Bool(on),
+        );
+        self.save_config();
+        if !on {
+            self.pending_vault_updates.clear();
+            for tab in &mut self.tabs {
+                let enc = tab.session.encoding.clone();
+                tab.vault.reset(&enc);
+            }
+            self.set_status("已关闭 ONU 密码自动保存与填充（已保存记录保留）");
+        } else {
+            self.set_status("已开启 ONU 密码自动保存与填充（下次连接生效）");
+        }
+    }
+
+    pub(super) fn vault_path(&self) -> std::path::PathBuf {
+        self.store.data_dir.join(macvault_ui::VAULT_FILE_NAME)
+    }
+
+    pub(super) fn ensure_vault_loaded(&mut self) {
+        if !matches!(self.vault_state, macvault_ui::VaultState::Unloaded) {
+            return;
+        }
+        let path = self.vault_path();
+        let cipher = macvault_ui::onu_cipher();
+        match omnicrt_native::macvault::Vault::load(&path, &cipher) {
+            Ok(v) => self.vault_state = macvault_ui::VaultState::Loaded(v),
+            Err(e) => {
+                let msg = e.to_string();
+                self.vault_state = macvault_ui::VaultState::Broken(msg.clone());
+                self.set_status(&format!(
+                    "ONU 密码库加载失败（原文件已保留，未覆盖）：{msg}"
+                ));
+            }
+        }
+    }
+
+    pub(super) fn vault_records_search(
+        &mut self,
+        query: &str,
+    ) -> Result<Vec<omnicrt_native::macvault::Record>, String> {
+        self.ensure_vault_loaded();
+        match &self.vault_state {
+            macvault_ui::VaultState::Loaded(v) => {
+                Ok(v.search(query).into_iter().cloned().collect())
+            }
+            macvault_ui::VaultState::Broken(e) => Err(e.clone()),
+            macvault_ui::VaultState::Unloaded => Ok(Vec::new()),
+        }
+    }
+
+    pub(super) fn vault_upsert_record(
+        &mut self,
+        old_key: Option<(String, u16)>,
+        record: omnicrt_native::macvault::Record,
+    ) -> Result<(), String> {
+        self.ensure_vault_loaded();
+        let current = match &self.vault_state {
+            macvault_ui::VaultState::Loaded(v) => v.clone(),
+            macvault_ui::VaultState::Broken(e) => return Err(e.clone()),
+            macvault_ui::VaultState::Unloaded => omnicrt_native::macvault::Vault::new(),
+        };
+        let path = self.vault_path();
+        let cipher = macvault_ui::onu_cipher();
+        let mut next = omnicrt_native::macvault::Vault::load(&path, &cipher)
+            .unwrap_or(current);
+        if let Some((old_mac, old_port)) = &old_key {
+            if *old_mac != record.mac || *old_port != record.port {
+                next.remove(old_mac, *old_port);
+            }
+        }
+        next.upsert(record.clone()).map_err(|e| e.to_string())?;
+        next.save(&path, &cipher).map_err(|e| e.to_string())?;
+        self.vault_state = macvault_ui::VaultState::Loaded(next);
+        if let Some((old_mac, old_port)) = old_key {
+            if old_mac != record.mac || old_port != record.port {
+                self.sync_vault_sessions(&old_mac, old_port, None);
+            }
+        }
+        let mac = record.mac.clone();
+        let port = record.port;
+        self.sync_vault_sessions(&mac, port, Some(record));
+        Ok(())
+    }
+
+    pub(super) fn vault_delete_record(&mut self, mac: &str, port: u16) -> Result<(), String> {
+        self.ensure_vault_loaded();
+        let current = match &self.vault_state {
+            macvault_ui::VaultState::Loaded(v) => v.clone(),
+            macvault_ui::VaultState::Broken(e) => return Err(e.clone()),
+            macvault_ui::VaultState::Unloaded => return Err("密码库未加载".into()),
+        };
+        let path = self.vault_path();
+        let cipher = macvault_ui::onu_cipher();
+        let mut next = omnicrt_native::macvault::Vault::load(&path, &cipher)
+            .unwrap_or(current);
+        next.remove(mac, port);
+        next.save(&path, &cipher).map_err(|e| e.to_string())?;
+        self.vault_state = macvault_ui::VaultState::Loaded(next);
+        self.pending_vault_updates
+            .retain(|p| !(p.new.mac == mac && p.new.port == port));
+        self.sync_vault_sessions(mac, port, None);
+        Ok(())
+    }
+
+    pub(super) fn sync_vault_sessions(
+        &mut self,
+        mac: &str,
+        port: u16,
+        rec: Option<omnicrt_native::macvault::Record>,
+    ) {
+        for tab in &mut self.tabs {
+            if tab.vault.mac.as_deref() == Some(mac) && tab.vault.port == port {
+                tab.vault.session.sync_record(rec.clone());
+            }
+        }
+    }
+
+    fn on_telnet_peer(
+        &mut self,
+        tab_id: u64,
+        local: std::net::SocketAddr,
+        peer: std::net::SocketAddr,
+    ) {
+        if !self.onu_vault_enabled() {
+            return;
+        }
+        let port = peer.port();
+        if port != 23 && port != 26 {
+            return;
+        }
+        let (Some(local_v4), Some(peer_v4)) = (
+            macvault_ui::to_ipv4(local.ip()),
+            macvault_ui::to_ipv4(peer.ip()),
+        ) else {
+            return;
+        };
+        self.ensure_vault_loaded();
+        if !matches!(self.vault_state, macvault_ui::VaultState::Loaded(_)) {
+            return;
+        }
+        let vault_path = self.vault_path();
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return;
+        };
+        let enc = tab.session.encoding.clone();
+        tab.vault.reset(&enc);
+        tab.vault.startup = Some(omnicrt_native::macvault::StartupBuffer::new());
+        tab.vault.port = port;
+        tab.vault.vault_path = vault_path;
+        let gen = tab.vault.generation;
+        let tx = self.arp_tx.clone();
+        let hwnd_raw = self.hwnd as isize;
+        std::thread::Builder::new()
+            .name("onu-arp".into())
+            .spawn(move || {
+                let mac = macvault_ui::resolve_on_link(local_v4, peer_v4);
+                let _ = tx.send(macvault_ui::ArpResult {
+                    tab_id,
+                    generation: gen,
+                    mac,
+                });
+                if hwnd_raw != 0 {
+                    unsafe {
+                        PostMessageW(hwnd_raw as HWND, WM_APP_MACVAULT_ARP, 0, 0);
+                    }
+                }
+            })
+            .ok();
+    }
+
+    fn drain_arp(&mut self) {
+        while let Ok(res) = self.arp_rx.try_recv() {
+            if !self.onu_vault_enabled() {
+                continue;
+            }
+            let current_path = self.vault_path();
+            let (port, startup) = {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == res.tab_id) else {
+                    continue;
+                };
+                if tab.status != ConnStatus::Connected
+                    || tab.vault.generation != res.generation
+                    || tab.vault.vault_path != current_path
+                {
+                    continue;
+                }
+                (tab.vault.port, tab.vault.startup.take())
+            };
+            let Some(mac) = res.mac else {
+                continue;
+            };
+            let stored = match &self.vault_state {
+                macvault_ui::VaultState::Loaded(v) => v.get(&mac, port).cloned(),
+                _ => continue,
+            };
+            let actions = {
+                let Some(tab) = self.tabs.iter_mut().find(|t| t.id == res.tab_id) else {
+                    continue;
+                };
+                if tab.vault.generation != res.generation {
+                    continue;
+                }
+                tab.vault.mac = Some(mac.clone());
+                tab.vault.session =
+                    omnicrt_native::macvault::LoginSession::new(Some(&mac), port, stored);
+                match startup {
+                    Some(buf) => buf.finish(&mut tab.vault.session),
+                    None => Vec::new(),
+                }
+            };
+            if !actions.is_empty() {
+                self.handle_macvault_actions(res.tab_id, res.generation, actions);
+            }
+        }
+    }
+
+    fn handle_macvault_actions(
+        &mut self,
+        tab_id: u64,
+        generation: u64,
+        actions: Vec<omnicrt_native::macvault::Action>,
+    ) {
+        use omnicrt_native::macvault::{Action, Error, Vault};
+        for action in actions {
+            match action {
+                Action::Send(text) => {
+                    let info = self.tabs.iter().find(|t| t.id == tab_id).and_then(|t| {
+                        if t.status == ConnStatus::Connected && t.vault.generation == generation {
+                            Some((
+                                t.session.encoding.clone(),
+                                t.vault.mac.clone().unwrap_or_default(),
+                                t.vault.port,
+                            ))
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((encoding, mac, port)) = info {
+                        let data = omnicrt_native::encoding::encode_text(&encoding, &text);
+                        self.backend.send(BackendCmd::Input { id: tab_id, data });
+                        if !mac.is_empty() {
+                            self.set_status(&format!(
+                                "已自动填充 ONU 密码（{} 端口 {}）",
+                                mac, port
+                            ));
+                        }
+                    }
+                }
+                Action::Save(record) => {
+                    self.ensure_vault_loaded();
+                    let current = match &self.vault_state {
+                        macvault_ui::VaultState::Loaded(v) => v.clone(),
+                        _ => continue,
+                    };
+                    let path = self.vault_path();
+                    let cipher = macvault_ui::onu_cipher();
+                    let mut next = Vault::load(&path, &cipher).unwrap_or(current);
+                    let commit_res = self
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == tab_id && t.vault.generation == generation)
+                        .map(|t| t.vault.session.commit_save(&mut next, record.clone()));
+                    match commit_res {
+                        Some(Ok(())) => match next.save(&path, &cipher) {
+                            Ok(()) => {
+                                let saved = next.get(&record.mac, record.port).cloned();
+                                self.vault_state = macvault_ui::VaultState::Loaded(next);
+                                if let Some(rec) = saved {
+                                    let mac = rec.mac.clone();
+                                    let port = rec.port;
+                                    self.sync_vault_sessions(&mac, port, Some(rec));
+                                }
+                                self.set_status(&format!(
+                                    "已保存 ONU 密码（{} 端口 {}）",
+                                    record.mac, record.port
+                                ));
+                            }
+                            Err(e) => {
+                                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                    let enc = tab.session.encoding.clone();
+                                    tab.vault.reset(&enc);
+                                }
+                                self.set_status(&format!("保存 ONU 密码失败：{e}"));
+                            }
+                        },
+                        Some(Err(Error::Conflict)) => {
+                            if let Some(old) = next.get(&record.mac, record.port).cloned() {
+                                self.queue_vault_update(old, record);
+                            }
+                        }
+                        Some(Err(e)) => {
+                            if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
+                                let enc = tab.session.encoding.clone();
+                                tab.vault.reset(&enc);
+                            }
+                            self.set_status(&format!("保存 ONU 密码失败：{e}"));
+                        }
+                        None => {}
+                    }
+                }
+                Action::AskUpdate { old, new } => {
+                    self.queue_vault_update(old, new);
+                }
+                Action::Notify(msg) => {
+                    self.set_status(&msg);
+                }
+            }
+        }
+    }
+
+    fn queue_vault_update(
+        &mut self,
+        old: omnicrt_native::macvault::Record,
+        new: omnicrt_native::macvault::Record,
+    ) {
+        self.pending_vault_updates
+            .push_back(macvault_ui::PendingVaultUpdate {
+                old,
+                new,
+                vault_path: self.vault_path(),
+            });
+        if !self.asking_vault_update && !self.hwnd.is_null() {
+            unsafe {
+                PostMessageW(self.hwnd, WM_APP_MACVAULT_ASK, 0, 0);
+            }
+        }
+    }
+}
+
+/// Deferred out of any `&mut App` borrow so MessageBoxW's nested message loop
+/// cannot alias `App`. Never displays any password in clear text.
+unsafe fn process_pending_vault_update(ptr: *mut App) {
+    if ptr.is_null() {
+        return;
+    }
+    let (hwnd, item) = {
+        let app = &mut *ptr;
+        if app.asking_vault_update {
+            return;
+        }
+        let Some(item) = app.pending_vault_updates.pop_front() else {
+            return;
+        };
+        if !app.onu_vault_enabled() || item.vault_path != app.vault_path() {
+            if !app.pending_vault_updates.is_empty() {
+                PostMessageW(app.hwnd, WM_APP_MACVAULT_ASK, 0, 0);
+            }
+            return;
+        }
+        app.asking_vault_update = true;
+        (app.hwnd, item)
+    };
+
+    let prompt = macvault_ui::format_update_prompt(&item.old, &item.new);
+    let title = wide_z("更新 ONU 密码");
+    let body = wide_z(&prompt);
+    let answer = MessageBoxW(
+        hwnd,
+        body.as_ptr(),
+        title.as_ptr(),
+        MB_YESNO | MB_ICONQUESTION,
+    );
+
+    let app = &mut *ptr;
+    app.asking_vault_update = false;
+    if answer == IDYES && app.onu_vault_enabled() && item.vault_path == app.vault_path() {
+        app.ensure_vault_loaded();
+        if let macvault_ui::VaultState::Loaded(current) = &app.vault_state {
+            let cipher = macvault_ui::onu_cipher();
+            let mut next = omnicrt_native::macvault::Vault::load(&item.vault_path, &cipher)
+                .unwrap_or_else(|_| current.clone());
+            match next.apply_update(&item.old, &item.new) {
+                Ok(updated) => match next.save(&item.vault_path, &cipher) {
+                    Ok(()) => {
+                        let mac = updated.mac.clone();
+                        let port = updated.port;
+                        app.vault_state = macvault_ui::VaultState::Loaded(next);
+                        app.sync_vault_sessions(&mac, port, Some(updated));
+                        app.set_status(&format!(
+                            "已更新 ONU 密码（{} 端口 {}）",
+                            mac, port
+                        ));
+                    }
+                    Err(e) => {
+                        app.set_status(&format!("更新 ONU 密码失败：{e}"));
+                    }
+                },
+                Err(_) => {
+                    app.set_status("ONU 密码记录已变更或被删除，请在「ONU 密码管理」中检查");
+                }
+            }
+        }
+    } else if answer == IDNO {
+        app.set_status(&format!(
+            "已保留原有 ONU 密码（{} 端口 {}）",
+            item.new.mac, item.new.port
+        ));
+    }
+
+    if !app.pending_vault_updates.is_empty() {
+        PostMessageW(app.hwnd, WM_APP_MACVAULT_ASK, 0, 0);
     }
 }

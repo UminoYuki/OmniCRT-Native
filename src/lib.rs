@@ -14,6 +14,7 @@ pub mod data;
 pub mod encoding;
 pub mod keymap;
 pub mod logger;
+pub mod macvault;
 pub mod script;
 pub mod serial;
 pub mod sidebar;

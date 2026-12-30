@@ -92,6 +92,13 @@ pub enum BackendEvt {
         path: String,
         enabled: bool,
     },
+    /// Actual TCP endpoints of a newly connected Telnet session.
+    /// Always emitted before any `BackendEvt::Data` for the same connection.
+    TelnetPeer {
+        id: u64,
+        local: std::net::SocketAddr,
+        peer: std::net::SocketAddr,
+    },
 }
 
 enum SessionIo {
@@ -264,6 +271,7 @@ enum InternalEvt {
         id: u64,
         cfg: SessionConfig,
         io: SessionIo,
+        telnet_peer: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
         cols: u16,
         rows: u16,
         data_dir: PathBuf,
@@ -300,7 +308,7 @@ fn handle_cmd(
             });
             if cfg.protocol.eq_ignore_ascii_case("serial") {
                 match start_serial(id, cfg.clone(), internal_tx.clone()) {
-                    Ok(io) => attach_session(id, cfg, io, cols, rows, &data_dir, sessions, evt_tx),
+                    Ok(io) => attach_session(id, cfg, io, None, cols, rows, &data_dir, sessions, evt_tx),
                     Err(message) => {
                         let _ = evt_tx.send(BackendEvt::Status {
                             id,
@@ -324,11 +332,12 @@ fn handle_cmd(
                     )
                     .await
                     {
-                        Ok(io) => {
+                        Ok((io, telnet_peer)) => {
                             let _ = tx.send(InternalEvt::Ready {
                                 id,
                                 cfg: cfg_task,
                                 io,
+                                telnet_peer,
                                 cols,
                                 rows,
                                 data_dir: data_dir_task,
@@ -553,11 +562,12 @@ fn handle_internal(
             id,
             cfg,
             io,
+            telnet_peer,
             cols,
             rows,
             data_dir,
         } => {
-            attach_session(id, cfg, io, cols, rows, &data_dir, sessions, evt_tx);
+            attach_session(id, cfg, io, telnet_peer, cols, rows, &data_dir, sessions, evt_tx);
         }
     }
 }
@@ -566,6 +576,7 @@ fn attach_session(
     id: u64,
     cfg: SessionConfig,
     io: SessionIo,
+    telnet_peer: Option<(std::net::SocketAddr, std::net::SocketAddr)>,
     cols: u16,
     rows: u16,
     data_dir: &std::path::Path,
@@ -606,6 +617,9 @@ fn attach_session(
         status: ConnStatus::Connected,
         message: "Connected".into(),
     });
+    if let Some((local, peer)) = telnet_peer {
+        let _ = evt_tx.send(BackendEvt::TelnetPeer { id, local, peer });
+    }
 }
 
 fn release_session(session: Option<LiveSession>) {
@@ -678,11 +692,13 @@ async fn start_session(
     rows: u16,
     internal_tx: InternalTx,
     data_dir: &std::path::Path,
-) -> Result<SessionIo, String> {
+) -> Result<(SessionIo, Option<(std::net::SocketAddr, std::net::SocketAddr)>), String> {
     match cfg.protocol.as_str() {
         "telnet" => start_telnet(id, cfg, cols, rows, internal_tx).await,
-        "serial" => start_serial(id, cfg, internal_tx),
-        _ => start_ssh(id, cfg, cols, rows, internal_tx, data_dir).await,
+        "serial" => start_serial(id, cfg, internal_tx).map(|io| (io, None)),
+        _ => start_ssh(id, cfg, cols, rows, internal_tx, data_dir)
+            .await
+            .map(|io| (io, None)),
     }
 }
 
@@ -752,12 +768,16 @@ async fn start_telnet(
     cols: u16,
     rows: u16,
     internal_tx: InternalTx,
-) -> Result<SessionIo, String> {
+) -> Result<(SessionIo, Option<(std::net::SocketAddr, std::net::SocketAddr)>), String> {
     let addr = format!("{}:{}", cfg.host, cfg.effective_port());
     let stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| format!("Telnet connect failed: {e}"))?;
     let _ = stream.set_nodelay(true);
+    let telnet_peer = match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(local), Ok(peer)) => Some((local, peer)),
+        _ => None,
+    };
     let (mut reader, mut writer) = stream.into_split();
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<TelnetCmd>();
     let (rs_tx, mut rs_rx) = mpsc::unbounded_channel::<(u16, u16)>();
@@ -826,10 +846,13 @@ async fn start_telnet(
         }
     });
 
-    Ok(SessionIo::Telnet {
-        input: in_tx,
-        resize: rs_tx,
-    })
+    Ok((
+        SessionIo::Telnet {
+            input: in_tx,
+            resize: rs_tx,
+        },
+        telnet_peer,
+    ))
 }
 
 fn start_serial(id: u64, cfg: SessionConfig, internal_tx: InternalTx) -> Result<SessionIo, String> {

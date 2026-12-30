@@ -13,5 +13,6 @@
   "logDir": "",
   "logMode": "clean",
   "logTimestamps": false,
-  "scrollbackLines": 1500
+  "scrollbackLines": 1500,
+  "onuPasswordVault": true
 }
