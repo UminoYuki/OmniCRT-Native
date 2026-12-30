@@ -1,3 +1,4 @@
+use crate::cmdmgr::CommandStore;
 use crate::config::atomic_write;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -439,6 +440,7 @@ pub struct Store {
     pub buttons: Vec<QuickButton>,
     pub notes: Vec<NoteEntry>,
     pub tools: Vec<ExternalTool>,
+    pub commands: CommandStore,
 }
 
 impl Store {
@@ -452,6 +454,10 @@ impl Store {
         let buttons = read_json_vec(&data_dir.join("buttons.json")).unwrap_or_else(default_buttons);
         let notes = read_json_vec(&data_dir.join("notes.json")).unwrap_or_default();
         let tools = read_json_vec(&data_dir.join("tools.json")).unwrap_or_default();
+        let commands = fs::read_to_string(data_dir.join("commands.json"))
+            .ok()
+            .and_then(|raw| CommandStore::parse_json(&raw))
+            .unwrap_or_default();
         Self {
             data_dir,
             sessions,
@@ -459,6 +465,7 @@ impl Store {
             buttons,
             notes,
             tools,
+            commands,
         }
     }
 
@@ -483,6 +490,11 @@ impl Store {
 
     pub fn save_tools(&self) -> std::io::Result<()> {
         write_json_vec(&self.data_dir.join("tools.json"), &self.tools)
+    }
+
+    pub fn save_commands(&self) -> std::io::Result<()> {
+        let text = self.commands.to_json_pretty();
+        atomic_write(&self.data_dir.join("commands.json"), text.as_bytes())
     }
 
     pub fn note_tags(&self) -> Vec<String> {
@@ -600,6 +612,7 @@ impl Store {
         self.save_folders()?;
         self.save_buttons()?;
         self.save_notes()?;
+        self.save_commands()?;
         Ok(())
     }
 

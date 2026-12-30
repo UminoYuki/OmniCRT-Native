@@ -37,11 +37,40 @@ unsafe extern "system" fn button_proc(
                 };
                 TrackMouseEvent(&mut track);
                 InvalidateRect(hwnd, std::ptr::null(), 0);
+                let id = GetDlgCtrlID(hwnd);
+                if let Some(tip) = cmd_toolbar_tooltip(id) {
+                    let parent = GetParent(hwnd);
+                    if let Some(app) = with_app(parent) {
+                        let mut rc: RECT = zeroed();
+                        GetWindowRect(hwnd, &mut rc);
+                        cmdtree::schedule_tip(
+                            app,
+                            tip.to_string(),
+                            POINT { x: rc.left, y: rc.bottom + 4 },
+                        );
+                    }
+                }
             }
         }
         WM_MOUSELEAVE => {
             RemovePropW(hwnd, HOVER_PROP);
             InvalidateRect(hwnd, std::ptr::null(), 0);
+            let id = GetDlgCtrlID(hwnd);
+            if cmd_toolbar_tooltip(id).is_some() {
+                let parent = GetParent(hwnd);
+                if let Some(app) = with_app(parent) {
+                    cmdtree::hide_tip(app);
+                }
+            }
+        }
+        WM_LBUTTONDOWN => {
+            let id = GetDlgCtrlID(hwnd);
+            if cmd_toolbar_tooltip(id).is_some() {
+                let parent = GetParent(hwnd);
+                if let Some(app) = with_app(parent) {
+                    cmdtree::hide_tip(app);
+                }
+            }
         }
         WM_RBUTTONUP => {
             let id = GetDlgCtrlID(hwnd);
@@ -82,6 +111,8 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
         ID_NOTES => dialogs::is_notes_open(),
         ID_TOOLS => dialogs::is_tools_open(),
         ID_AI => dialogs::is_ai_open(),
+        ID_SIDE_TAB_SESS => !app.is_cmd_pane(),
+        ID_SIDE_TAB_CMD => app.is_cmd_pane(),
         _ => false,
     };
     let selected = (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id)
@@ -90,22 +121,35 @@ pub unsafe fn paint_button(app: &App, dis: &DRAWITEMSTRUCT) {
             .get((id - ID_BTN_BASE) as usize)
             .and_then(|(_, button_id)| app.selected_button_id.as_ref().map(|sel| sel == button_id))
             .unwrap_or(false);
-    let pressed = dis.itemState & ODS_SELECTED != 0;
-    let hover = button_hovered(dis.hwndItem);
+    let disabled = IsWindowEnabled(dis.hwndItem) == 0;
+    let pressed = !disabled && (dis.itemState & ODS_SELECTED != 0);
+    let hover = !disabled && button_hovered(dis.hwndItem);
     let mut fill = theme.panel;
-    if toggled || selected {
-        fill = mix(theme.accent, theme.panel);
-    } else if pressed {
-        fill = mix(theme.accent, theme.bg);
-    } else if hover {
-        fill = mix(theme.fg, theme.panel);
+    if !disabled {
+        if toggled || selected {
+            fill = mix(theme.accent, theme.panel);
+        } else if pressed {
+            fill = mix(theme.accent, theme.bg);
+        } else if hover {
+            fill = mix(theme.fg, theme.panel);
+        }
     }
-    let border = if toggled || selected || hover {
+    let border = if !disabled && (toggled || selected || hover) {
         theme.accent
     } else {
         mix(theme.fg, theme.panel)
     };
     fill_round(dis.hDC, &dis.rcItem, fill, border);
+
+    if is_cmd_icon_button(id) {
+        let icon_color = if disabled {
+            mix(theme.fg, theme.panel)
+        } else {
+            theme.fg
+        };
+        paint_cmd_icon(dis.hDC, &dis.rcItem, id, icon_color, fill, app.dpi);
+        return;
+    }
 
     let mut accent = None;
     if (ID_BTN_BASE..ID_BTN_BASE + 500).contains(&id) {
@@ -193,7 +237,170 @@ fn button_label(app: &App, id: i32) -> String {
         ID_BTN_ADD => "+".into(),
         ID_BTN_EDIT => "Edit".into(),
         ID_BTN_DEL => "Del".into(),
+        ID_SIDE_TAB_SESS => "会话管理".into(),
+        ID_SIDE_TAB_CMD => "命令管理".into(),
         _ => String::new(),
+    }
+}
+
+fn is_cmd_icon_button(id: i32) -> bool {
+    matches!(
+        id,
+        ID_CM_SEND | ID_CM_NEW | ID_CM_CUT | ID_CM_COPY | ID_CM_PASTE | ID_CM_DEL | ID_CM_PROPS
+    )
+}
+
+pub(super) fn cmd_toolbar_tooltip(id: i32) -> Option<&'static str> {
+    match id {
+        ID_CM_SEND => Some("发送命令到活动会话"),
+        ID_CM_NEW => Some("新建命令"),
+        ID_CM_CUT => Some("剪切 (Ctrl+X)"),
+        ID_CM_COPY => Some("复制 (Ctrl+C)"),
+        ID_CM_PASTE => Some("粘贴 (Ctrl+V)"),
+        ID_CM_DEL => Some("删除 (Del)"),
+        ID_CM_PROPS => Some("属性"),
+        _ => None,
+    }
+}
+
+unsafe fn paint_cmd_icon(hdc: HDC, rc: &RECT, id: i32, fg: Rgb, bg: Rgb, dpi: u32) {
+    let cx = (rc.left + rc.right) / 2;
+    let cy = (rc.top + rc.bottom) / 2;
+    let s = dp(dpi, 6).max(5);
+    let stroke = dp(dpi, 2).max(1);
+    let thin = dp(dpi, 1).max(1);
+
+    match id {
+        ID_CM_SEND => {
+            // Paper plane pointing top-right (SecureCRT style)
+            let pts = [
+                POINT { x: cx - s, y: cy },
+                POINT { x: cx + s, y: cy - s + 1 },
+                POINT { x: cx + 1, y: cy + s },
+                POINT { x: cx - 1, y: cy + 2 },
+            ];
+            let pen = CreatePen(PS_SOLID, thin, fg.to_colorref());
+            let br = CreateSolidBrush(fg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            let ob = SelectObject(hdc, br as HGDIOBJ);
+            Polygon(hdc, pts.as_ptr(), pts.len() as i32);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(br as HGDIOBJ);
+            DeleteObject(pen as HGDIOBJ);
+
+            // Inner fold line
+            let fpen = CreatePen(PS_SOLID, thin, bg.to_colorref());
+            let op = SelectObject(hdc, fpen as HGDIOBJ);
+            MoveToEx(hdc, cx - 1, cy + 2, null_mut());
+            LineTo(hdc, cx + s - 1, cy - s + 2);
+            SelectObject(hdc, op);
+            DeleteObject(fpen as HGDIOBJ);
+        }
+        ID_CM_NEW => {
+            // Bold '+'
+            let pen = CreatePen(PS_SOLID, stroke, fg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            MoveToEx(hdc, cx - s + 1, cy, null_mut());
+            LineTo(hdc, cx + s, cy);
+            MoveToEx(hdc, cx, cy - s + 1, null_mut());
+            LineTo(hdc, cx, cy + s);
+            SelectObject(hdc, op);
+            DeleteObject(pen as HGDIOBJ);
+        }
+        ID_CM_CUT => {
+            // Scissors: two crossed blades + two rings
+            let pen = CreatePen(PS_SOLID, thin, fg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            MoveToEx(hdc, cx - s + 2, cy - s + 1, null_mut());
+            LineTo(hdc, cx + s - 1, cy + s - 3);
+            MoveToEx(hdc, cx + s - 2, cy - s + 1, null_mut());
+            LineTo(hdc, cx - s + 1, cy + s - 3);
+            let br = CreateSolidBrush(bg.to_colorref());
+            let ob = SelectObject(hdc, br as HGDIOBJ);
+            let r = dp(dpi, 2).max(2);
+            Ellipse(hdc, cx - s + 1, cy + s - r * 2, cx - s + 1 + r * 2, cy + s);
+            Ellipse(hdc, cx + s - 1 - r * 2, cy + s - r * 2, cx + s - 1, cy + s);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(br as HGDIOBJ);
+            DeleteObject(pen as HGDIOBJ);
+        }
+        ID_CM_COPY => {
+            // Two overlapping pages
+            let pen = CreatePen(PS_SOLID, thin, fg.to_colorref());
+            let br = CreateSolidBrush(bg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            let ob = SelectObject(hdc, br as HGDIOBJ);
+            let off = dp(dpi, 2).max(2);
+            Rectangle(hdc, cx - s + off, cy - s, cx + s, cy + s - off);
+            Rectangle(hdc, cx - s, cy - s + off, cx + s - off, cy + s);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(br as HGDIOBJ);
+            DeleteObject(pen as HGDIOBJ);
+        }
+        ID_CM_PASTE => {
+            // Clipboard outline + top clip
+            let pen = CreatePen(PS_SOLID, thin, fg.to_colorref());
+            let br = CreateSolidBrush(bg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            let ob = SelectObject(hdc, br as HGDIOBJ);
+            Rectangle(hdc, cx - s + 1, cy - s + 2, cx + s, cy + s);
+            let clip_br = CreateSolidBrush(fg.to_colorref());
+            SelectObject(hdc, clip_br as HGDIOBJ);
+            Rectangle(hdc, cx - s / 2, cy - s, cx + s / 2 + 1, cy - s + 4);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(clip_br as HGDIOBJ);
+            DeleteObject(br as HGDIOBJ);
+            DeleteObject(pen as HGDIOBJ);
+        }
+        ID_CM_DEL => {
+            // Bold 'X'
+            let pen = CreatePen(PS_SOLID, stroke, fg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            let d = s - 1;
+            MoveToEx(hdc, cx - d, cy - d, null_mut());
+            LineTo(hdc, cx + d + 1, cy + d + 1);
+            MoveToEx(hdc, cx + d, cy - d, null_mut());
+            LineTo(hdc, cx - d - 1, cy + d + 1);
+            SelectObject(hdc, op);
+            DeleteObject(pen as HGDIOBJ);
+        }
+        ID_CM_PROPS => {
+            // Gear: 4 crossed spokes + outer circle + inner hole
+            let pen = CreatePen(PS_SOLID, stroke, fg.to_colorref());
+            let op = SelectObject(hdc, pen as HGDIOBJ);
+            MoveToEx(hdc, cx - s, cy, null_mut());
+            LineTo(hdc, cx + s + 1, cy);
+            MoveToEx(hdc, cx, cy - s, null_mut());
+            LineTo(hdc, cx, cy + s + 1);
+            let diag = (s * 7) / 10;
+            MoveToEx(hdc, cx - diag, cy - diag, null_mut());
+            LineTo(hdc, cx + diag + 1, cy + diag + 1);
+            MoveToEx(hdc, cx + diag, cy - diag, null_mut());
+            LineTo(hdc, cx - diag - 1, cy + diag + 1);
+            SelectObject(hdc, op);
+            DeleteObject(pen as HGDIOBJ);
+
+            let tpen = CreatePen(PS_SOLID, thin, fg.to_colorref());
+            let fbr = CreateSolidBrush(fg.to_colorref());
+            let op = SelectObject(hdc, tpen as HGDIOBJ);
+            let ob = SelectObject(hdc, fbr as HGDIOBJ);
+            let r_out = (s * 2) / 3;
+            Ellipse(hdc, cx - r_out, cy - r_out, cx + r_out + 1, cy + r_out + 1);
+            let bbr = CreateSolidBrush(bg.to_colorref());
+            SelectObject(hdc, bbr as HGDIOBJ);
+            let r_in = (s / 3).max(2);
+            Ellipse(hdc, cx - r_in, cy - r_in, cx + r_in + 1, cy + r_in + 1);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(bbr as HGDIOBJ);
+            DeleteObject(fbr as HGDIOBJ);
+            DeleteObject(tpen as HGDIOBJ);
+        }
+        _ => {}
     }
 }
 

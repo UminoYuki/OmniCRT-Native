@@ -4,11 +4,16 @@
 
 mod ai_net;
 mod chrome;
+mod cmdtree;
 mod dialogs;
 mod keys;
 mod term;
 
 use omnicrt_native::backend::{Backend, BackendCmd, BackendEvt, ConnStatus};
+use omnicrt_native::cmdmgr::{
+    find_node, flatten_filtered, move_node, paste_node, prepare_send_steps, remove_node,
+    target_folder_for_selection, CommandAction, CommandNode, DropTarget, FlatRow,
+};
 use omnicrt_native::config::{find_config_path, AppConfig};
 use omnicrt_native::data::{SessionConfig, Store};
 use omnicrt_native::sidebar::{build_sidebar, is_virtual_folder, SidebarNode};
@@ -75,7 +80,43 @@ const ID_BTN_PICK_DEL: i32 = 3500;
 const ID_CTX_EDIT: i32 = 4101;
 const ID_CTX_DEL: i32 = 4102;
 const ID_CTX_RUN: i32 = 4103;
+const ID_SIDE_TAB_SESS: i32 = 1201;
+const ID_SIDE_TAB_CMD: i32 = 1202;
+const ID_CM_SEND: i32 = 1210;
+const ID_CM_NEW: i32 = 1211;
+const ID_CM_CUT: i32 = 1212;
+const ID_CM_COPY: i32 = 1213;
+const ID_CM_PASTE: i32 = 1214;
+const ID_CM_DEL: i32 = 1215;
+const ID_CM_PROPS: i32 = 1216;
+const ID_CM_RENAME: i32 = 1217;
+const ID_CM_FILTER: i32 = 1220;
+const ID_CM_TREE: i32 = 1221;
+const ID_CM_CTX_SEND: i32 = 4501;
+const ID_CM_CTX_SEND_ALL: i32 = 4502;
+const ID_CM_CTX_NEW_CMD: i32 = 4503;
+const ID_CM_CTX_NEW_FOLDER: i32 = 4504;
+const ID_CM_CTX_CUT: i32 = 4505;
+const ID_CM_CTX_COPY: i32 = 4506;
+const ID_CM_CTX_PASTE: i32 = 4507;
+const ID_CM_CTX_DEL: i32 = 4508;
+const ID_CM_CTX_RENAME: i32 = 4509;
+const ID_CM_CTX_PROPS: i32 = 4510;
+const ID_CM_CTX_COPY_CONTENT: i32 = 4511;
+const ID_CM_CTX_FILL_CMD: i32 = 4512;
 const WM_APP_FOCUS_TERM: u32 = WM_APP + 20;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarPane {
+    Sessions,
+    Commands,
+}
+
+#[derive(Clone)]
+struct CmdClipboard {
+    node: CommandNode,
+    is_cut: bool,
+}
 #[derive(Clone)]
 enum TreeRef {
     Folder(String),
@@ -123,7 +164,11 @@ pub struct App {
     group_combo: HWND,
     status: HWND,
     toolbar: Vec<HWND>,
+    side_tab_btns: Vec<HWND>,
     side_btns: Vec<HWND>,
+    cmd_toolbar: Vec<HWND>,
+    cmd_filter: HWND,
+    cmd_tree: HWND,
     tabbar: HWND,
     splitter: HWND,
     quick_btns: Vec<(HWND, String)>,
@@ -139,8 +184,14 @@ pub struct App {
     tabs: Vec<Tab>,
     active: usize,
     next_tab_id: u64,
+    sidebar_pane: SidebarPane,
     sidebar_filter: String,
     sidebar_collapsed: bool,
+    cmd_filter_text: String,
+    cmd_rows: Vec<FlatRow>,
+    selected_cmd: Option<String>,
+    cmd_clipboard: Option<CmdClipboard>,
+    cmd_tree_state: cmdtree::CmdTreeState,
     quick_group: String,
     tree_refs: Vec<TreeRef>,
     selected_tree: Option<TreeRef>,
@@ -209,7 +260,7 @@ fn focus_term_unless_search(app: &App) {
     }
     unsafe {
         let focus = GetFocus();
-        if focus == app.search || focus == app.cmd_edit || dialogs::is_notes_hwnd_or_child(focus) {
+        if focus == app.search || focus == app.cmd_edit || focus == app.cmd_filter || focus == app.cmd_tree || dialogs::is_notes_hwnd_or_child(focus) {
             return;
         }
         SetFocus(app.term);
@@ -232,7 +283,7 @@ unsafe fn redirect_typing_to_terminal(app: *mut App, msg: &mut MSG) {
     if target != app.hwnd && IsChild(app.hwnd, target) == 0 {
         return;
     }
-    if target == app.term || target == app.search || target == app.tree || target == app.cmd_edit || dialogs::is_notes_hwnd_or_child(target) {
+    if target == app.term || target == app.search || target == app.tree || target == app.cmd_edit || target == app.cmd_filter || target == app.cmd_tree || dialogs::is_notes_hwnd_or_child(target) {
         return;
     }
     if combo_list_is_open(target) {
@@ -289,7 +340,11 @@ pub fn run() {
         group_combo: null_mut(),
         status: null_mut(),
         toolbar: Vec::new(),
+        side_tab_btns: Vec::new(),
         side_btns: Vec::new(),
+        cmd_toolbar: Vec::new(),
+        cmd_filter: null_mut(),
+        cmd_tree: null_mut(),
         tabbar: null_mut(),
         splitter: null_mut(),
         quick_btns: Vec::new(),
@@ -307,7 +362,13 @@ pub fn run() {
         tabs: Vec::new(),
         active: 0,
         next_tab_id: 1,
+        sidebar_pane: SidebarPane::Sessions,
         sidebar_filter: String::new(),
+        cmd_filter_text: String::new(),
+        cmd_rows: Vec::new(),
+        selected_cmd: None,
+        cmd_clipboard: None,
+        cmd_tree_state: cmdtree::CmdTreeState::new(),
         tree_refs: Vec::new(),
         selected_tree: None,
         selected_button_id: None,
@@ -360,6 +421,7 @@ pub fn run() {
             Some(chrome::notes_split_proc),
             instance,
         );
+        cmdtree::register(instance);
         dialogs::register(instance);
 
         let win_title = wide_z(&format!(
@@ -390,6 +452,14 @@ pub fn run() {
 
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.message == WM_SYSKEYDOWN
+                && msg.wParam == b'Y' as usize
+                && (msg.lParam & (1 << 29)) != 0
+                && IsWindowEnabled((*raw).hwnd) != 0
+            {
+                (*raw).activate_cmd_filter();
+                continue;
+            }
             redirect_typing_to_terminal(raw, &mut msg);
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
@@ -508,6 +578,14 @@ unsafe extern "system" fn frame_proc(
         }
         WM_CONTEXTMENU => {
             let src = wparam as HWND;
+            if src == (*ptr).cmd_tree {
+                let pt = POINT {
+                    x: xl(lparam),
+                    y: yl(lparam),
+                };
+                (*ptr).popup_cmd_context(pt);
+                return 0;
+            }
             if (*ptr).quick_button_at(src).is_some() {
                 (*ptr).popup_button_context(src);
                 return 0;
@@ -522,7 +600,30 @@ unsafe extern "system" fn frame_proc(
             let deferred = (*ptr).on_command(id, code);
             run_deferred(ptr, deferred);
             let combo_open = (id == ID_THEME || id == ID_GROUP) && code != CBN_SELCHANGE;
-            if id != ID_SEARCH && !combo_open {
+            let keep_cmd_focus = matches!(
+                id,
+                ID_CM_FILTER
+                    | ID_SIDE_TAB_SESS
+                    | ID_SIDE_TAB_CMD
+                    | ID_CM_NEW
+                    | ID_CM_CUT
+                    | ID_CM_COPY
+                    | ID_CM_PASTE
+                    | ID_CM_DEL
+                    | ID_CM_PROPS
+                    | ID_CM_RENAME
+                    | ID_CM_CTX_NEW_CMD
+                    | ID_CM_CTX_NEW_FOLDER
+                    | ID_CM_CTX_CUT
+                    | ID_CM_CTX_COPY
+                    | ID_CM_CTX_PASTE
+                    | ID_CM_CTX_DEL
+                    | ID_CM_CTX_RENAME
+                    | ID_CM_CTX_PROPS
+                    | ID_CM_CTX_COPY_CONTENT
+                    | ID_CM_CTX_FILL_CMD
+            );
+            if id != ID_SEARCH && !combo_open && !keep_cmd_focus {
                 schedule_focus_terminal(hwnd);
             }
             0
@@ -539,6 +640,10 @@ unsafe extern "system" fn frame_proc(
             0
         }
         WM_DESTROY => {
+            if !(*ptr).cmd_tree_state.tip_hwnd.is_null() {
+                DestroyWindow((*ptr).cmd_tree_state.tip_hwnd);
+                (*ptr).cmd_tree_state.tip_hwnd = null_mut();
+            }
             dialogs::close_notes();
             KillTimer(hwnd, TIMER_ID);
             (*ptr).drop_backbuf();
@@ -581,16 +686,27 @@ impl App {
             {
                 self.notes_dock_width = (width as i32).clamp(240, 900);
             }
+            if self
+                .config
+                .extra
+                .get("sidebarPane")
+                .and_then(|v| v.as_str())
+                == Some("commands")
+            {
+                self.sidebar_pane = SidebarPane::Commands;
+            }
             self.create_children();
             self.recreate_fonts();
             self.apply_theme();
             self.fill_theme_combo();
             self.fill_group_combo();
             self.rebuild_tree();
+            self.rebuild_cmd_tree();
             self.rebuild_quick_buttons();
             self.layout();
             SetTimer(hwnd, TIMER_ID, 33, None);
             set_cue(self.search, "Search / 搜索");
+            set_cue(self.cmd_filter, "按文件夹/命令名筛选 <Alt+Y>");
         }
     }
 
@@ -627,6 +743,12 @@ impl App {
             self.toolbar.push(mk_btn(id, label));
         }
         for (id, label) in [
+            (ID_SIDE_TAB_SESS, "会话管理"),
+            (ID_SIDE_TAB_CMD, "命令管理"),
+        ] {
+            self.side_tab_btns.push(mk_btn(id, label));
+        }
+        for (id, label) in [
             (ID_ADD_SESSION, "+Session"),
             (ID_ADD_FOLDER, "+Folder"),
             (ID_EDIT, "Edit"),
@@ -634,6 +756,40 @@ impl App {
         ] {
             self.side_btns.push(mk_btn(id, label));
         }
+        for id in [
+            ID_CM_SEND,
+            ID_CM_NEW,
+            ID_CM_CUT,
+            ID_CM_COPY,
+            ID_CM_PASTE,
+            ID_CM_DEL,
+            ID_CM_PROPS,
+        ] {
+            self.cmd_toolbar.push(mk_btn(id, ""));
+        }
+        self.cmd_filter = child(
+            self.hwnd,
+            inst,
+            w!("EDIT"),
+            "",
+            WS_CHILD | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+            ID_CM_FILTER,
+        );
+        cmdtree::subclass_cmd_filter(self.cmd_filter);
+        self.cmd_tree = CreateWindowExW(
+            0,
+            cmdtree::CMD_TREE_CLASS,
+            w!(""),
+            WS_CHILD | WS_TABSTOP,
+            0,
+            0,
+            10,
+            10,
+            self.hwnd,
+            ID_CM_TREE as usize as HMENU,
+            inst,
+            self.hwnd as *const _,
+        );
         self.theme_combo = child(
             self.hwnd,
             inst,
@@ -797,7 +953,8 @@ impl App {
         unsafe { GetClientRect(self.hwnd, &mut rc) };
         let w = rc.right - rc.left;
         let h = rc.bottom - rc.top;
-        let d = |v: i32| dp(self.dpi, v);
+        let dpi = self.dpi;
+        let d = |v: i32| dp(dpi, v);
         let tool_h = d(36);
         let status_h = d(24);
         let tab_h = d(28);
@@ -857,60 +1014,174 @@ impl App {
         let body_h = (q_y - body_y).max(d(40));
 
         if self.sidebar_collapsed {
+            cmdtree::hide_tip(self);
             unsafe {
                 ShowWindow(self.search, SW_HIDE);
                 ShowWindow(self.tree, SW_HIDE);
+                ShowWindow(self.cmd_filter, SW_HIDE);
+                ShowWindow(self.cmd_tree, SW_HIDE);
                 ShowWindow(self.splitter, SW_HIDE);
-                for btn in &self.side_btns {
+                for btn in self
+                    .side_tab_btns
+                    .iter()
+                    .chain(self.side_btns.iter())
+                    .chain(self.cmd_toolbar.iter())
+                {
                     ShowWindow(*btn, SW_HIDE);
                 }
             }
         } else {
-            unsafe {
-                ShowWindow(self.search, SW_SHOW);
-                ShowWindow(self.tree, SW_SHOW);
-                ShowWindow(self.splitter, SW_SHOW);
-            }
-            let side_labels = ["+Session", "+Folder", "Edit", "Del"];
             let avail_w = (side - d(8)).max(d(40));
             let gap = d(3);
-            let text_ws: Vec<i32> = side_labels.iter().map(|l| self.measure_ui(l)).collect();
-            let total_for = |pad: i32| -> i32 {
-                text_ws.iter().map(|w| *w + pad).sum::<i32>() + gap * (side_labels.len() as i32 - 1)
-            };
-            let btn_h = d(22);
-            let btn_area_h = if total_for(d(14)) <= avail_w || total_for(d(8)) <= avail_w {
-                let pad = if total_for(d(14)) <= avail_w { d(14) } else { d(8) };
-                let mut sx = d(4);
-                for (btn, tw) in self.side_btns.iter().zip(text_ws.iter()) {
-                    unsafe { ShowWindow(*btn, SW_SHOW) };
-                    let bw = *tw + pad;
-                    unsafe { MoveWindow(*btn, sx, body_y + d(4), bw, btn_h, 1) };
-                    sx += bw + gap;
-                }
-                btn_h
-            } else {
-                let half_w = ((avail_w - gap) / 2).max(d(20));
-                let right_w = (avail_w - gap - half_w).max(d(20));
-                let row_gap = d(4);
-                for (i, btn) in self.side_btns.iter().enumerate() {
-                    unsafe { ShowWindow(*btn, SW_SHOW) };
-                    let row = (i / 2) as i32;
-                    let col = (i % 2) as i32;
-                    let bx = d(4) + if col == 0 { 0 } else { half_w + gap };
-                    let bw = if col == 0 { half_w } else { right_w };
-                    let by = body_y + d(4) + row * (btn_h + row_gap);
-                    unsafe { MoveWindow(*btn, bx, by, bw, btn_h, 1) };
-                }
-                btn_h * 2 + row_gap
-            };
-            let search_y = body_y + d(4) + btn_area_h + d(4);
-            let tree_y = search_y + d(22) + d(4);
-            let tree_h = (body_h - (tree_y - body_y) - d(4)).max(1);
+            let tab_sw_h = d(24);
+            let tab_half = ((avail_w - gap) / 2).max(d(20));
+            let tab_right = (avail_w - gap - tab_half).max(d(20));
             unsafe {
-                MoveWindow(self.search, d(4), search_y, avail_w, d(22), 1);
-                MoveWindow(self.tree, d(4), tree_y, avail_w, tree_h, 1);
+                ShowWindow(self.splitter, SW_SHOW);
                 MoveWindow(self.splitter, side, body_y, split_w, body_h, 1);
+                for (i, btn) in self.side_tab_btns.iter().enumerate() {
+                    ShowWindow(*btn, SW_SHOW);
+                    let bx = d(4) + if i == 0 { 0 } else { tab_half + gap };
+                    let bw = if i == 0 { tab_half } else { tab_right };
+                    SetWindowPos(
+                        *btn,
+                        null_mut(),
+                        bx,
+                        body_y + d(4),
+                        bw,
+                        tab_sw_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                    );
+                }
+            }
+            let pane_y = body_y + d(4) + tab_sw_h + d(4);
+
+            if self.sidebar_pane == SidebarPane::Sessions {
+                cmdtree::hide_tip(self);
+                unsafe {
+                    ShowWindow(self.cmd_filter, SW_HIDE);
+                    ShowWindow(self.cmd_tree, SW_HIDE);
+                    for btn in &self.cmd_toolbar {
+                        ShowWindow(*btn, SW_HIDE);
+                    }
+                    ShowWindow(self.search, SW_SHOW);
+                    ShowWindow(self.tree, SW_SHOW);
+                }
+                let side_labels = ["+Session", "+Folder", "Edit", "Del"];
+                let text_ws: Vec<i32> = side_labels.iter().map(|l| self.measure_ui(l)).collect();
+                let total_for = |pad: i32| -> i32 {
+                    text_ws.iter().map(|w| *w + pad).sum::<i32>()
+                        + gap * (side_labels.len() as i32 - 1)
+                };
+                let btn_h = d(22);
+                let btn_area_h = if total_for(d(14)) <= avail_w || total_for(d(8)) <= avail_w {
+                    let pad = if total_for(d(14)) <= avail_w { d(14) } else { d(8) };
+                    let mut sx = d(4);
+                    for (btn, tw) in self.side_btns.iter().zip(text_ws.iter()) {
+                        unsafe {
+                            ShowWindow(*btn, SW_SHOW);
+                            SetWindowPos(
+                                *btn,
+                                null_mut(),
+                                sx,
+                                pane_y,
+                                *tw + pad,
+                                btn_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                            );
+                        }
+                        sx += *tw + pad + gap;
+                    }
+                    btn_h
+                } else {
+                    let half_w = ((avail_w - gap) / 2).max(d(20));
+                    let right_w = (avail_w - gap - half_w).max(d(20));
+                    let row_gap = d(4);
+                    for (i, btn) in self.side_btns.iter().enumerate() {
+                        let row = (i / 2) as i32;
+                        let col = (i % 2) as i32;
+                        let bx = d(4) + if col == 0 { 0 } else { half_w + gap };
+                        let bw = if col == 0 { half_w } else { right_w };
+                        let by = pane_y + row * (btn_h + row_gap);
+                        unsafe {
+                            ShowWindow(*btn, SW_SHOW);
+                            SetWindowPos(
+                                *btn,
+                                null_mut(),
+                                bx,
+                                by,
+                                bw,
+                                btn_h,
+                                SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                            );
+                        }
+                    }
+                    btn_h * 2 + row_gap
+                };
+                let search_y = pane_y + btn_area_h + d(4);
+                let tree_y = search_y + d(22) + d(4);
+                let tree_h = (body_h - (tree_y - body_y) - d(4)).max(1);
+                unsafe {
+                    MoveWindow(self.search, d(4), search_y, avail_w, d(22), 1);
+                    MoveWindow(self.tree, d(4), tree_y, avail_w, tree_h, 1);
+                }
+            } else {
+                unsafe {
+                    ShowWindow(self.search, SW_HIDE);
+                    ShowWindow(self.tree, SW_HIDE);
+                    for btn in &self.side_btns {
+                        ShowWindow(*btn, SW_HIDE);
+                    }
+                    ShowWindow(self.cmd_filter, SW_SHOW);
+                    ShowWindow(self.cmd_tree, SW_SHOW);
+                }
+                let icon_h = d(24);
+                let n = self.cmd_toolbar.len() as i32;
+                let igap = d(2);
+                let extra_sep = d(4); // small visual group gaps like SecureCRT
+                let total_gaps = igap * (n - 1) + extra_sep * 3;
+                let bw = ((avail_w - total_gaps) / n).clamp(d(20), d(34));
+                let mut ix = d(4);
+                for (i, btn) in self.cmd_toolbar.iter().enumerate() {
+                    unsafe {
+                        ShowWindow(*btn, SW_SHOW);
+                        SetWindowPos(
+                            *btn,
+                            null_mut(),
+                            ix,
+                            pane_y,
+                            bw,
+                            icon_h,
+                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS,
+                        );
+                    }
+                    ix += bw + igap;
+                    if matches!(i, 0 | 1 | 4) {
+                        ix += extra_sep;
+                    }
+                }
+                let filter_y = pane_y + icon_h + d(4);
+                let tree_y = filter_y + d(22) + d(4);
+                let tree_h = (body_h - (tree_y - body_y) - d(4)).max(1);
+                unsafe {
+                    MoveWindow(self.cmd_filter, d(4), filter_y, avail_w, d(22), 1);
+                    MoveWindow(self.cmd_tree, d(4), tree_y, avail_w, tree_h, 1);
+                }
+                self.update_cmd_toolbar_state();
+            }
+            unsafe {
+                let side_rc = RECT {
+                    left: 0,
+                    top: body_y,
+                    right: side,
+                    bottom: body_y + body_h,
+                };
+                RedrawWindow(
+                    self.hwnd,
+                    &side_rc,
+                    null_mut(),
+                    RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN,
+                );
             }
         }
 
@@ -1108,6 +1379,7 @@ impl App {
         if self.tick % 15 == 0 {
             self.refresh_tftp_dialog();
         }
+        cmdtree::tick_tip(self);
     }
 
     fn drain_backend(&mut self) {
@@ -1194,6 +1466,11 @@ impl App {
         if id == ID_SEARCH && code == EN_CHANGE {
             self.sidebar_filter = get_text(self.search);
             self.rebuild_tree();
+            return Deferred::None;
+        }
+        if id == ID_CM_FILTER && code == EN_CHANGE {
+            self.cmd_filter_text = get_text(self.cmd_filter);
+            self.rebuild_cmd_tree();
             return Deferred::None;
         }
         if id == ID_THEME && code == CBN_SELCHANGE {
@@ -1349,6 +1626,91 @@ impl App {
                 if let Some(id) = self.context_button.clone() {
                     self.select_quick_button(id.clone());
                     self.fire_button(&id);
+                }
+                Deferred::None
+            }
+            ID_SIDE_TAB_SESS => {
+                if self.sidebar_pane != SidebarPane::Sessions {
+                    self.sidebar_pane = SidebarPane::Sessions;
+                    self.layout();
+                }
+                Deferred::None
+            }
+            ID_SIDE_TAB_CMD => {
+                if self.sidebar_pane != SidebarPane::Commands {
+                    self.sidebar_pane = SidebarPane::Commands;
+                    self.layout();
+                }
+                Deferred::None
+            }
+            ID_CM_SEND | ID_CM_CTX_SEND => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    self.fire_command_node(&id, false);
+                }
+                Deferred::None
+            }
+            ID_CM_CTX_SEND_ALL => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    self.fire_command_node(&id, true);
+                }
+                Deferred::None
+            }
+            ID_CM_NEW | ID_CM_CTX_NEW_CMD => {
+                let parent = target_folder_for_selection(
+                    &self.store.commands.items,
+                    self.selected_cmd.as_deref(),
+                );
+                Deferred::CmdNewCmd(parent)
+            }
+            ID_CM_CTX_NEW_FOLDER => {
+                let parent = target_folder_for_selection(
+                    &self.store.commands.items,
+                    self.selected_cmd.as_deref(),
+                );
+                Deferred::CmdNewFolder(parent)
+            }
+            ID_CM_CUT | ID_CM_CTX_CUT => {
+                self.cmd_copy_or_cut(true);
+                Deferred::None
+            }
+            ID_CM_COPY | ID_CM_CTX_COPY => {
+                self.cmd_copy_or_cut(false);
+                Deferred::None
+            }
+            ID_CM_PASTE | ID_CM_CTX_PASTE => {
+                self.cmd_paste();
+                Deferred::None
+            }
+            ID_CM_DEL | ID_CM_CTX_DEL => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    Deferred::CmdDel(id)
+                } else {
+                    Deferred::None
+                }
+            }
+            ID_CM_RENAME | ID_CM_CTX_RENAME => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    Deferred::CmdRename(id)
+                } else {
+                    Deferred::None
+                }
+            }
+            ID_CM_PROPS | ID_CM_CTX_PROPS => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    Deferred::CmdProps(id)
+                } else {
+                    Deferred::None
+                }
+            }
+            ID_CM_CTX_COPY_CONTENT => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    self.cmd_copy_content_to_clipboard(&id);
+                }
+                Deferred::None
+            }
+            ID_CM_CTX_FILL_CMD => {
+                if let Some(id) = self.selected_cmd.clone() {
+                    self.cmd_fill_into_cmd_bar(&id);
                 }
                 Deferred::None
             }
@@ -2176,9 +2538,364 @@ impl App {
         let dir = self.config.resolved_data_dir(&self.config_path);
         self.store = Store::load(dir);
         self.rebuild_tree();
+        self.rebuild_cmd_tree();
         self.fill_group_combo();
         self.rebuild_quick_buttons();
         self.layout();
+    }
+
+    pub(super) fn is_cmd_pane(&self) -> bool {
+        self.sidebar_pane == SidebarPane::Commands
+    }
+
+    pub(super) fn focus_terminal_now(&self) {
+        if !self.term.is_null() && !self.tabs.is_empty() {
+            unsafe { SetFocus(self.term) };
+        }
+    }
+
+    fn activate_cmd_filter(&mut self) {
+        self.sidebar_collapsed = false;
+        self.config.sidebar_collapsed = false;
+        self.sidebar_pane = SidebarPane::Commands;
+        self.layout();
+        unsafe {
+            SetFocus(self.cmd_filter);
+            SendMessageW(self.cmd_filter, EM_SETSEL, 0, -1);
+        }
+    }
+
+    pub(super) fn select_cmd_node(&mut self, id: Option<String>) {
+        self.selected_cmd = id;
+        self.update_cmd_toolbar_state();
+        if !self.cmd_tree.is_null() {
+            invalidate(self.cmd_tree);
+        }
+    }
+
+    pub(super) fn update_cmd_toolbar_state(&self) {
+        let sel_node = self
+            .selected_cmd
+            .as_deref()
+            .and_then(|id| find_node(&self.store.commands.items, id));
+        let has_sel = sel_node.is_some();
+        let is_cmd = sel_node.map(|n| n.is_command()).unwrap_or(false);
+        let has_clip = self.cmd_clipboard.is_some();
+        let states = [
+            is_cmd,   // ID_CM_SEND
+            true,     // ID_CM_NEW
+            has_sel,  // ID_CM_CUT
+            has_sel,  // ID_CM_COPY
+            has_clip, // ID_CM_PASTE
+            has_sel,  // ID_CM_DEL
+            has_sel,  // ID_CM_PROPS
+        ];
+        for (btn, enabled) in self.cmd_toolbar.iter().zip(states.iter()) {
+            unsafe {
+                EnableWindow(*btn, if *enabled { 1 } else { 0 });
+                InvalidateRect(*btn, null(), 0);
+            }
+        }
+    }
+
+    pub(super) fn rebuild_cmd_tree(&mut self) {
+        self.cmd_rows = flatten_filtered(&self.store.commands.items, &self.cmd_filter_text);
+        if let Some(sel) = self.selected_cmd.as_deref() {
+            if !self.cmd_rows.iter().any(|r| r.id == sel) {
+                self.selected_cmd = None;
+            }
+        }
+        cmdtree::clamp_scroll(self);
+        self.update_cmd_toolbar_state();
+        if !self.cmd_tree.is_null() {
+            invalidate(self.cmd_tree);
+        }
+    }
+
+    pub(super) fn cmd_drop_move(&mut self, src_id: &str, target: DropTarget) {
+        if move_node(&mut self.store.commands.items, src_id, target) {
+            let _ = self.store.save_commands();
+            self.selected_cmd = Some(src_id.to_string());
+            self.rebuild_cmd_tree();
+            cmdtree::ensure_selected_visible(self);
+        }
+    }
+
+    fn cmd_copy_or_cut(&mut self, is_cut: bool) {
+        let Some(id) = self.selected_cmd.as_deref() else {
+            return;
+        };
+        if let Some(node) = find_node(&self.store.commands.items, id).cloned() {
+            let name = node.name().to_string();
+            self.cmd_clipboard = Some(CmdClipboard { node, is_cut });
+            self.update_cmd_toolbar_state();
+            self.set_status(&format!(
+                "{}：{}",
+                if is_cut { "已剪切" } else { "已复制" },
+                name
+            ));
+        }
+    }
+
+    fn cmd_paste(&mut self) {
+        let Some(clip) = self.cmd_clipboard.clone() else {
+            return;
+        };
+        let target_folder = target_folder_for_selection(
+            &self.store.commands.items,
+            self.selected_cmd.as_deref(),
+        );
+        if let Some(new_id) = paste_node(
+            &mut self.store.commands.items,
+            &target_folder,
+            &clip.node,
+            clip.is_cut,
+        ) {
+            if clip.is_cut {
+                self.cmd_clipboard = None;
+            }
+            let _ = self.store.save_commands();
+            self.selected_cmd = Some(new_id);
+            self.rebuild_cmd_tree();
+            cmdtree::ensure_selected_visible(self);
+        } else if clip.is_cut {
+            self.set_status("无法将文件夹移动到自身或其子文件夹内");
+        }
+    }
+
+    fn cmd_delete(&mut self, id: &str) {
+        if remove_node(&mut self.store.commands.items, id).is_some() {
+            if self
+                .cmd_clipboard
+                .as_ref()
+                .map(|c| c.node.id() == id)
+                .unwrap_or(false)
+            {
+                self.cmd_clipboard = None;
+            }
+            if self.selected_cmd.as_deref() == Some(id) {
+                self.selected_cmd = None;
+            }
+            let _ = self.store.save_commands();
+            self.rebuild_cmd_tree();
+        }
+    }
+
+    fn cmd_copy_content_to_clipboard(&mut self, id: &str) {
+        if let Some(CommandNode::Command { name, content, .. }) =
+            find_node(&self.store.commands.items, id)
+        {
+            let crlf = content.replace("\r\n", "\n").replace('\n', "\r\n");
+            clipboard_set(self.hwnd, &crlf);
+            self.set_status(&format!("已复制命令内容：{}", name));
+        }
+    }
+
+    fn cmd_fill_into_cmd_bar(&mut self, id: &str) {
+        if let Some(CommandNode::Command { name, content, .. }) =
+            find_node(&self.store.commands.items, id).cloned()
+        {
+            if !self.cmd_bar_visible {
+                self.cmd_bar_visible = true;
+                self.layout();
+            }
+            let crlf = content.replace("\r\n", "\n").replace('\n', "\r\n");
+            set_text(self.cmd_edit, &crlf);
+            unsafe { SetFocus(self.cmd_edit) };
+            self.set_status(&format!("已填入命令框：{}", name));
+        }
+    }
+
+    fn send_steps_to_tab(&mut self, tab_idx: usize, steps: Vec<SendStep>) {
+        if steps.is_empty() {
+            return;
+        }
+        let Some(tab) = self.tabs.get_mut(tab_idx) else {
+            return;
+        };
+        if tab.status != ConnStatus::Connected {
+            return;
+        }
+        let id = tab.id;
+        tab.parser.screen_mut().set_scrollback(0);
+        tab.selection = None;
+        let has_pause = steps.iter().any(|s| matches!(s, SendStep::PauseMs(_)));
+        if !has_pause {
+            let mut bytes = Vec::new();
+            for step in steps {
+                if let SendStep::Bytes(chunk) = step {
+                    bytes.extend_from_slice(&chunk);
+                }
+            }
+            if !bytes.is_empty() {
+                self.backend.send(BackendCmd::Input { id, data: bytes });
+            }
+        } else {
+            let tx = self.backend.sender();
+            std::thread::spawn(move || {
+                for step in steps {
+                    match step {
+                        SendStep::Bytes(data) if !data.is_empty() => {
+                            if tx.send(BackendCmd::Input { id, data }).is_err() {
+                                break;
+                            }
+                        }
+                        SendStep::PauseMs(ms) => {
+                            std::thread::sleep(std::time::Duration::from_millis(ms));
+                        }
+                        _ => {}
+                    }
+                }
+            });
+        }
+        invalidate(self.term);
+    }
+
+    pub(super) fn fire_command_node(&mut self, id: &str, all_sessions: bool) {
+        let Some(CommandNode::Command {
+            name,
+            action,
+            content,
+            ..
+        }) = find_node(&self.store.commands.items, id).cloned()
+        else {
+            return;
+        };
+        match action {
+            CommandAction::Script => {
+                if all_sessions {
+                    let connected_idxs: Vec<usize> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.status == ConnStatus::Connected)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if connected_idxs.is_empty() {
+                        self.set_status("请先连接会话再运行脚本");
+                        return;
+                    }
+                    let count = connected_idxs.len();
+                    for idx in connected_idxs {
+                        let tab = &mut self.tabs[idx];
+                        tab.script_running = true;
+                        tab.script_log.clear();
+                        let tid = tab.id;
+                        self.backend.send(BackendCmd::RunScript {
+                            id: tid,
+                            source: content.clone(),
+                        });
+                    }
+                    self.set_status(&format!("已在 {} 个会话运行脚本：{}", count, name));
+                } else {
+                    self.run_script(&content);
+                }
+            }
+            CommandAction::Send => {
+                let steps = prepare_send_steps(&content);
+                if steps.is_empty() {
+                    self.set_status("命令内容为空");
+                    return;
+                }
+                if all_sessions {
+                    let connected_idxs: Vec<usize> = self
+                        .tabs
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.status == ConnStatus::Connected)
+                        .map(|(i, _)| i)
+                        .collect();
+                    if connected_idxs.is_empty() {
+                        self.set_status("请先连接会话再发送命令");
+                        return;
+                    }
+                    let count = connected_idxs.len();
+                    for idx in connected_idxs {
+                        self.send_steps_to_tab(idx, steps.clone());
+                    }
+                    self.set_status(&format!("已发送到 {} 个会话：{}", count, name));
+                } else {
+                    let connected = self
+                        .active()
+                        .map(|t| t.status == ConnStatus::Connected)
+                        .unwrap_or(false);
+                    if !connected {
+                        self.set_status("请先连接会话再发送命令");
+                        return;
+                    }
+                    self.send_steps_to_tab(self.active, steps);
+                }
+            }
+        }
+        self.focus_terminal_now();
+    }
+
+    pub(super) fn popup_cmd_context(&mut self, pt: POINT) {
+        let sel_node = self
+            .selected_cmd
+            .as_deref()
+            .and_then(|id| find_node(&self.store.commands.items, id));
+        let is_cmd = sel_node.map(|n| n.is_command()).unwrap_or(false);
+        let has_sel = sel_node.is_some();
+        let has_clip = self.cmd_clipboard.is_some();
+        unsafe {
+            self.menu_labels.clear();
+            let menu = CreatePopupMenu();
+            if is_cmd {
+                append_menu(menu, ID_CM_CTX_SEND, "发送命令", &mut self.menu_labels);
+                append_menu(
+                    menu,
+                    ID_CM_CTX_SEND_ALL,
+                    "发送命令到所有会话",
+                    &mut self.menu_labels,
+                );
+                append_menu(
+                    menu,
+                    ID_CM_CTX_COPY_CONTENT,
+                    "复制命令内容",
+                    &mut self.menu_labels,
+                );
+                append_menu(
+                    menu,
+                    ID_CM_CTX_FILL_CMD,
+                    "填入命令框",
+                    &mut self.menu_labels,
+                );
+                append_separator(menu);
+            }
+            append_menu(menu, ID_CM_CTX_NEW_CMD, "新建命令...", &mut self.menu_labels);
+            append_menu(
+                menu,
+                ID_CM_CTX_NEW_FOLDER,
+                "新建文件夹...",
+                &mut self.menu_labels,
+            );
+            append_separator(menu);
+            if has_sel {
+                append_menu(menu, ID_CM_CTX_CUT, "剪切	Ctrl+X", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_COPY, "复制	Ctrl+C", &mut self.menu_labels);
+            }
+            if has_clip {
+                append_menu(menu, ID_CM_CTX_PASTE, "粘贴	Ctrl+V", &mut self.menu_labels);
+            }
+            if has_sel {
+                append_separator(menu);
+                append_menu(menu, ID_CM_CTX_RENAME, "重命名	F2", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_DEL, "删除	Del", &mut self.menu_labels);
+                append_menu(menu, ID_CM_CTX_PROPS, "属性...", &mut self.menu_labels);
+            }
+            TrackPopupMenu(
+                menu,
+                TPM_LEFTALIGN | TPM_TOPALIGN,
+                pt.x,
+                pt.y,
+                0,
+                self.hwnd,
+                null(),
+            );
+            DestroyMenu(menu);
+            self.menu_labels.clear();
+        }
     }
 
     fn toolbar_captions(&self) -> Vec<String> {
@@ -2343,6 +3060,17 @@ impl App {
     fn save_config(&mut self) {
         self.config.sidebar_collapsed = self.sidebar_collapsed;
         self.config.quick_button_group = self.quick_group.clone();
+        self.config.extra.insert(
+            "sidebarPane".into(),
+            serde_json::Value::String(
+                if self.sidebar_pane == SidebarPane::Commands {
+                    "commands"
+                } else {
+                    "sessions"
+                }
+                .into(),
+            ),
+        );
         let _ = self.config.save(&self.config_path);
     }
 
@@ -2401,7 +3129,9 @@ impl App {
         for h in self
             .toolbar
             .iter()
+            .chain(self.side_tab_btns.iter())
             .chain(self.side_btns.iter())
+            .chain(self.cmd_toolbar.iter())
             .chain(self.qbar_btns.iter())
             .chain(self.quick_btns.iter().map(|(h, _)| h))
         {
@@ -2410,6 +3140,7 @@ impl App {
         for h in [
             self.search,
             self.tree,
+            self.cmd_filter,
             self.theme_combo,
             self.group_combo,
             self.status,
@@ -2648,7 +3379,14 @@ impl App {
             if !self.notes_splitter.is_null() {
                 InvalidateRect(self.notes_splitter, null(), 0);
             }
-            for h in [self.cmd_edit, self.cmd_send, self.cmd_clear] {
+            for h in [
+                self.cmd_edit,
+                self.cmd_send,
+                self.cmd_clear,
+                self.cmd_filter,
+                self.cmd_tree,
+                self.cmd_tree_state.tip_hwnd,
+            ] {
                 if !h.is_null() {
                     InvalidateRect(h, null(), 1);
                 }
@@ -2656,7 +3394,9 @@ impl App {
             for btn in self
                 .toolbar
                 .iter()
+                .chain(self.side_tab_btns.iter())
                 .chain(self.side_btns.iter())
+                .chain(self.cmd_toolbar.iter())
                 .chain(self.qbar_btns.iter())
                 .chain(self.quick_btns.iter().map(|(h, _)| h))
             {
@@ -3367,6 +4107,11 @@ enum Deferred {
     BtnAdd,
     BtnEdit,
     BtnDel,
+    CmdNewCmd(String),
+    CmdNewFolder(String),
+    CmdProps(String),
+    CmdRename(String),
+    CmdDel(String),
     Exit,
 }
 
@@ -3416,6 +4161,33 @@ unsafe fn run_deferred(ptr: *mut App, deferred: Deferred) {
                 (*ptr).set_status("Choose a quick button to delete");
             } else if confirm(hwnd, "Delete this quick button?") {
                 (*ptr).delete_button();
+            }
+        }
+        Deferred::CmdNewCmd(parent) => dialogs::cmd_item(hwnd, None, &parent),
+        Deferred::CmdNewFolder(parent) => dialogs::cmd_folder(hwnd, None, &parent),
+        Deferred::CmdProps(id) => {
+            let is_folder = find_node(&(*ptr).store.commands.items, &id)
+                .map(|n| n.is_folder())
+                .unwrap_or(false);
+            if is_folder {
+                dialogs::cmd_folder(hwnd, Some(&id), "");
+            } else {
+                dialogs::cmd_item(hwnd, Some(&id), "");
+            }
+        }
+        Deferred::CmdRename(id) => dialogs::cmd_rename(hwnd, &id),
+        Deferred::CmdDel(id) => {
+            let prompt = match find_node(&(*ptr).store.commands.items, &id) {
+                Some(CommandNode::Folder { name, .. }) => {
+                    format!("确定删除文件夹「{}」及其中的所有命令吗？", name)
+                }
+                Some(CommandNode::Command { name, .. }) => {
+                    format!("确定删除命令「{}」吗？", name)
+                }
+                None => return,
+            };
+            if confirm(hwnd, &prompt) {
+                (*ptr).cmd_delete(&id);
             }
         }
         Deferred::Exit => {

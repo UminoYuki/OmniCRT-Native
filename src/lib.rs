@@ -6,6 +6,7 @@
 pub mod ai;
 pub mod linestamps;
 pub mod anti_idle;
+pub mod cmdmgr;
 pub mod backend;
 pub mod config;
 pub mod creds;
@@ -23,4 +24,5 @@ pub mod theme;
 pub mod unescape;
 
 pub use config::AppConfig;
+pub use cmdmgr::{CommandAction, CommandNode, CommandStore};
 pub use data::{FolderConfig, QuickButton, SessionConfig, Store};

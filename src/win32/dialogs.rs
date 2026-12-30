@@ -6,6 +6,7 @@ use windows_sys::Win32::UI::Controls::Dialogs::{
     OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 use omnicrt_native::ai::AiMode;
+use omnicrt_native::cmdmgr::{find_node, find_node_mut, find_parent_id, insert_node, list_folders, move_node, rename_node, CommandAction, CommandNode, DropTarget};
 use omnicrt_native::creds::extract_telnet_creds;
 use omnicrt_native::data::{ExternalTool, FolderConfig, NoteEntry, QuickButton, SessionConfig};
 use omnicrt_native::script::{cisco_inspect_template, huawei_save_template, loop_ping_template};
@@ -200,6 +201,25 @@ enum Kind {
         name: HWND,
         parent: HWND,
     },
+    CmdItem {
+        editing_id: Option<String>,
+        action: HWND,
+        name: HWND,
+        folder: HWND,
+        folder_ids: Vec<String>,
+        content: HWND,
+        description: HWND,
+    },
+    CmdFolder {
+        editing_id: Option<String>,
+        name: HWND,
+        folder: HWND,
+        folder_ids: Vec<String>,
+    },
+    CmdRename {
+        node_id: String,
+        name: HWND,
+    },
     Creds {
         input: HWND,
         l1_user: HWND,
@@ -376,6 +396,34 @@ pub fn session(owner: HWND, editing_id: Option<&str>, quick: bool) {
 pub fn folder(owner: HWND, editing_id: Option<&str>) {
     let mut dlg = open_dialog(owner, "Folder / 文件夹", 420, 200);
     unsafe { build_folder(&mut dlg, editing_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn cmd_item(owner: HWND, editing_id: Option<&str>, default_parent_id: &str) {
+    let title = if editing_id.is_some() {
+        "命令属性"
+    } else {
+        "新建命令"
+    };
+    let mut dlg = open_dialog(owner, title, 560, 410);
+    unsafe { build_cmd_item(&mut dlg, editing_id, default_parent_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn cmd_folder(owner: HWND, editing_id: Option<&str>, default_parent_id: &str) {
+    let title = if editing_id.is_some() {
+        "文件夹属性"
+    } else {
+        "新建文件夹"
+    };
+    let mut dlg = open_dialog(owner, title, 430, 195);
+    unsafe { build_cmd_folder(&mut dlg, editing_id, default_parent_id) };
+    pump(owner, &mut dlg);
+}
+
+pub fn cmd_rename(owner: HWND, node_id: &str) {
+    let mut dlg = open_dialog(owner, "重命名", 400, 155);
+    unsafe { build_cmd_rename(&mut dlg, node_id) };
     pump(owner, &mut dlg);
 }
 
@@ -1511,6 +1559,129 @@ fn commit(dlg: &mut Dialog, id: i32) {
             }
             dlg.done = true;
         }
+        Kind::CmdItem {
+            editing_id,
+            action,
+            name,
+            folder,
+            folder_ids,
+            content,
+            description,
+        } => {
+            let act = if combo_index(*action) == 1 {
+                CommandAction::Script
+            } else {
+                CommandAction::Send
+            };
+            let raw_content = get_text(*content).replace("\r\n", "\n");
+            let raw_name = get_text(*name).trim().to_string();
+            let final_name = if !raw_name.is_empty() {
+                raw_name
+            } else {
+                let first_line = raw_content
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim())
+                    .unwrap_or("");
+                if first_line.is_empty() {
+                    return;
+                }
+                first_line.chars().take(32).collect()
+            };
+            let desc = get_text(*description).trim().to_string();
+            let target_parent = folder_ids
+                .get(combo_index(*folder))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(app) = with_app(dlg.owner) {
+                let saved_id = if let Some(id) = editing_id {
+                    if let Some(CommandNode::Command {
+                        name: n,
+                        action: a,
+                        content: c,
+                        description: d,
+                        ..
+                    }) = find_node_mut(&mut app.store.commands.items, id)
+                    {
+                        *n = final_name;
+                        *a = act;
+                        *c = raw_content;
+                        *d = desc;
+                    }
+                    let cur_parent = find_parent_id(&app.store.commands.items, id)
+                        .unwrap_or_default();
+                    if cur_parent != target_parent {
+                        move_node(
+                            &mut app.store.commands.items,
+                            id,
+                            DropTarget::IntoFolder(target_parent),
+                        );
+                    }
+                    id.clone()
+                } else {
+                    let node = CommandNode::new_command(final_name, act, raw_content, desc);
+                    let id = node.id().to_string();
+                    insert_node(&mut app.store.commands.items, &target_parent, node);
+                    id
+                };
+                let _ = app.store.save_commands();
+                app.select_cmd_node(Some(saved_id));
+                app.rebuild_cmd_tree();
+            }
+            dlg.done = true;
+        }
+        Kind::CmdFolder {
+            editing_id,
+            name,
+            folder,
+            folder_ids,
+        } => {
+            let folder_name = get_text(*name).trim().to_string();
+            if folder_name.is_empty() {
+                return;
+            }
+            let target_parent = folder_ids
+                .get(combo_index(*folder))
+                .cloned()
+                .unwrap_or_default();
+            if let Some(app) = with_app(dlg.owner) {
+                let saved_id = if let Some(id) = editing_id {
+                    rename_node(&mut app.store.commands.items, id, &folder_name);
+                    let cur_parent = find_parent_id(&app.store.commands.items, id)
+                        .unwrap_or_default();
+                    if cur_parent != target_parent {
+                        move_node(
+                            &mut app.store.commands.items,
+                            id,
+                            DropTarget::IntoFolder(target_parent),
+                        );
+                    }
+                    id.clone()
+                } else {
+                    let node = CommandNode::new_folder(folder_name);
+                    let id = node.id().to_string();
+                    insert_node(&mut app.store.commands.items, &target_parent, node);
+                    id
+                };
+                let _ = app.store.save_commands();
+                app.select_cmd_node(Some(saved_id));
+                app.rebuild_cmd_tree();
+            }
+            dlg.done = true;
+        }
+        Kind::CmdRename { node_id, name } => {
+            let new_name = get_text(*name).trim().to_string();
+            if new_name.is_empty() {
+                return;
+            }
+            if let Some(app) = with_app(dlg.owner) {
+                if rename_node(&mut app.store.commands.items, node_id, &new_name) {
+                    let _ = app.store.save_commands();
+                    app.rebuild_cmd_tree();
+                }
+            }
+            dlg.done = true;
+        }
         Kind::Button {
             editing_id,
             label,
@@ -2238,6 +2409,227 @@ unsafe fn build_folder(dlg: &mut Dialog, editing_id: Option<&str>) {
         editing_id: editing_id.map(|s| s.to_string()),
         name,
         parent,
+    };
+}
+
+fn to_crlf(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+unsafe fn build_cmd_item(dlg: &mut Dialog, editing_id: Option<&str>, default_parent_id: &str) {
+    let hwnd = dlg.hwnd;
+    let action = combo(hwnd, 100, 12);
+    let name = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        42,
+    );
+    let folder = combo(hwnd, 100, 72);
+    let content = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD
+            | WS_VISIBLE
+            | WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_WANTRETURN as u32,
+        43,
+    );
+    let hint = child(
+        hwnd,
+        inst(),
+        w!("STATIC"),
+        "多行粘贴原样发送，末尾自动补回车；支持 \\r \\n \\t \\p(暂停1秒) \\e \\b \\\\",
+        WS_CHILD | WS_VISIBLE,
+        0,
+    );
+    let description = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        44,
+    );
+
+    label(hwnd, "功能", 14, 16);
+    MoveWindow(action, d(100), d(12), d(426), d(160), 1);
+    label(hwnd, "名称", 14, 46);
+    MoveWindow(name, d(100), d(42), d(426), d(22), 1);
+    label(hwnd, "所在文件夹", 14, 76);
+    MoveWindow(folder, d(100), d(72), d(426), d(220), 1);
+    label(hwnd, "命令内容", 14, 106);
+    MoveWindow(content, d(100), d(102), d(426), d(146), 1);
+    MoveWindow(hint, d(100), d(252), d(426), d(20), 1);
+    label(hwnd, "描述 (可选)", 14, 282);
+    MoveWindow(description, d(100), d(278), d(426), d(22), 1);
+
+    combo_add(action, "发送字符串");
+    combo_add(action, "运行脚本");
+
+    let mut folder_ids = vec![String::new()];
+    combo_add(folder, "(根目录)");
+    let mut cur_action = CommandAction::Send;
+    let mut cur_name = String::new();
+    let mut cur_content = String::new();
+    let mut cur_desc = String::new();
+    let mut cur_parent = default_parent_id.to_string();
+
+    if let Some(app) = with_app(dlg.owner) {
+        for (fid, fpath) in list_folders(&app.store.commands.items, None) {
+            folder_ids.push(fid);
+            combo_add(folder, &fpath);
+        }
+        if let Some(id) = editing_id {
+            if let Some(CommandNode::Command {
+                name: n,
+                action: a,
+                content: c,
+                description: desc,
+                ..
+            }) = find_node(&app.store.commands.items, id)
+            {
+                cur_action = *a;
+                cur_name = n.clone();
+                cur_content = c.clone();
+                cur_desc = desc.clone();
+            }
+            if let Some(pid) = find_parent_id(&app.store.commands.items, id) {
+                cur_parent = pid;
+            }
+        }
+    }
+
+    SendMessageW(
+        action,
+        CB_SETCURSEL,
+        if cur_action.is_script() { 1 } else { 0 },
+        0,
+    );
+    set_text(name, &cur_name);
+    let fidx = folder_ids
+        .iter()
+        .position(|id| id == &cur_parent)
+        .unwrap_or(0);
+    SendMessageW(folder, CB_SETCURSEL, fidx, 0);
+    set_text(content, &to_crlf(&cur_content));
+    set_text(description, &cur_desc);
+
+    place_button(hwnd, D_OK, "保存", 100, 322, 96);
+    place_button(hwnd, D_CANCEL, "取消", 206, 322, 96);
+    apply_font(dlg.owner, hwnd);
+    SetFocus(name);
+
+    dlg.kind = Kind::CmdItem {
+        editing_id: editing_id.map(|s| s.to_string()),
+        action,
+        name,
+        folder,
+        folder_ids,
+        content,
+        description,
+    };
+}
+
+unsafe fn build_cmd_folder(dlg: &mut Dialog, editing_id: Option<&str>, default_parent_id: &str) {
+    let hwnd = dlg.hwnd;
+    let name = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        45,
+    );
+    let folder = child(
+        hwnd,
+        inst(),
+        w!("COMBOBOX"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | WS_VSCROLL | CBS_DROPDOWNLIST as u32,
+        46,
+    );
+    label(hwnd, "名称", 14, 16);
+    MoveWindow(name, d(100), d(12), d(294), d(22), 1);
+    label(hwnd, "所在文件夹", 14, 48);
+    MoveWindow(folder, d(100), d(44), d(294), d(220), 1);
+
+    let mut folder_ids = vec![String::new()];
+    combo_add(folder, "(根目录)");
+    let mut cur_name = String::new();
+    let mut cur_parent = default_parent_id.to_string();
+
+    if let Some(app) = with_app(dlg.owner) {
+        for (fid, fpath) in list_folders(&app.store.commands.items, editing_id) {
+            folder_ids.push(fid);
+            combo_add(folder, &fpath);
+        }
+        if let Some(id) = editing_id {
+            if let Some(node) = find_node(&app.store.commands.items, id) {
+                cur_name = node.name().to_string();
+            }
+            if let Some(pid) = find_parent_id(&app.store.commands.items, id) {
+                cur_parent = pid;
+            }
+        }
+    }
+
+    set_text(name, &cur_name);
+    let fidx = folder_ids
+        .iter()
+        .position(|id| id == &cur_parent)
+        .unwrap_or(0);
+    SendMessageW(folder, CB_SETCURSEL, fidx, 0);
+
+    place_button(hwnd, D_OK, "保存", 100, 96, 96);
+    place_button(hwnd, D_CANCEL, "取消", 206, 96, 96);
+    apply_font(dlg.owner, hwnd);
+    SetFocus(name);
+
+    dlg.kind = Kind::CmdFolder {
+        editing_id: editing_id.map(|s| s.to_string()),
+        name,
+        folder,
+        folder_ids,
+    };
+}
+
+unsafe fn build_cmd_rename(dlg: &mut Dialog, node_id: &str) {
+    let hwnd = dlg.hwnd;
+    let name = child(
+        hwnd,
+        inst(),
+        w!("EDIT"),
+        "",
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
+        47,
+    );
+    label(hwnd, "名称", 14, 20);
+    MoveWindow(name, d(72), d(16), d(294), d(22), 1);
+    let mut cur_name = String::new();
+    if let Some(app) = with_app(dlg.owner) {
+        if let Some(node) = find_node(&app.store.commands.items, node_id) {
+            cur_name = node.name().to_string();
+        }
+    }
+    set_text(name, &cur_name);
+    place_button(hwnd, D_OK, "确定", 72, 62, 92);
+    place_button(hwnd, D_CANCEL, "取消", 174, 62, 92);
+    apply_font(dlg.owner, hwnd);
+    SetFocus(name);
+    SendMessageW(name, EM_SETSEL, 0, -1);
+
+    dlg.kind = Kind::CmdRename {
+        node_id: node_id.to_string(),
+        name,
     };
 }
 
@@ -4699,7 +5091,7 @@ fn enter_commits(dlg: &Dialog) -> bool {
 fn commit_default(dlg: &mut Dialog) {
     let id = match &dlg.kind {
         Kind::Session { quick: true, .. } => D_CONNECT,
-        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } | Kind::NoteCategory { .. } | Kind::AiWords { .. } => D_OK,
+        Kind::Session { .. } | Kind::Folder { .. } | Kind::Button { .. } | Kind::NoteCategory { .. } | Kind::AiWords { .. } | Kind::CmdItem { .. } | Kind::CmdFolder { .. } | Kind::CmdRename { .. } => D_OK,
         Kind::Data { .. } => D_APPLY,
         Kind::Script { .. }
         | Kind::Tftp { .. }
