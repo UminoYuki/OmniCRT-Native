@@ -42,7 +42,7 @@ See `config.example.json`.
 | `aiDocked` | bool | Whether the AI panel opens docked on the right. |
 | `aiRedactWords` | string[] | Custom AI redaction words (default `[]`), stored as plain text and replaced by `<KW_n>` before sending. Matching is case-insensitive. Words saved from the UI are deduplicated; ASCII words need at least 3 characters and other words at least 2. The editor keeps at most 64 characters per word and 200 words. |
 | `onuPasswordVault` | bool | Automatically save and fill ONU credentials for same-subnet Telnet connections on ports 23 and 26 (default `true`). Disabling keeps saved records. |
-| `appLog` | bool | Write the diagnostic logs under `<dataDir>/diag/` (default `true`). Toggled by **Menu → Tools → 记录诊断日志**. |
+| `appLog` | bool | Write the diagnostic logs under `<dataDir>/diag/` (default `true`). Toggled by **Menu → Tools → Diagnostic Log**. |
 | `aiMaxChars` | number | Max characters per AI request (default `2000`, clamped up to `8000`). |
 
 ## `sessions.json`
@@ -81,7 +81,7 @@ Array of session bookmarks. After every save the same array is also written to `
 | `logTimestampEnabled` | bool | Prefix log lines with `[YYYY-MM-DD HH:mm:ss.SSS]`. |
 | `logTimestampFormat` | string | Legacy format string (informational). |
 | `timestampEnabled` | bool | On-screen `[HH:mm:ss.SSS]` prefixes. |
-| `theme` | string | Ignored since v0.5.6; the app-wide `theme` in `config.json` is used. The field remains for compatibility, and saving a session in the session dialog writes the current app-wide theme into it. |
+| `theme` | string | Ignored since v0.5.13; the app-wide `theme` in `config.json` is used. The field remains for compatibility, and saving a session in the session dialog writes the current app-wide theme into it. |
 | `fontSize` | number | Per-session font size. |
 | `cursorStyle` | string | `block`, `underline`, or `bar`. |
 | `cursorBlink` | bool | Cursor blink. |
@@ -247,13 +247,13 @@ Array of External Tools entries shown in the toolbar **Tools** dropdown menu.
 
 ## Diagnostic logs (`diag/`)
 
-Since v0.5.11 diagnostic logs are written under `<dataDir>/diag/` (enabled by default via `appLog`). The legacy `<dataDir>/app.log` is left untouched and is no longer written. Files: app.log (startup, exit, config/data read and write errors, panics), connection.log (connect, disconnect, failures), onu.log (MAC lookup, auto login, vault), usage.log (feature usage), tools.log (TFTP, scripts, AI outcome, external tools, creds extraction). Each rotates at 1 MB with two backups. Each line is `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] message` with CRLF line endings, using local time. Levels are `INFO`, `WARN` and `ERROR`.
+Diagnostic logs are written under `<dataDir>/diag/` (enabled by default via `appLog`). A `<dataDir>/app.log` left by an unreleased build is neither written nor deleted. Files: `app.log` (startup, exit, config/data read and write errors, panics), `connection.log` (connect, disconnect, failures), `onu.log` (MAC lookup, auto login, vault), `usage.log` (feature usage), `tools.log` (TFTP, scripts, AI outcome, external tools, creds extraction). Each line is `YYYY-MM-DD HH:MM:SS.mmm [LEVEL] message` with CRLF line endings, using local time. Levels are `INFO`, `WARN` and `ERROR`.
 
 It records startup (with the version) and exit, connection attempts, successes, failures and disconnect reasons (protocol, host, port), config/data/ONU vault load or save failures, panics, and ONU auto-login progress: MAC lookup result, whether a record exists and its auto-login / auto-enable toggles, recognized prompts and state transitions, the kind of auto-sent input (`username`, `password`, `enable`, `enable password`), save/update outcomes and stop reasons. If the login flow waits more than about 5 seconds, stops, or the connection drops mid-flow, the pending prompt line and a few preceding output lines are recorded.
 
 Passwords and user-typed input are never written. On login/password lines everything after the colon is replaced by `<已隐去>`; known credentials and recently typed input are replaced by `***`; control characters are escaped and lines are truncated.
 
-Each diagnostic file rotates at 1 MB and keeps two backups. When the data directory changes, the logs continue in the new directory's diag/. **Menu → Tools → 打开诊断日志文件夹** opens diag/. **Menu → Tools → 导出诊断日志…** exports selected logs to a zip.
+Each diagnostic file rotates at 1 MB and keeps two backups. When the data directory changes, the logs continue in the new directory's `diag/`. **Menu → Tools → Open Diagnostic Log Folder** opens `diag/`. **Menu → Tools → Export diagnostic logs…** exports selected logs to a zip.
 
 ## Logs
 

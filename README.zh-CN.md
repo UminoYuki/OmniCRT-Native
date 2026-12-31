@@ -4,7 +4,7 @@
 
 面向网络工程与设备测试场景的轻量、低内存、纯原生 Rust 桌面终端客户端，定位为 Electron 版 SecureCRT 风格客户端的极小体积替代方案。
 
-**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.5.13`，单文件可执行程序约 **2.76 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
+**OmniCRT Native** 是 Windows x64 原生桌面程序（`x86_64-pc-windows-msvc`），不包含 Electron、WebView2、浏览器内核或 Node.js。当前版本 `v0.5.13`，单文件可执行程序约 **2.85 MB**，免安装、开箱即用，左上角标题栏实时显示版本号。
 
 ## 核心特性
 
@@ -33,7 +33,7 @@
 |---|---|---|
 | 运行时 | Chromium + Node.js | 纯原生 Rust + Win32 / GDI |
 | 常规空闲内存 | 150–400 MB | 极低原生内存占用（约 5–20 MB） |
-| 产物体积 | 80–200 MB（解压后） | 约 2.76 MB（`v0.5.13` MSVC Release 单文件 `.exe`） |
+| 产物体积 | 80–200 MB（解压后） | 约 2.85 MB（`v0.5.13` MSVC Release 单文件 `.exe`） |
 | SSH 实现 | 原生插件或 JS | `russh` + `ring`（无 OpenSSL / aws-lc） |
 
 ## 构建（Windows x64）
@@ -55,7 +55,7 @@ cargo test
 
 ## 数据与配置
 
-界面支持简体中文 / English 实时切换（`Menu → 视图 / View → 语言 / Language`，默认跟随系统，保存在 `config.json` 的 `language`）。默认读写可执行文件同级的 `data\` 目录（含 `sessions.json`、`folders.json`、`buttons.json`、`commands.json`、`onu-credentials.json`、`notes.json`、`tools.json`），可通过工具栏 **Data** 自定义数据目录（路径保存在 `config.json`），兼容旧版 OmniCRT 的会话与按钮数据。详细字段见 [docs/data-format.md](docs/data-format.md)。诊断日志 `<dataDir>/diag/` (app.log, connection.log, onu.log, usage.log, tools.log) 默认开启（`config.json` 中的 `appLog`），记录启动与退出、连接情况、读写错误、崩溃和 ONU 自动登录过程，不记录密码和输入内容；达到 1 MB 时轮转，保留 `app.1.log` 和 `app.2.log`。`Menu → Tools → 打开诊断日志文件夹` 打开 diag 目录，`Menu → Tools → 记录诊断日志` 开启或关闭。
+界面支持简体中文 / English 实时切换（`菜单 → 视图 → 语言 / Language`，默认跟随系统，保存在 `config.json` 的 `language`）。默认读写可执行文件同级的 `data\` 目录（含 `sessions.json`、`folders.json`、`buttons.json`、`commands.json`、`onu-credentials.json`、`notes.json`、`tools.json`），可通过工具栏 **Data** 自定义数据目录（路径保存在 `config.json`），兼容旧版 OmniCRT 的会话与按钮数据。详细字段见 [docs/data-format.md](docs/data-format.md)。诊断日志按模块写入 `<dataDir>/diag/`（`app.log`、`connection.log`、`onu.log`、`usage.log`、`tools.log`），默认开启（`config.json` 中的 `appLog`），记录启动与退出、连接情况、读写错误、崩溃、ONU 自动登录过程、功能使用和工具运行结果，不记录密码和输入内容；每个文件达到 1 MB 时轮转，保留 2 个备份。`菜单 → 工具` 下可以打开诊断日志文件夹、把所选日志导出为 zip，或开启、关闭记录。
 
 ## 许可证
 
